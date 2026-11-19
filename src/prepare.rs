@@ -555,7 +555,7 @@ impl SystemBuilder {
             ));
         }
         normalize_special_residues(&mut kept, &declared_bonds, protonation, warnings);
-        normalize_disulfides(&mut kept, &parsed.ssbonds);
+        let disulfides = disulfide_bonds(&mut kept, &parsed.ssbonds, &declared_bonds);
         let is_protein = |residue: &PdbResidue| {
             PROTEIN_RESIDUES.contains(&residue.reference.name.as_str())
                 || caps.contains(&residue_key(residue))
@@ -933,11 +933,16 @@ impl SystemBuilder {
         if parsed.conect.is_empty() && parsed.links.is_empty() {
             infer_cross_residue_bonds(&kept, &residue_atom, &atoms, &mut bonds);
         }
-        for (first, second) in &parsed.ssbonds {
-            if let (Some(first_residue), Some(second_residue)) = (
-                find_residue_index(&kept, first),
-                find_residue_index(&kept, second),
-            ) && let (Some(&first), Some(&second)) = (
+        // Disulfides: the pairs `disulfide_bonds` chose, and no other SG-SG
+        // bond from records or distances.
+        bonds.retain(|[first, second]| {
+            !(atoms[*first].name == "SG"
+                && atoms[*second].name == "SG"
+                && atoms[*first].element == 16
+                && atoms[*second].element == 16)
+        });
+        for &(first_residue, second_residue) in &disulfides {
+            if let (Some(&first), Some(&second)) = (
                 residue_atom.get(&(first_residue, "SG".into())),
                 residue_atom.get(&(second_residue, "SG".into())),
             ) {
@@ -1022,52 +1027,87 @@ fn parameterized_residue_name(input_name: &str, template: &Template) -> String {
     }
 }
 
-fn normalize_disulfides(
+/// Disulfide bonds, as pairs of residue indices: cysteine SG pairs within
+/// 2.3 A, or declared by an SSBOND, LINK or CONECT record within 3.0 A (a
+/// record further apart is a bond to a symmetry mate, which the model does
+/// not hold).  A sulfur bonds at most one other: when a cysteine is in
+/// several candidate pairs (1IGY lists D240 with both B240 and D242), the
+/// closest pairs are taken first.  The bonded cysteines become CYX; any other
+/// SG-SG record is not a bond.
+fn disulfide_bonds(
     residues: &mut [PdbResidue],
-    declared: &[(pdb::ResidueKey, pdb::ResidueKey)],
-) {
-    let declared = declared
-        .iter()
-        .flat_map(|(first, second)| [first, second])
-        .map(|residue| {
-            (
-                residue.chain.as_str(),
-                residue.number,
-                residue.insertion_code,
-            )
-        })
-        .collect::<HashSet<_>>();
+    ssbonds: &[(pdb::ResidueKey, pdb::ResidueKey)],
+    declared: &[DeclaredAtomBond],
+) -> Vec<(usize, usize)> {
+    let sulfur = |residue: &PdbResidue| {
+        matches!(residue.reference.name.as_str(), "CYS" | "CYX")
+            .then(|| residue.atoms.iter().find(|atom| atom.name == "SG"))
+            .flatten()
+            .map(|atom| atom.position)
+    };
     let cysteines = residues
         .iter()
         .enumerate()
-        .filter(|(_, residue)| residue.reference.name == "CYS")
-        .filter_map(|(index, residue)| {
-            let sulfur = residue.atoms.iter().find(|atom| atom.name == "SG")?;
-            Some((index, sulfur.position))
-        })
+        .filter_map(|(index, residue)| sulfur(residue).map(|position| (index, position)))
         .collect::<Vec<_>>();
-    let mut bridged = HashSet::new();
+    let position_of = |index: usize| cysteines.iter().find(|(i, _)| *i == index).map(|(_, p)| *p);
+    let mut candidates = Vec::new();
+    let mut consider = |a: usize, b: usize, limit: f64| {
+        if a == b {
+            return;
+        }
+        if let (Some(pa), Some(pb)) = (position_of(a), position_of(b)) {
+            let distance = pa.distance2(pb).sqrt();
+            if distance <= limit {
+                candidates.push((distance, a.min(b), a.max(b)));
+            }
+        }
+    };
     for (position, &(first, first_sulfur)) in cysteines.iter().enumerate() {
         for &(second, second_sulfur) in cysteines.iter().skip(position + 1) {
             if first_sulfur.distance2(second_sulfur) <= 2.3f64.powi(2) {
-                bridged.insert(first);
-                bridged.insert(second);
+                consider(first, second, 2.3);
             }
         }
     }
-    for (index, residue) in residues.iter_mut().enumerate() {
-        let reference = &residue.reference;
-        if reference.name == "CYS"
-            && (bridged.contains(&index)
-                || declared.contains(&(
-                    reference.chain.as_str(),
-                    reference.number,
-                    reference.insertion_code,
-                )))
-        {
-            residue.reference.name = "CYX".into();
+    for (first, second) in ssbonds {
+        if let (Some(a), Some(b)) = (
+            find_residue_index(residues, first),
+            find_residue_index(residues, second),
+        ) {
+            consider(a, b, 3.0);
         }
     }
+    let by_number = |chain: &str, number: i32| {
+        residues.iter().position(|residue| {
+            residue.reference.chain == chain && residue.reference.number == number
+        })
+    };
+    for (first, second) in declared {
+        if first.2 == "SG"
+            && second.2 == "SG"
+            && let (Some(a), Some(b)) =
+                (by_number(&first.0, first.1), by_number(&second.0, second.1))
+        {
+            consider(a, b, 3.0);
+        }
+    }
+    candidates.sort_by(|x, y| x.0.total_cmp(&y.0).then((x.1, x.2).cmp(&(y.1, y.2))));
+    let mut bonded = HashSet::new();
+    let mut pairs = Vec::new();
+    for (_, a, b) in candidates {
+        if !bonded.contains(&a) && !bonded.contains(&b) {
+            bonded.insert(a);
+            bonded.insert(b);
+            pairs.push((a, b));
+        }
+    }
+    for &index in &bonded {
+        if residues[index].reference.name == "CYS" {
+            residues[index].reference.name = "CYX".into();
+        }
+    }
+    pairs
 }
 
 fn selector(residue: &PdbResidue) -> String {

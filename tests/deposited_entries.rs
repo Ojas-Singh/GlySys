@@ -593,3 +593,22 @@ END
         assert!(error.contains("free amino acid"), "{error}");
     }
 }
+
+/// D20: a sulfur bonds one other.  1IGY lists hinge CYS D240 in two SSBOND
+/// records (with B240 at 2.05 A and D242 at 2.99 A); both became bonds and
+/// preparation failed: "no parameter for angle atom types S-S-S".  The
+/// closest pairs are taken (B240-D240, B242-D242).
+#[test]
+fn a_cysteine_in_two_ssbond_records_bonds_one_partner() {
+    let pdb = include_str!("fixtures/prepare/1igy_hinge_disulfides.pdb");
+    for repair in [false, true] {
+        let prepared = builder(ComponentLibrary::new(), repair)
+            .prepare_pdb_str(pdb)
+            .unwrap_or_else(|error| panic!("repair {repair}: {error}"));
+        assert!(has_bond_between(&prepared, "B/CYX240/SG", "D/CYX240/SG"));
+        assert!(has_bond_between(&prepared, "B/CYX242/SG", "D/CYX242/SG"));
+        assert!(!has_bond_between(&prepared, "D/CYX240/SG", "D/CYX242/SG"));
+        let charge = prepared.report().solute_charge;
+        assert!((charge - charge.round()).abs() < 1.0e-6);
+    }
+}
