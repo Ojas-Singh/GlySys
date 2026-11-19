@@ -70,6 +70,20 @@ pub struct BuildOptions {
     /// Repair the structure first with the structure fixer (missing atoms,
     /// internal gaps, modified residues, hydrogens), removing crystal water.
     pub repair: bool,
+    /// Hydrogen mass repartitioning: every hydrogen carries this multiple of
+    /// 1.008 Da, taken from the heavy atom it is bonded to (3 gives 3.024 Da
+    /// and allows a 4 fs time step). 1 leaves the masses alone.
+    #[serde(skip_serializing_if = "is_one")]
+    pub mass_repartition_factor: f64,
+    /// Repartition the water hydrogens too, as GROMACS'
+    /// `mass-repartition-factor` does. ParmEd's `HMassRepartition` and the
+    /// default leave water alone.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub mass_repartition_water: bool,
+}
+
+fn is_one(value: &f64) -> bool {
+    *value == 1.0
 }
 
 impl Default for BuildOptions {
@@ -90,6 +104,8 @@ impl Default for BuildOptions {
             protonation: ProtonationOverrides::default(),
             overwrite: false,
             repair: false,
+            mass_repartition_factor: 1.0,
+            mass_repartition_water: false,
         }
     }
 }
@@ -147,6 +163,7 @@ impl BuildOptions {
                 "ions require water; disable both add_water and add_ions for a dry system".into(),
             ));
         }
+        crate::hmr::validate_factor(self.mass_repartition_factor)?;
         if self.model == 0 {
             return Err(BuildError::InvalidOption(
                 "PDB model numbers start at 1".into(),

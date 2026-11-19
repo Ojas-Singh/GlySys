@@ -174,6 +174,7 @@ impl SystemBuilder {
             closest_contact: None,
             closest_heavy_atom_contact: None,
             density_g_ml: None,
+            mass_repartition: None,
         })
     }
 
@@ -341,12 +342,20 @@ impl SystemBuilder {
                 .as_ref()
                 .and_then(|check| contact(check.closest_heavy)),
             density_g_ml: box_check.as_ref().map(|check| check.density_g_ml),
+            mass_repartition: None,
         };
-        Ok(ParameterizedSystem {
+        let mut prepared = ParameterizedSystem {
             system,
             report,
             metadata: structure.metadata().clone(),
-        })
+        };
+        if self.options.mass_repartition_factor != 1.0 {
+            prepared.repartition_hydrogen_masses(
+                self.options.mass_repartition_factor,
+                self.options.mass_repartition_water,
+            )?;
+        }
+        Ok(prepared)
     }
 
     /// Why each residue that is not a GLYCAM carbohydrate could not be read

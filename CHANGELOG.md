@@ -152,6 +152,34 @@ Output changes:
 - `glysys-md` observables report the temperature its frames report
   (`ExecutionSession::reported_kinetic_energy`).
 
+### Hydrogen mass repartitioning and 4 fs steps
+
+- `prepare --hmr [FACTOR]` (`mass_repartition_factor`, default off) gives
+  every hydrogen FACTOR x 1.008 Da (3: 3.024 Da) and takes the difference
+  from the heavy atom it is bonded to, as ParmEd's `HMassRepartition` does;
+  water is left alone unless `--hmr-water` (`mass_repartition_water`) is
+  given, which is GROMACS' rule. A heavy atom that would end up lighter than
+  its hydrogens is refused. The masses are written to the prmtop, the GROMACS
+  topology and the snapshot, and `manifest.json` records the options and a
+  `mass_repartition` entry. On a 16,273-atom glycan box and on 1CRN the
+  masses equal those of ParmEd 4.3.1 and of OpenMM 8.6.1's `hydrogenMass`
+  exactly; without `--hmr` every output is byte for byte unchanged.
+- Protocols take `massRepartitionFactor` and `massRepartitionWater`; the
+  session repartitions its system before it builds an integrator, on a new
+  run and on a resume, and the integrators refuse a system whose masses
+  differ. `glysys-md run --hmr [FACTOR] [--hmr-water] [--timestep-fs DT]`
+  sets them for a new run, and `resolve-mdp` maps GROMACS'
+  `mass-repartition-factor` (water included, as GROMACS applies it).
+- Explicit-solvent protocols may ask for up to 4 fs; the engine allows more
+  than 2 fs only for a box with constrained bonds to hydrogen whose hydrogens
+  outside rigid water carry at least 3.024 Da. The GPU LF-middle integrator
+  takes 4 fs. Implicit solvent stays at 2 fs.
+- `glysys-md` notes when a leap-frog Nose–Hoover run above 2 fs keeps
+  1.008 Da water hydrogens: on the glycan box at 4 fs such water translates
+  at 298.1 K and rotates at 301.8 K (299.6 K and 300.3 K at 2 fs), and the
+  box is 0.1% denser than at 2 fs; with the water repartitioned too the two
+  are 299.5 K and 300.5 K.
+
 ## 0.1.2 - 2026-10-15
 
 Everything since 0.1.1 (2026-09-24). The main additions are a

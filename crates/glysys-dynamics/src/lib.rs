@@ -44,6 +44,12 @@ pub const EXPLICIT_LEAPFROG_MODEL_VERSION: &str = "tip3p-leapfrog-nh-pr-v1";
 /// operational control.
 pub const MAX_BROWSER_STEPS: usize = 10_000_000;
 pub const MAX_NATIVE_STEPS: usize = 2_000_000_000;
+/// Longest time step an explicit-solvent protocol may request. A system
+/// takes it only with constrained bonds to hydrogen and repartitioned
+/// hydrogen masses ([`explicit::timestep_limit_fs`]); implicit solvent stays
+/// at [`MAX_IMPLICIT_TIMESTEP_FS`].
+pub const MAX_EXPLICIT_TIMESTEP_FS: f64 = 4.0;
+pub const MAX_IMPLICIT_TIMESTEP_FS: f64 = 2.0;
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("invalid simulation: {0}")]
@@ -301,6 +307,20 @@ pub struct SimulationProtocol {
     /// the one both engines evaluate identically.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pme_grid: Option<[usize; 3]>,
+    /// Hydrogen mass repartitioning for this run (GROMACS
+    /// `mass-repartition-factor`): every hydrogen carries this multiple of
+    /// 1.008 Da, taken from the heavy atom it is bonded to, as
+    /// `glysys::ParameterizedSystem::repartition_hydrogen_masses` does at
+    /// preparation. Absent keeps the masses of the prepared system; 1
+    /// restores the standard masses. Sessions apply it with
+    /// [`apply_mass_repartitioning`], and the drivers refuse a system whose
+    /// masses differ from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mass_repartition_factor: Option<f64>,
+    /// Repartition the water hydrogens too, as GROMACS does; otherwise water
+    /// keeps the masses of the prepared system.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mass_repartition_water: bool,
 }
 impl Default for SimulationProtocol {
     fn default() -> Self {
@@ -340,6 +360,8 @@ impl Default for SimulationProtocol {
             fourier_spacing_angstrom: None,
             pme_order: None,
             pme_grid: None,
+            mass_repartition_factor: None,
+            mass_repartition_water: false,
         }
     }
 }
@@ -551,6 +573,47 @@ pub(crate) fn invalid(s: impl Into<String>) -> Error {
     Error::Invalid(s.into())
 }
 
+/// Give `system` the hydrogen masses the protocol asks for
+/// ([`SimulationProtocol::mass_repartition_factor`]). Without a factor the
+/// system is left as prepared. Repeating it changes nothing.
+pub fn apply_mass_repartitioning(
+    system: &mut ParameterizedSystem,
+    protocol: &SimulationProtocol,
+) -> Result<()> {
+    if let Some(factor) = protocol.mass_repartition_factor {
+        system
+            .repartition_hydrogen_masses(factor, protocol.mass_repartition_water)
+            .map_err(|error| invalid(error.to_string()))?;
+    }
+    Ok(())
+}
+
+/// Refuse a system whose masses are not the ones the protocol's hydrogen
+/// mass repartitioning gives: a driver built on such a system would
+/// integrate other masses than its checkpoint and reports say.
+pub(crate) fn check_mass_repartitioning(
+    system: &ParameterizedSystem,
+    protocol: &SimulationProtocol,
+) -> Result<()> {
+    let Some(factor) = protocol.mass_repartition_factor else {
+        return Ok(());
+    };
+    let expected = system
+        .repartitioned_masses(factor, protocol.mass_repartition_water)
+        .map_err(|error| invalid(error.to_string()))?;
+    let matches = system
+        .atoms()
+        .iter()
+        .zip(&expected)
+        .all(|(atom, mass)| (atom.mass() - mass).abs() <= 1e-9 * mass.max(1.));
+    if !matches {
+        return Err(invalid(format!(
+            "the protocol repartitions hydrogen masses (factor {factor}) but the system's masses are not repartitioned; apply glysys_dynamics::apply_mass_repartitioning first"
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn uniform(state: &mut u64) -> f64 {
     *state = state.wrapping_add(0x9e3779b97f4a7c15);
     let mut x = *state;
@@ -643,11 +706,30 @@ impl SimulationProtocol {
                     .equilibration_steps
                     .checked_add(self.production_steps)
                     .is_some_and(|s| s <= max_steps));
+        let longest_timestep_fs = match self.solvent {
+            SolventModel::Explicit => MAX_EXPLICIT_TIMESTEP_FS,
+            SolventModel::Implicit => MAX_IMPLICIT_TIMESTEP_FS,
+        };
+        if !self.timestep_fs.is_finite()
+            || self.timestep_fs <= 0.
+            || self.timestep_fs > longest_timestep_fs
+        {
+            return Err(invalid(format!(
+                "timestep {} fs is outside (0, {longest_timestep_fs}] fs for {:?} solvent; explicit runs above 2 fs need constrained hydrogen bonds and repartitioned hydrogen masses",
+                self.timestep_fs, self.solvent
+            )));
+        }
+        if self
+            .mass_repartition_factor
+            .is_some_and(|factor| !factor.is_finite() || factor < 1.)
+            || (self.mass_repartition_water && self.mass_repartition_factor.is_none())
+        {
+            return Err(invalid(
+                "massRepartitionFactor must be finite and at least 1, and massRepartitionWater needs it",
+            ));
+        }
         if !self.temperature_k.is_finite()
             || self.temperature_k <= 0.
-            || !self.timestep_fs.is_finite()
-            || self.timestep_fs <= 0.
-            || self.timestep_fs > 2.0
             || !self.friction_per_ps.is_finite()
             || self.friction_per_ps < 0.
             || self.save_every == 0
@@ -682,7 +764,7 @@ impl SimulationProtocol {
             || self.com_groups.iter().any(|group| group.trim().is_empty())
         {
             return Err(invalid(
-                "positive temperature, timestep ≤2 fs, finite friction/pressure/restraints and bounded step counts required",
+                "positive temperature, finite friction/pressure/restraints and bounded step counts required",
             ));
         }
         let stages = self.execution_stages();
@@ -1131,6 +1213,7 @@ impl<'a> CpuSimulation<'a> {
         F: FnMut(&str, usize, usize, f64, f64),
     {
         protocol.validate()?;
+        check_mass_repartitioning(system, &protocol)?;
         if system.atoms().is_empty()
             || system
                 .atoms()
@@ -1282,6 +1365,7 @@ impl<'a> CpuSimulation<'a> {
     }
     pub fn restore(system: &'a ParameterizedSystem, state: SimulationState) -> Result<Self> {
         state.protocol.validate()?;
+        check_mass_repartitioning(system, &state.protocol)?;
         if let Some(rng) = &state.resident_rng {
             rng.validate(system.atom_count())?;
         }

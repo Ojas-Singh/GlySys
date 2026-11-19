@@ -765,12 +765,15 @@ impl SimulationSession {
     /// context is optional for native callers, but browser workers pass their
     /// one per-run handle so typed sessions share one adapter/device/queue.
     pub async fn new_with_context(
-        system: ParameterizedSystem,
+        mut system: ParameterizedSystem,
         protocol: SimulationProtocol,
         options: ExecutionOptions,
         shared_context: Option<GpuContext>,
     ) -> Result<Self, SessionError> {
         protocol.validate_for_native()?;
+        // Hydrogen mass repartitioning asked for by the protocol: every
+        // driver, CPU or GPU, takes its masses from this system.
+        glysys_dynamics::apply_mass_repartitioning(&mut system, &protocol)?;
         if !matches!(
             options.implicit_gpu_lanes_per_target,
             4 | 8 | 16 | 32 | 64 | 128
@@ -1141,7 +1144,7 @@ impl SimulationSession {
     /// Restore a checkpoint on an existing coordinator context when supplied.
     /// Device buffers are always recreated from the canonical host state.
     pub async fn from_checkpoint_with_context(
-        system: ParameterizedSystem,
+        mut system: ParameterizedSystem,
         checkpoint: RuntimeCheckpoint,
         options: ExecutionOptions,
         shared_context: Option<GpuContext>,
@@ -1157,6 +1160,7 @@ impl SimulationSession {
         }
         let state = checkpoint.state;
         let protocol = state.protocol.clone();
+        glysys_dynamics::apply_mass_repartitioning(&mut system, &protocol)?;
         if options.backend == BackendPreference::Cpu || !gpu_compatible(&protocol) {
             let reason = (options.backend != BackendPreference::Cpu).then(|| {
                 "checkpoint restored on the CPU reference session because this protocol is not GPU-compatible".into()
@@ -1546,6 +1550,12 @@ impl SimulationSession {
             SimulationDriver::ImplicitCpu(simulation)
             | SimulationDriver::ImplicitGpu { simulation, .. } => simulation.frame().kinetic_energy,
         }
+    }
+
+    /// The system the session integrates, with the masses the protocol's
+    /// hydrogen mass repartitioning gives.
+    pub fn system(&self) -> &ParameterizedSystem {
+        &self.system
     }
 
     /// Step reached by the resident device. During scalar-only observations,
@@ -2694,6 +2704,12 @@ impl ExecutionSession {
     /// See [`SimulationSession::reported_kinetic_energy`].
     pub fn reported_kinetic_energy(&self) -> f64 {
         self.simulation.reported_kinetic_energy()
+    }
+
+    /// The system the session integrates, with the masses the protocol's
+    /// hydrogen mass repartitioning gives.
+    pub fn system(&self) -> &ParameterizedSystem {
+        self.simulation.system()
     }
     pub fn checkpoint(&self) -> Result<RuntimeCheckpoint, SessionError> {
         self.simulation.checkpoint()

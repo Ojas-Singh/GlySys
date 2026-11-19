@@ -70,6 +70,9 @@ pub struct BuildReport {
     /// Mass density of the solvated box as prepared, in g/mL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub density_g_ml: Option<f64>,
+    /// Hydrogen mass repartitioning, when the masses are repartitioned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mass_repartition: Option<crate::MassRepartitionReport>,
 }
 
 /// Two atoms of a prepared box and their minimum-image distance.
