@@ -1,5 +1,6 @@
 //! Temperature, potential energy and density of a prepared solvated bundle
-//! under the browser laboratory's Langevin protocol: rigid water, 2 fs,
+//! under the browser laboratory's Langevin protocol: rigid water, 2 fs (or
+//! `TIMESTEP_FS`),
 //! 300 K, friction 1/ps (`FRICTION` overrides it), reaction field at 9 A,
 //! dispersion correction, 200 minimisation iterations, and for NPT a Monte
 //! Carlo barostat every 25 steps at 1 bar (adapting during equilibration).
@@ -86,7 +87,8 @@ fn main() {
     };
     let json = std::fs::read_to_string(format!("{}/system.snapshot.json", args[1])).unwrap();
     let system = ParameterizedSystem::from_snapshot_json(&json).unwrap();
-    let timestep_fs = 2.0;
+    // TIMESTEP_FS sets another step (4 needs a box prepared with --hmr)
+    let timestep_fs: f64 = std::env::var("TIMESTEP_FS").map_or(2.0, |v| v.parse().unwrap());
     let steps = |ps: f64| (ps * 1000. / timestep_fs).round() as usize;
     let (equilibration, production) = (steps(equilibration_ps), steps(production_ps));
     let protocol = SimulationProtocol {
