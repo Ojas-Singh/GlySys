@@ -96,6 +96,12 @@ pub struct PbcPacking {
     /// Size the tile lists for this many times the present density. A
     /// barostat that compresses the box needs the room.
     pub tile_density_headroom: f64,
+    /// Evaluate every pair from both of its blocks (the full tile list)
+    /// instead of once (the half list, the default). For comparisons.
+    pub full_pair_list: bool,
+    /// Workgroups per block of the half-list pair kernel; 0 chooses from the
+    /// system size. For tuning.
+    pub pair_list_splits: u32,
 }
 
 impl PbcPacking {
@@ -368,6 +374,8 @@ impl PbcPacking {
             cutoff,
             box_angstrom: b,
             tile_density_headroom: 1.0,
+            full_pair_list: false,
+            pair_list_splits: 0,
         })
     }
 
@@ -1169,6 +1177,10 @@ impl ResidentPbc {
                 packing.limit as f32,
                 status_word,
                 status_word + 1,
+                crate::pbc_tiles::PairList {
+                    half: !packing.full_pair_list,
+                    splits: packing.pair_list_splits,
+                },
             )
         });
         let mesh = match (&tiles, mesh_sizing, ewald) {
@@ -1692,7 +1704,7 @@ impl ResidentPbc {
         resort: bool,
     ) -> Vec<(usize, u32)> {
         let mut expanded = Vec::with_capacity(jobs.len() + 12);
-        if self.tiles.is_some() {
+        if let Some(tiles) = &self.tiles {
             for &(pipeline, groups) in jobs {
                 match pipeline {
                     0 => {
@@ -1706,11 +1718,7 @@ impl ResidentPbc {
                         }
                     }
                     2 => {
-                        expanded.push(self.tile_job(if energy {
-                            TileKernel::PairEnergy
-                        } else {
-                            TileKernel::PairForces
-                        }));
+                        expanded.push(self.tile_job(tiles.pair_kernel(energy)));
                         // The mesh adds its gradient to the pair gradient.
                         if self.mesh.is_some() {
                             for kernel in PmeMesh::chain(energy) {
@@ -1870,17 +1878,18 @@ impl ResidentPbc {
         self.dispatch_plans_profiled(&plans).await
     }
 
-    /// Encode every job of `plans` in its own timestamped pass, submit, and
-    /// add the per-stage device times to the accumulator.
+    /// Encode every job of `plans` in one pass, as an unprofiled packet is,
+    /// with a timestamp before the first job and after each one; submit, and
+    /// add the per-stage device times to the accumulator. A job's time is
+    /// the interval between the timestamps around it, so it includes the
+    /// barrier that orders it after the previous job.
     #[cfg(not(target_arch = "wasm32"))]
     async fn dispatch_plans_profiled(&self, plans: &[Vec<(usize, u32)>]) -> Result<(), Error> {
-        let query_count = plans
-            .iter()
-            .map(Vec::len)
-            .sum::<usize>()
-            .checked_mul(2)
+        let jobs = plans.iter().map(Vec::len).sum::<usize>();
+        let query_count = jobs
+            .checked_add(1)
             .and_then(|queries| u32::try_from(queries).ok())
-            .filter(|count| *count > 0)
+            .filter(|count| *count > 1)
             .ok_or(Error::Capacity)?;
         let byte_size = u64::from(query_count) * std::mem::size_of::<u64>() as u64;
         let query_set = self.device.create_query_set(&wgpu::QuerySetDescriptor {
@@ -1905,24 +1914,21 @@ impl ResidentPbc {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("GlySys profiled explicit dynamics"),
             });
-        let mut query_index = 0u32;
-        let mut stages = Vec::with_capacity(query_count as usize / 2);
-        for expanded in plans {
-            for &(pipeline, groups) in expanded {
-                let begin = query_index;
-                let end = begin + 1;
-                query_index += 2;
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("GlySys profiled PBC dynamics stage"),
-                    timestamp_writes: Some(wgpu::ComputePassTimestampWrites {
-                        query_set: &query_set,
-                        beginning_of_pass_write_index: Some(begin),
-                        end_of_pass_write_index: Some(end),
-                    }),
-                });
-                self.encode_job(&mut pass, pipeline, groups);
-                drop(pass);
-                stages.push((self.stage_name(pipeline), begin, end));
+        let mut stages = Vec::with_capacity(jobs);
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("GlySys profiled PBC dynamics"),
+                timestamp_writes: None,
+            });
+            pass.write_timestamp(&query_set, 0);
+            let mut query_index = 1u32;
+            for expanded in plans {
+                for &(pipeline, groups) in expanded {
+                    self.encode_job(&mut pass, pipeline, groups);
+                    pass.write_timestamp(&query_set, query_index);
+                    stages.push((self.stage_name(pipeline), query_index - 1, query_index));
+                    query_index += 1;
+                }
             }
         }
         encoder.resolve_query_set(&query_set, 0..query_count, &resolved, 0);

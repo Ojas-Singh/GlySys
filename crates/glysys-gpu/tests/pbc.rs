@@ -850,6 +850,12 @@ fn resident_settle_nve_tracks_cpu_step() {
         assert_eq!(batched.dynamics_status().await.unwrap(), None);
         let a = gpu.read_dynamics_checkpoint(box_xyz).await.unwrap();
         let b = batched.read_dynamics_checkpoint(box_xyz).await.unwrap();
+        // Not bit for bit: the last step of a batch runs the pipelines that
+        // also sum energies, which round the forces differently, and the
+        // single steps above were each followed by a static evaluation of
+        // every term. Six steps apart, the two runs differ by 9.5e-7 A/ps
+        // (full pair list) and 1.2e-6 (half list) at most on the GB10; a wrong
+        // constraint order or a stale force is orders of magnitude more.
         for (a, b) in a
             .coordinates
             .iter()
@@ -861,7 +867,7 @@ fn resident_settle_nve_tracks_cpu_step() {
                     .abs()
                     .max((a.y - b.y).abs())
                     .max((a.z - b.z).abs())
-                    < 1e-6,
+                    < 4e-6,
                 "batch size changed deterministic NVE"
             );
         }
