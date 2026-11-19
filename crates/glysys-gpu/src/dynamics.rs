@@ -900,6 +900,7 @@ impl ResidentDynamics {
             ) {
                 encoder.resolve_query_set(query_set, 0..timestamp_query_count, resolve, 0);
                 encoder.copy_buffer_to_buffer(resolve, 0, readback, 0, timestamp_bytes);
+                crate::make_copies_host_visible(&mut encoder, readback);
             }
             let submission = queue.submit([encoder.finish()]);
             remaining -= batch;
@@ -995,6 +996,7 @@ impl ResidentDynamics {
             }
             encoder.copy_buffer_to_buffer(&self.observation_output, 0, &self.staging, 0, 16);
             encoder.copy_buffer_to_buffer(&self.status, 0, &self.staging, 16, 4);
+            crate::make_copies_host_visible(&mut encoder, &self.staging);
             queue.submit([encoder.finish()]);
             let result = async {
                 if let Some(error) = crate::pop_error_scope(device).await {
@@ -1050,6 +1052,7 @@ impl ResidentDynamics {
         );
         encoder.copy_buffer_to_buffer(&self.status, 0, &self.staging, n as u64 * 48 + 48, 4);
         encoder.copy_buffer_to_buffer(&self.noise, 0, &self.staging, n as u64 * 48 + 52, block);
+        crate::make_copies_host_visible(&mut encoder, &self.staging);
         queue.submit([encoder.finish()]);
         let result = async {
             if let Some(e) = crate::pop_error_scope(device).await {
@@ -1326,6 +1329,7 @@ impl ResidentDynamics {
         if rng.is_some() {
             encoder.copy_buffer_to_buffer(&self.noise, 0, &self.staging, n as u64 * 48 + 52, block);
         }
+        crate::make_copies_host_visible(&mut encoder, &self.staging);
         queue.submit([encoder.finish()]);
         let host_enqueue_wait_ms = integration_started.elapsed().as_secs_f64() * 1000.0;
         let readback_started = Instant::now();

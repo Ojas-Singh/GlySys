@@ -1223,10 +1223,13 @@ fn resident_baoab_keeps_a_constrained_glycan_at_the_bath_temperature() {
 }
 
 /// Snapshots read right behind a resident BAOAB batch must hold the state of
-/// the end of the batch. On the GB10 a 7,743-atom box now and then read back
-/// velocities off their constraints for every water (tens of A/ps) without
-/// a device status, until the readback waited for the submitted work. A
-/// stress run of about four minutes on a physical adapter.
+/// the end of the batch. On the GB10 the host now and then read part or all of
+/// the coordinates from the staging buffer's previous contents (the snapshot
+/// before, bitwise) while the device state was right: velocities off their
+/// constraints for every water (tens of A/ps), or one water 0.5-2.2 A off its
+/// geometry. wgpu 26 records no transfer-to-host barrier for a mapped read;
+/// `make_copies_host_visible` records it. A stress run of 2,400 readbacks,
+/// about four minutes on a physical adapter.
 #[test]
 #[ignore = "GPU stress run of several minutes"]
 fn resident_baoab_snapshots_hold_rigid_water_velocities() {

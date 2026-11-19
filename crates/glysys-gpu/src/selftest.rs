@@ -217,6 +217,7 @@ pub async fn bit_patterns(context: &GpuContext) -> Result<BitPatternReport, Erro
         pass.dispatch_workgroups(count.div_ceil(64) as u32, 1, 1);
     }
     encoder.copy_buffer_to_buffer(&results, 0, &staging, 0, result_bytes);
+    crate::make_copies_host_visible(&mut encoder, &staging);
     queue.submit([encoder.finish()]);
     let slice = staging.slice(..result_bytes);
     let (tx, rx) = futures_channel::oneshot::channel();

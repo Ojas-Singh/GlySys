@@ -1960,6 +1960,7 @@ impl ResidentPbc {
         }
         encoder.resolve_query_set(&query_set, 0..query_count, &resolved, 0);
         encoder.copy_buffer_to_buffer(&resolved, 0, &readback, 0, byte_size);
+        crate::make_copies_host_visible(&mut encoder, &readback);
         self.queue.submit(Some(encoder.finish()));
 
         let slice = readback.slice(0..byte_size);
@@ -2066,17 +2067,6 @@ impl ResidentPbc {
             busy: &self.staging_busy[slot],
             mapped: false,
         };
-        // Let the submitted work finish before the copy is submitted. On
-        // the GB10 (NVIDIA Vulkan, wgpu 26) a snapshot copied right behind a
-        // BAOAB batch of a 7,743-atom box now and then held velocities off
-        // their constraints, every water by tens of A/ps, as if copied
-        // before the batch's last RATTLE (four of four 30 ps runs stopped
-        // on it, none of eight with this wait). The copy waits for the work
-        // anyway.
-        #[cfg(not(target_arch = "wasm32"))]
-        self.device
-            .poll(wgpu::PollType::Wait)
-            .map_err(|e| Error::Execution(e.to_string()))?;
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -2087,6 +2077,10 @@ impl ResidentPbc {
             encoder.copy_buffer_to_buffer(source, offset, lease.buffer, destination, bytes);
             destination += bytes;
         }
+        // Without it the host now and then read parts of the staging
+        // buffer's previous contents (see `make_copies_host_visible`). A wait
+        // for the queue before the copy only made that rarer.
+        crate::make_copies_host_visible(&mut encoder, lease.buffer);
         self.queue.submit(Some(encoder.finish()));
         let slice = lease.buffer.slice(0..size);
         let (tx, rx) = futures_channel::oneshot::channel();

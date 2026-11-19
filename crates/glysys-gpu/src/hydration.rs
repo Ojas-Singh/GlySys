@@ -228,6 +228,7 @@ impl ResidentWaterProbe {
         }
         let bytes = poses.len() as u64 * 16;
         encoder.copy_buffer_to_buffer(&self.buffers[3], 0, &self.staging, 0, bytes);
+        crate::make_copies_host_visible(&mut encoder, &self.staging);
         self.queue.submit([encoder.finish()]);
         if let Some(e) = crate::pop_error_scope(&self.device).await {
             return Err(Error::Execution(e.to_string()));

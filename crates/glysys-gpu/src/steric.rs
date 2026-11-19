@@ -309,6 +309,7 @@ impl ResidentSteric {
         }
         let bytes = u64::from(count) * 4;
         encoder.copy_buffer_to_buffer(&self.buffers[6], 0, &self.staging, 0, bytes);
+        crate::make_copies_host_visible(&mut encoder, &self.staging);
         self.queue.submit([encoder.finish()]);
         if let Some(e) = crate::pop_error_scope(&self.device).await {
             return Err(Error::Execution(e.to_string()));
