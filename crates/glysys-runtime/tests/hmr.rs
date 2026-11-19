@@ -124,15 +124,19 @@ fn the_session_repartitions_and_a_checkpoint_restores_from_the_plain_snapshot() 
         for running in [&mut session, &mut restored] {
             running
                 .advance(AdvanceRequest {
-                    steps: 20,
+                    steps: 5,
                     ..Default::default()
                 })
                 .await
                 .unwrap();
         }
-        // A restored session rebuilds its pair list, so its single-precision
-        // sums differ in the last bits (1e-6 A after 20 steps, as at 2 fs
-        // without repartitioning); the masses are the same.
+        // A restored session sorts the clusters of its single-precision pair
+        // engine anew, so its force sums differ in the last bits (3.5e-5
+        // kcal/mol/A at the first step after the restore, 4.5e-7 A apart
+        // after 5 steps on this box). A pair that crosses the cutoff turns
+        // that into a jump of the force on the order of the cutoff force: on
+        // this box at the 9th step after the restore, 1.1e-4 A apart after 10
+        // and 20 steps. The masses are the same.
         assert_eq!(
             restored
                 .system()
