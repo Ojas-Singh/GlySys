@@ -822,11 +822,14 @@ fn settle(@builtin(global_invocation_id) id: vec3<u32>) {
         let ib = 1.0 / max(sys[2u * b].w, 1e-12);
         var da: vec3<f32>;
         var db: vec3<f32>;
-        if (config.thermo.y == 1.0) {
-          // LF-middle uses the previous-step bond direction for both the
-          // position impulse and its centered-velocity correction, matching
-          // OpenMM's reference-direction constraint update. Legacy BAOAB
-          // retains its established trial-direction SHAKE path.
+        {
+          // The correction runs along the bond of the positions the drift
+          // started from (state[n + i]), for its position impulse and its
+          // velocity correction alike, as OpenMM's reference-direction
+          // update and SETTLE do. BAOAB's half-step drifts used the drifted
+          // bond instead, which shortens every turn of an X-H bond and
+          // drained the solute's kinetic energy (a glycan ran 60-70 K
+          // colder than its water).
           let old_direction = state[n + a].xyz - state[n + b].xyz;
           let projection = dot(d, old_direction);
           if (abs(projection) < 1e-12) {
@@ -838,11 +841,6 @@ fn settle(@builtin(global_invocation_id) id: vec3<u32>) {
           da = delta * ia * old_direction;
           db = -delta * ib * old_direction;
           constraint_virial += delta * dot(old_direction, old_direction);
-        } else {
-          let lambda = (r - t.z) / (r * (ia + ib));
-          da = -lambda * ia * d;
-          db = lambda * ib * d;
-          constraint_virial -= lambda * dot(d, state[n + a].xyz - state[n + b].xyz);
         }
         sys[2u * a + 1u] = vec4<f32>(sys[2u * a + 1u].xyz + da, 0.0);
         sys[2u * b + 1u] = vec4<f32>(sys[2u * b + 1u].xyz + db, 0.0);

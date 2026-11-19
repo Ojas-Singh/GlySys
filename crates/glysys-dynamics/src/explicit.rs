@@ -1418,7 +1418,9 @@ impl<'a> ExplicitSimulation<'a> {
                 &mut next_coords,
                 &self.masses,
             )?;
-            settle.shake_solute_positions(&mut next_coords)?;
+            // SHAKE corrects along the bonds of the positions it starts
+            // from, as SETTLE does for the waters (see `nvt_step`).
+            settle.shake_solute_positions_from_old(&prev_coords, &mut next_coords)?;
             // Position SHAKE/SETTLE supplies a constraint impulse. Rebuild
             // the half-step velocity from the committed displacement before
             // the second force kick; otherwise the position correction is
@@ -1479,7 +1481,12 @@ impl<'a> ExplicitSimulation<'a> {
                 &mut next_coords,
                 &self.masses,
             )?;
-            settle.shake_solute_positions(&mut next_coords)?;
+            // SHAKE corrects along the bonds of the positions it starts
+            // from, as SETTLE does for the waters. Correcting along the
+            // drifted bond instead shortens every turn of an X-H bond and
+            // drains its kinetic energy (a glycan ran 60-70 K colder than
+            // its water under BAOAB at 2 fs and 1/ps).
+            settle.shake_solute_positions_from_old(&prev_coords, &mut next_coords)?;
             settle.velocity_from_displacement(
                 &prev_coords,
                 &next_coords,
@@ -1528,7 +1535,7 @@ impl<'a> ExplicitSimulation<'a> {
                 &mut next_coords,
                 &self.masses,
             )?;
-            settle.shake_solute_positions(&mut next_coords)?;
+            settle.shake_solute_positions_from_old(&midpoint_coords, &mut next_coords)?;
             settle.velocity_from_displacement(
                 &midpoint_coords,
                 &next_coords,
@@ -2155,12 +2162,15 @@ impl<'a> ExplicitSimulation<'a> {
 
     /// Check external geometry without evaluating forces or projecting the
     /// sampled frame. Production and opt-in reference checks share these
-    /// existing f32 constraint residual bounds.
+    /// existing f32 constraint residual bounds. `scale` is the scaling the
+    /// coordinates received after their constraints were solved (see
+    /// [`Self::barostat_scale`]); the distances are judged with it undone.
     fn validate_external_state(
         &self,
         coordinates: &[Vec3],
         velocities: &[Vec3],
         step: usize,
+        scale: [f64; 3],
     ) -> Result<()> {
         let total_steps = self.state.protocol.total_steps();
         if coordinates.len() != self.masses.len()
@@ -2172,7 +2182,7 @@ impl<'a> ExplicitSimulation<'a> {
             return Err(invalid("invalid external dynamics state"));
         }
         if let Some(settle) = &self.settle {
-            let position_error = settle.max_violation(coordinates);
+            let position_error = settle.max_violation_scaled(coordinates, scale);
             let velocity_error = settle.max_velocity_violation(coordinates, velocities);
             if !position_error.is_finite()
                 || !velocity_error.is_finite()
@@ -2189,6 +2199,46 @@ impl<'a> ExplicitSimulation<'a> {
         Ok(())
     }
 
+    /// Scaling of the coordinates of a leap-frog state at `step`, in the box
+    /// `box_angstrom` with the coupling variables `coupling`, after the
+    /// constraints of the step that produced it. A barostat step of an NPT
+    /// stage scales the box and the coordinates by `1 + dt_p b'/b` along
+    /// each axis once the constraints are solved, as GROMACS does (see
+    /// [`Self::leapfrog_step_in`]), so until the next step's constraints
+    /// every rigid distance is off by that factor. The factor is recovered
+    /// from the new box and the box velocity the step used: the old box is
+    /// `b - dt_p b'`. Every other state has scale 1.
+    fn barostat_scale(
+        &self,
+        step: usize,
+        box_angstrom: [f64; 3],
+        coupling: &CouplingState,
+    ) -> Result<[f64; 3]> {
+        let Some(plan) = &self.coupling_plan else {
+            return Ok([1.; 3]);
+        };
+        if step == 0
+            || !plan.has_pressure_coupling
+            || self.state.protocol.stage_info(step - 1).2 != Ensemble::Npt
+            || !CouplingPlan::acts_on(step - 1, plan.pressure_interval)
+        {
+            return Ok([1.; 3]);
+        }
+        let dt_p = plan.pressure_interval as f64 * self.state.protocol.timestep_fs * 0.001;
+        let mut scale = [1.; 3];
+        for (axis, factor) in scale.iter_mut().enumerate() {
+            let old = box_angstrom[axis] - dt_p * coupling.box_velocity[axis];
+            *factor = box_angstrom[axis] / old;
+            // the integrators refuse a step that changes the box by more
+            if !(old > 0. && (*factor - 1.).abs() <= 0.1) {
+                return Err(invalid(
+                    "external leap-frog box does not follow from its box velocity",
+                ));
+            }
+        }
+        Ok(scale)
+    }
+
     /// Install backend-evaluated forces and energy without running a CPU
     /// reference force calculation. Geometry checks never modify the frame.
     pub fn install_evaluated_state(
@@ -2200,7 +2250,7 @@ impl<'a> ExplicitSimulation<'a> {
         gradient: Vec<Vec3>,
         virial: f64,
     ) -> Result<()> {
-        self.validate_external_state(&coordinates, &velocities, step)?;
+        self.validate_external_state(&coordinates, &velocities, step, [1.; 3])?;
         if !virial.is_finite() {
             return Err(invalid("nonfinite external virial"));
         }
@@ -2224,7 +2274,7 @@ impl<'a> ExplicitSimulation<'a> {
         velocities: Vec<Vec3>,
         step: usize,
     ) -> Result<()> {
-        self.validate_external_state(&coordinates, &velocities, step)?;
+        self.validate_external_state(&coordinates, &velocities, step, [1.; 3])?;
         let box_vec = self.box_vectors()?;
         self.refresh_pairs_in(&coordinates, &box_vec)?;
         let energy = self.electrostatics.reference(
@@ -2285,7 +2335,8 @@ impl<'a> ExplicitSimulation<'a> {
         {
             return Err(invalid("invalid external leap-frog state"));
         }
-        self.validate_external_state(&coordinates, &velocities, step)?;
+        let scale = self.barostat_scale(step, box_angstrom, &coupling)?;
+        self.validate_external_state(&coordinates, &velocities, step, scale)?;
         self.commit(coordinates, velocities, energy, gradient, virial)?;
         self.state.box_angstrom = box_angstrom;
         self.state.step = step;
@@ -2389,12 +2440,61 @@ impl<'a> ExplicitSimulation<'a> {
         entry.observe(&oxygen, box_vec.as_array());
     }
 
+    /// Kinetic energy behind the reported temperature, kcal/mol.
+    ///
+    /// The BAOAB integrator (Langevin or v-rescale) stores the velocities
+    /// after its closing half kick and their RATTLE projection. Those are not
+    /// the velocities its thermostat holds at the target: for a harmonic mode
+    /// of angular frequency ω their mean kinetic energy is low by the factor
+    /// 1 - (ω Δt/2)², about 0.6% (1.8 K) for rigid TIP3P water at 2 fs. The
+    /// velocities of the middle of the step, after the thermostat, sample
+    /// the target temperature (exactly for a harmonic mode, as the positions
+    /// do; they are the ones LF-middle stores), and are the ones reported
+    /// for states a thermostatted BAOAB step produced (see
+    /// [`Self::middle_velocities`]); every other state reports its stored
+    /// velocities.
+    pub fn reported_kinetic_energy(&self) -> f64 {
+        match self.middle_velocities() {
+            Some(middle) => kinetic_energy(&self.masses, &middle),
+            None => kinetic_energy(&self.masses, &self.state.velocities),
+        }
+    }
+
+    /// The velocities of the middle of the BAOAB step that produced the
+    /// stored state: its closing half kick undone and the result projected
+    /// on the constraints, `P(v - Δt/2 · ∇U/m)`. `None` for a state another
+    /// integrator, an NVE step or the initial draw produced, whose stored
+    /// velocities are the ones to report.
+    fn middle_velocities(&self) -> Option<Vec<Vec3>> {
+        let step = self.state.step;
+        if step == 0
+            || self.state.velocity_convention != VelocityConvention::LegacyFullStep
+            || self.state.protocol.stage_info(step - 1).2 == Ensemble::Nve
+            || self.state.gradient.len() != self.masses.len()
+        {
+            return None;
+        }
+        let half_dt = 0.5 * self.state.protocol.timestep_fs * 0.001;
+        let mut middle: Vec<Vec3> = self
+            .state
+            .velocities
+            .iter()
+            .zip(&self.state.gradient)
+            .zip(&self.kick_per_ps)
+            .map(|((velocity, gradient), kick)| add(*velocity, scale(*gradient, -half_dt * kick)))
+            .collect();
+        if let Some(constraints) = &self.settle {
+            constraints
+                .constrain_velocities(&self.state.coordinates, &mut middle)
+                .ok()?;
+        }
+        Some(middle)
+    }
+
     pub fn frame(&self) -> super::TrajectoryFrame {
         let mut frame = frame_from_state_wrapped(&self.state, &self.masses, &self.molecules);
-        frame.temperature_k = kinetic_temperature(
-            kinetic_energy(&self.masses, &self.state.velocities),
-            self.degrees_of_freedom,
-        );
+        frame.kinetic_energy = self.reported_kinetic_energy();
+        frame.temperature_k = kinetic_temperature(frame.kinetic_energy, self.degrees_of_freedom);
         let total_amu: f64 = self.masses.iter().sum();
         let volume =
             self.state.box_angstrom[0] * self.state.box_angstrom[1] * self.state.box_angstrom[2];
@@ -2770,6 +2870,131 @@ mod tests {
         );
     }
 
+    /// A constrained BAOAB Langevin protocol at 300 K and 2 fs.
+    fn baoab_protocol(
+        ensemble: Ensemble,
+        friction: f64,
+        seed: u64,
+        steps: usize,
+    ) -> SimulationProtocol {
+        let mut protocol = nve_protocol();
+        protocol.equilibration_ensemble = ensemble;
+        protocol.production_ensemble = ensemble;
+        protocol.equilibration_steps = 0;
+        protocol.production_steps = steps;
+        protocol.timestep_fs = 2.0;
+        protocol.constraints = ConstraintModel::Settle;
+        protocol.thermostat = Thermostat::Langevin;
+        protocol.friction_per_ps = friction;
+        protocol.barostat_interval = 25;
+        protocol.dispersion_correction = true;
+        protocol.seed = seed;
+        protocol
+    }
+
+    #[test]
+    fn baoab_reports_the_temperature_its_thermostat_holds() {
+        // BAOAB stores its velocities after the closing half kick; their
+        // kinetic energy is low by about (omega dt/2)^2 per mode, 1.8 K for
+        // rigid water at 2 fs (OpenMM's BAOAB gives the same gap between
+        // its end-of-step and post-thermostat velocities, the latter at the
+        // target). The positions, and the velocities of the middle of the
+        // step, sample the target; the reported temperature must be theirs,
+        // in NVT and in NPT. The gap is the same in every run, the means of
+        // this small box scatter by +-3 K from seed to seed. (Strong
+        // coupling: the kinetic energy settles within a picosecond.)
+        let system = solvated_dipeptide();
+        let (equilibration, samples) = (1000, 4000);
+        for (ensemble, seed) in [(Ensemble::Nvt, 3), (Ensemble::Npt, 5)] {
+            let protocol = baoab_protocol(ensemble, 10.0, seed, equilibration + samples);
+            let mut sim = ExplicitSimulation::new(&system, protocol).unwrap();
+            for _ in 0..equilibration {
+                sim.step().unwrap();
+            }
+            let (mut stored, mut reported) = (0., 0.);
+            for _ in 0..samples {
+                sim.step().unwrap();
+                stored += kinetic_temperature(
+                    kinetic_energy(&sim.masses, &sim.state.velocities),
+                    sim.degrees_of_freedom,
+                );
+                reported += sim.frame().temperature_k;
+            }
+            let (stored, reported) = (stored / samples as f64, reported / samples as f64);
+            eprintln!("{ensemble:?}: stored velocities {stored:.2} K, reported {reported:.2} K");
+            assert!(
+                (1.0..3.0).contains(&(reported - stored)),
+                "{ensemble:?}: reported {reported:.2} K, end-of-step velocities {stored:.2} K"
+            );
+            assert!(
+                (reported - 300.).abs() < 5.,
+                "{ensemble:?}: reported {reported:.2} K for a 300 K thermostat"
+            );
+        }
+    }
+
+    #[test]
+    fn baoab_keeps_a_constrained_glycan_at_the_bath_temperature() {
+        // SHAKE has to correct along the bonds of the positions a drift
+        // starts from. Correcting along the drifted bond shortens every turn
+        // of an X-H bond: a numerical friction on the solute that a 1/ps
+        // thermostat cannot keep up with. A branched N-glycan ran 55-70 K
+        // colder than its water, and its box 6-11 K under target.
+        let system = SystemBuilder::new(BuildOptions {
+            add_water: true,
+            add_ions: false,
+            padding_angstrom: 6.0,
+            ..Default::default()
+        })
+        .unwrap()
+        .prepare_pdb_str(include_str!(
+            "../../../tests/fixtures/glycam_web_branched_n_glycan.pdb"
+        ))
+        .unwrap();
+        let (equilibration, samples) = (1000, 2000);
+        let mut protocol = baoab_protocol(Ensemble::Nvt, 1.0, 9, equilibration + samples);
+        protocol.cutoff_angstrom = Some(6.0);
+        let mut sim = ExplicitSimulation::new(&system, protocol).unwrap();
+        let mut in_water = vec![false; sim.masses.len()];
+        for water in &sim.waters {
+            for &atom in water {
+                in_water[atom] = true;
+            }
+        }
+        let solute_constraints =
+            sim.settle.as_ref().unwrap().constraint_count() - 3 * sim.waters.len();
+        let solute_atoms = in_water.iter().filter(|w| !**w).count();
+        let dof = [
+            6. * sim.waters.len() as f64,
+            (3 * solute_atoms - solute_constraints) as f64,
+        ];
+        for _ in 0..equilibration {
+            sim.step().unwrap();
+        }
+        let mut temperature = [0.; 2];
+        let mut count = 0.;
+        for step in 0..samples {
+            sim.step().unwrap();
+            if step % 5 == 0 {
+                let middle = sim.middle_velocities().unwrap();
+                let mut kinetic = [0.; 2];
+                for ((mass, v), water) in sim.masses.iter().zip(&middle).zip(&in_water) {
+                    kinetic[usize::from(!*water)] += mass * norm2(*v) / (2. * ACCEL);
+                }
+                for group in 0..2 {
+                    temperature[group] += 2. * kinetic[group] / (dof[group] * KB);
+                }
+                count += 1.;
+            }
+        }
+        let [water, solute] = temperature.map(|t| t / count);
+        eprintln!("water {water:.1} K, glycan {solute:.1} K ({} dof)", dof[1]);
+        assert!(
+            (solute - water).abs() < 20.,
+            "glycan at {solute:.1} K in water at {water:.1} K"
+        );
+    }
+
     #[test]
     fn settle_holds_water_geometry_in_nvt() {
         let system = solvated_dipeptide();
@@ -3110,6 +3335,76 @@ mod tests {
             (finite_difference - from_virial).abs() < 2e-3 * from_virial.abs().max(1e-3),
             "-dU/dV {finite_difference} against virial/3V {from_virial}"
         );
+    }
+
+    #[test]
+    fn leapfrog_state_right_after_a_fast_barostat_step_is_accepted() {
+        // A strong pressure difference compresses the box by tenths of a
+        // percent per coupling step, as a freshly solvated box does. The
+        // barostat scales the coordinates after the constraints, so a state
+        // taken on such a step has its rigid distances scaled with the box.
+        let system = solvated_dipeptide();
+        let mut protocol = leapfrog_npt_protocol(200);
+        protocol.pressure_bar = 2000.0;
+        protocol.pressure_tau_ps = Some(0.5);
+        let mut sim = ExplicitSimulation::new(&system, protocol).unwrap();
+        let interval = sim.coupling_plan().unwrap().pressure_interval;
+        while sim.state.step < 40 || !CouplingPlan::acts_on(sim.state.step - 1, interval) {
+            sim.step().unwrap();
+        }
+        let state = sim.state.clone();
+        let coupling = state.coupling.clone().unwrap();
+        let settle = sim.settle.as_ref().unwrap();
+        let scaled = settle.max_violation(&state.coordinates);
+        assert!(
+            scaled > 5e-4,
+            "rigid distances off by {scaled:e} A: the box did not move fast enough"
+        );
+        let install =
+            |sim: &mut ExplicitSimulation, coordinates: &[Vec3], coupling: &CouplingState| {
+                sim.install_leapfrog_state(
+                    coordinates.to_vec(),
+                    state.velocities.clone(),
+                    state.step,
+                    state.potential_energy,
+                    state.gradient.clone(),
+                    state.virial_kcal_mol,
+                    state.box_angstrom,
+                    coupling.clone(),
+                )
+            };
+        install(&mut sim, &state.coordinates, &coupling).unwrap();
+
+        // Still refused: a water off its geometry in the unscaled box, and
+        // a box velocity that does not explain the scaling.
+        let mut broken = state.coordinates.clone();
+        broken[sim.waters[0][1]].x += 2e-3;
+        assert!(install(&mut sim, &broken, &coupling).is_err());
+        let mut still = coupling.clone();
+        still.box_velocity = [0.; 3];
+        assert!(install(&mut sim, &state.coordinates, &still).is_err());
+
+        // One step later the constraints hold in the box itself.
+        sim.step().unwrap();
+        assert!(
+            sim.settle
+                .as_ref()
+                .unwrap()
+                .max_violation(&sim.state.coordinates)
+                < 1e-6
+        );
+        let next = sim.state.clone();
+        sim.install_leapfrog_state(
+            next.coordinates,
+            next.velocities,
+            next.step,
+            next.potential_energy,
+            next.gradient,
+            next.virial_kcal_mol,
+            next.box_angstrom,
+            next.coupling.unwrap(),
+        )
+        .unwrap();
     }
 
     #[test]

@@ -453,6 +453,10 @@ pub struct EnergyResult {
     /// separate from coordinate forces.
     pub dispersion_correction: f64,
     pub evaluated_pairs: f64,
+    /// The device flagged this evaluation, which is then not to be used: a
+    /// neighbor capacity overflow, or (tiled engine) forces that are not
+    /// finite or an energy or force beyond its fixed-point range.
+    /// [`ResidentPbc::dynamics_status`] names the reason.
     pub neighbor_overflow: bool,
     pub bonds: f64,
     pub angles: f64,
@@ -522,12 +526,17 @@ fn dynamics_error(value: u32) -> Option<String> {
         1 => Some("SETTLE numerical branch".into()),
         2 => Some("GPU pair-buffer capacity".into()),
         3 => Some("GPU neighbor-list capacity".into()),
+        4 => Some("GPU forces not finite or beyond 1e18 kcal/mol/A".into()),
         5 => Some("GPU solute position-constraint projection failed to converge".into()),
         6 => Some("GPU solute velocity-constraint projection failed to converge".into()),
         7 => Some("GPU SETTLE position projection failed its geometry check".into()),
         8 => Some("GPU SETTLE velocity projection failed its constraint check".into()),
         9 => Some("the box shrank below twice the cutoff".into()),
         10 => Some("the barostat changed the box by more than 10% in one coupling step".into()),
+        11 => Some(
+            "an energy or force beyond the range of the GPU's fixed-point sums (2^31 kcal/mol or kcal/mol/A): atoms overlap"
+                .into(),
+        ),
         _ => Some("GPU dynamics numerical error".into()),
     }
 }
@@ -2016,6 +2025,17 @@ impl ResidentPbc {
             busy: &self.staging_busy[slot],
             mapped: false,
         };
+        // Let the submitted work finish before the copy is submitted. On
+        // the GB10 (NVIDIA Vulkan, wgpu 26) a snapshot copied right behind a
+        // BAOAB batch of a 7,743-atom box now and then held velocities off
+        // their constraints, every water by tens of A/ps, as if copied
+        // before the batch's last RATTLE (four of four 30 ps runs stopped
+        // on it, none of eight with this wait). The copy waits for the work
+        // anyway.
+        #[cfg(not(target_arch = "wasm32"))]
+        self.device
+            .poll(wgpu::PollType::Wait)
+            .map_err(|e| Error::Execution(e.to_string()))?;
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {

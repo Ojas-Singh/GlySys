@@ -668,6 +668,91 @@ fn pbc_eval_is_bitwise_deterministic() {
     });
 }
 
+/// A minimiser's trial step out of a clash can land atoms a few tenths of an
+/// angstrom apart: energies of 1e9-1e11 kcal/mol. The tiled engine sums in
+/// fixed point with a range of 2^31 kcal/mol; beyond it the sum used to
+/// saturate and wrap without a flag (a clash the CPU scored at 1.4e11
+/// kcal/mol came back as -2.1e9), so a GPU-scored minimisation of a freshly
+/// solvated box accepted such steps and ended at 1e11-1e14 kcal/mol. The
+/// device must either agree with the CPU or flag the evaluation.
+#[test]
+fn tiled_engine_flags_energies_beyond_its_fixed_point_range() {
+    pollster::block_on(async {
+        let _guard = gpu_test_guard();
+        let system = solvated_system(6.0);
+        let cutoff = 4.0;
+        let ctx = setup(&system, cutoff, 1.5).await;
+        let field = PbcForceField::new(&system, vec![]).unwrap();
+        let backend = ReactionField::new(cutoff, 78.5).unwrap();
+        let minimized = minimized_coords(&system);
+        let waters = classify_waters(&system);
+        // Water `moved` placed with its oxygen `distance` from the oxygen of
+        // water `fixed`.
+        let clash = |coords: &mut [Vec3], fixed: usize, moved: usize, distance: f64| {
+            let target = coords[waters[fixed][0]];
+            let origin = coords[waters[moved][0]];
+            for &atom in &waters[moved] {
+                let p = coords[atom];
+                coords[atom] = Vec3 {
+                    x: p.x - origin.x + target.x + distance,
+                    y: p.y - origin.y + target.y,
+                    z: p.z - origin.z + target.z,
+                };
+            }
+        };
+        let mut single = minimized.clone();
+        clash(&mut single, 0, 1, 0.3);
+        // several clashes, each one within range, together beyond it
+        let mut several = minimized.clone();
+        for k in 0..4 {
+            clash(&mut several, 10 * k + 2, 10 * k + 7, 0.54);
+        }
+        for (tag, coords, beyond) in [
+            ("minimized", minimized, false),
+            ("one clash", single, true),
+            ("four clashes", several, true),
+        ] {
+            let pairs: Vec<(usize, usize)> = cpu_list(&coords, &ctx.box_vec, cutoff, 1.5)
+                .iter()
+                .map(|&(a, b)| (a as usize, b as usize))
+                .collect();
+            let cpu = field
+                .evaluate(&coords, &ctx.box_vec, &pairs, &backend, cutoff)
+                .unwrap();
+            let cpu_nonbonded = cpu.components.van_der_waals + cpu.components.electrostatics;
+            assert_eq!(
+                cpu_nonbonded.abs() > 2f64.powi(31),
+                beyond,
+                "{tag}: CPU nonbonded energy {cpu_nonbonded:e}"
+            );
+            ctx.gpu.set_coordinates(&coords, ctx.box_f32, true);
+            let gpu = ctx.gpu.energy_and_forces(true).await.unwrap();
+            let status = ctx.gpu.dynamics_status().await.unwrap();
+            if beyond {
+                assert!(
+                    gpu.neighbor_overflow,
+                    "{tag}: GPU returned {:e} kcal/mol unflagged, CPU {cpu_nonbonded:e}",
+                    gpu.lj + gpu.rf
+                );
+                assert!(
+                    status.as_deref().is_some_and(|s| s.contains("fixed-point")),
+                    "{tag}: status {status:?}"
+                );
+            } else {
+                assert!(
+                    !gpu.neighbor_overflow && status.is_none(),
+                    "{tag}: {status:?}"
+                );
+                let gpu_nonbonded = gpu.lj + gpu.rf;
+                assert!(
+                    (gpu_nonbonded - cpu_nonbonded).abs() <= e_tol(cpu_nonbonded),
+                    "{tag}: GPU {gpu_nonbonded} vs CPU {cpu_nonbonded}"
+                );
+            }
+        }
+    });
+}
+
 #[test]
 fn cooperative_pbc_pair_kernel_matches_serial_force_results() {
     pollster::block_on(async {
@@ -1039,6 +1124,155 @@ fn max_water_velocity_error(
                 .fold(0.0, f64::max)
         })
         .fold(0.0, f64::max)
+}
+
+/// The device's BAOAB SHAKE corrects the solute's X-H bonds along the bonds
+/// of the positions each half drift starts from. Along the drifted bond (as
+/// it did) every turn of an X-H bond is shortened, a numerical friction that
+/// left a branched N-glycan about 70 K colder than its water at 1/ps.
+#[test]
+fn resident_baoab_keeps_a_constrained_glycan_at_the_bath_temperature() {
+    pollster::block_on(async {
+        let _guard = gpu_test_guard();
+        let system = SystemBuilder::new(BuildOptions {
+            add_water: true,
+            add_ions: false,
+            padding_angstrom: 6.0,
+            ..Default::default()
+        })
+        .unwrap()
+        .prepare_pdb_str(include_str!(
+            "../../../tests/fixtures/glycam_web_branched_n_glycan.pdb"
+        ))
+        .unwrap();
+        let cutoff = 6.0;
+        let protocol = SimulationProtocol {
+            solvent: SolventModel::Explicit,
+            constraints: ConstraintModel::Settle,
+            thermostat: Thermostat::Langevin,
+            timestep_fs: 2.0,
+            minimization_iterations: 50,
+            equilibration_ensemble: Ensemble::Nvt,
+            production_ensemble: Ensemble::Nvt,
+            equilibration_steps: 0,
+            production_steps: 1,
+            save_every: 1,
+            friction_per_ps: 1.0,
+            cutoff_angstrom: Some(cutoff),
+            rf_dielectric: Some(78.5),
+            seed: 9,
+            ..Default::default()
+        };
+        let cpu = ExplicitSimulation::new(&system, protocol).unwrap();
+        let box_xyz = system.box_angstrom().map(|v| v as f32);
+        let mut gpu = setup(&system, cutoff, 1.5).await.gpu;
+        gpu.initialize_dynamics_with_rng(
+            &cpu.state.coordinates,
+            &cpu.state.velocities,
+            box_xyz,
+            0.002,
+            &cpu.state.resident_rng.as_ref().unwrap().words,
+        )
+        .unwrap();
+        gpu.energy_and_forces(true).await.unwrap();
+        let masses: Vec<f64> = system.atoms().iter().map(|a| a.mass()).collect();
+        let mut in_water = vec![false; masses.len()];
+        for water in classify_waters(&system) {
+            for atom in water {
+                in_water[atom] = true;
+            }
+        }
+        let waters = in_water.iter().filter(|w| **w).count() / 3;
+        let solute_atoms = masses.len() - 3 * waters;
+        let solute_constraints = 3 * masses.len() - cpu.state.degrees_of_freedom - 3 * waters;
+        let dof = [
+            6. * waters as f64,
+            (3 * solute_atoms - solute_constraints) as f64,
+        ];
+        gpu.dynamics_steps_nvt(1000, 300.0, 1.0).await.unwrap();
+        let mut temperature = [0.; 2];
+        let mut count = 0.;
+        for _ in 0..200 {
+            gpu.dynamics_steps_nvt(10, 300.0, 1.0).await.unwrap();
+            let state = gpu.read_dynamics_checkpoint(box_xyz).await.unwrap();
+            let mut kinetic = [0.; 2];
+            for ((mass, v), water) in masses.iter().zip(&state.velocities).zip(&in_water) {
+                kinetic[usize::from(!*water)] +=
+                    mass * (v.x * v.x + v.y * v.y + v.z * v.z) / (2. * 418.4);
+            }
+            for group in 0..2 {
+                temperature[group] += 2. * kinetic[group] / (dof[group] * 0.00198720425864083);
+            }
+            count += 1.;
+        }
+        assert_eq!(gpu.dynamics_status().await.unwrap(), None);
+        let [water, solute] = temperature.map(|t| t / count);
+        eprintln!("water {water:.1} K, glycan {solute:.1} K ({} dof)", dof[1]);
+        assert!(
+            (solute - water).abs() < 20.,
+            "glycan at {solute:.1} K in water at {water:.1} K"
+        );
+    });
+}
+
+/// Snapshots read right behind a resident BAOAB batch must hold the state of
+/// the end of the batch. On the GB10 a 7,743-atom box now and then read back
+/// velocities off their constraints for every water (tens of A/ps) without
+/// a device status, until the readback waited for the submitted work. A
+/// stress run of about four minutes on a physical adapter.
+#[test]
+#[ignore = "GPU stress run of several minutes"]
+fn resident_baoab_snapshots_hold_rigid_water_velocities() {
+    pollster::block_on(async {
+        let _guard = gpu_test_guard();
+        let system = SystemBuilder::new(BuildOptions::default())
+            .unwrap()
+            .prepare_pdb_str(include_str!("../../../example/gotw-a9e1ab91.pdb"))
+            .unwrap();
+        let cutoff = 9.0;
+        let box_xyz = system.box_angstrom().map(|v| v as f32);
+        for seed in 2..6 {
+            let protocol = SimulationProtocol {
+                solvent: SolventModel::Explicit,
+                constraints: ConstraintModel::Settle,
+                thermostat: Thermostat::Langevin,
+                timestep_fs: 2.0,
+                minimization_iterations: 200,
+                equilibration_ensemble: Ensemble::Nvt,
+                production_ensemble: Ensemble::Nvt,
+                equilibration_steps: 0,
+                production_steps: 1,
+                save_every: 1,
+                friction_per_ps: 1.0,
+                cutoff_angstrom: Some(cutoff),
+                rf_dielectric: Some(78.5),
+                seed,
+                ..Default::default()
+            };
+            let cpu = ExplicitSimulation::new(&system, protocol).unwrap();
+            let mut gpu = setup(&system, cutoff, 1.5).await.gpu;
+            gpu.initialize_dynamics_with_rng(
+                &cpu.state.coordinates,
+                &cpu.state.velocities,
+                box_xyz,
+                0.002,
+                &cpu.state.resident_rng.as_ref().unwrap().words,
+            )
+            .unwrap();
+            gpu.energy_and_forces(true).await.unwrap();
+            for batch in 0..600 {
+                gpu.dynamics_steps_nvt(10, 300.0, 1.0).await.unwrap();
+                let (state, _) = gpu.read_dynamics_snapshot(box_xyz).await.unwrap();
+                let residual =
+                    max_water_velocity_error(&system, &state.coordinates, &state.velocities);
+                assert!(
+                    residual < 5e-3,
+                    "seed {seed}, step {}: water velocity residual {residual:e} A/ps",
+                    10 * (batch + 1)
+                );
+            }
+        }
+    });
 }
 
 #[test]

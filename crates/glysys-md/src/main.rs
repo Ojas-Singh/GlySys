@@ -862,10 +862,9 @@ fn run_loop(
         if observable_due {
             let (potential, kinetic, temperature) = scalar_observation.map_or_else(
                 || {
-                    let kinetic = glysys_dynamics::explicit::kinetic_energy(
-                        &masses,
-                        &session.state().velocities,
-                    );
+                    // the kinetic energy the frames report (for BAOAB, of
+                    // the velocities of the middle of the step)
+                    let kinetic = session.reported_kinetic_energy();
                     let dof = if session.state().degrees_of_freedom == 0 {
                         3 * masses.len()
                     } else {

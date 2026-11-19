@@ -68,6 +68,34 @@ Output changes:
 - Removed: the reducing-O1 splitter that moved any atom named O1 (a ketose's
   C1 hydroxyl) into `ROH`.
 
+### Dynamics fixes
+
+- Explicit-water BAOAB (the Langevin method; CPU and GPU) ran a constrained
+  solute cold: its half-step SHAKE corrected the X-H bonds along the drifted
+  bond, which drains the bonds' rotation. A glycan sat 60-70 K below its
+  water and the GOTW glycan box 6-7 K below 300 K (NVT and NPT alike); the
+  correction now runs along the bonds the drift starts from, as SETTLE,
+  LF-middle and the leap-frog integrator do (the CPU NVE step too). BAOAB
+  also reports the temperature of the velocities of the middle of the step:
+  those it stores, after the closing half kick, read 1.8 K low for rigid
+  water at 2 fs. Same box after both: 299.5 K (NVT) and 299.8 K (NPT,
+  density 1.0089 g/mL, was 1.0116). Trajectories of BAOAB with a
+  constrained solute change; checkpoints stay compatible.
+- A leap-frog state taken right after a Parrinello-Rahman step is judged
+  with that step's box scaling undone (the barostat scales the coordinates
+  after the constraints), so a GPU batch may end on such a step while the
+  box compresses fast.
+- The GPU tile engine flags an energy or force beyond the range of its
+  fixed-point sums (2^31 kcal/mol) instead of returning a clamped or wrapped
+  value; GPU-scored minimisation of a freshly solvated box ended at
+  1e11-1e14 kcal/mol because of it.
+- GPU readbacks wait for the submitted work before copying: on the GB10 a
+  snapshot copied right behind a BAOAB batch of a 7,743-atom box now and
+  then held velocities off their constraints (every water), and the run
+  stopped.
+- `glysys-md` observables report the temperature its frames report
+  (`ExecutionSession::reported_kinetic_energy`).
+
 ## 0.1.2 - 2026-10-15
 
 Everything since 0.1.1 (2026-09-24). The main additions are a
