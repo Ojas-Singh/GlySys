@@ -1041,6 +1041,95 @@ fn max_water_velocity_error(
         .fold(0.0, f64::max)
 }
 
+/// The device's BAOAB SHAKE corrects the solute's X-H bonds along the bonds
+/// of the positions each half drift starts from. Along the drifted bond (as
+/// it did) every turn of an X-H bond is shortened, a numerical friction that
+/// left a branched N-glycan about 70 K colder than its water at 1/ps.
+#[test]
+fn resident_baoab_keeps_a_constrained_glycan_at_the_bath_temperature() {
+    pollster::block_on(async {
+        let _guard = gpu_test_guard();
+        let system = SystemBuilder::new(BuildOptions {
+            add_water: true,
+            add_ions: false,
+            padding_angstrom: 6.0,
+            ..Default::default()
+        })
+        .unwrap()
+        .prepare_pdb_str(include_str!(
+            "../../../tests/fixtures/glycam_web_branched_n_glycan.pdb"
+        ))
+        .unwrap();
+        let cutoff = 6.0;
+        let protocol = SimulationProtocol {
+            solvent: SolventModel::Explicit,
+            constraints: ConstraintModel::Settle,
+            thermostat: Thermostat::Langevin,
+            timestep_fs: 2.0,
+            minimization_iterations: 50,
+            equilibration_ensemble: Ensemble::Nvt,
+            production_ensemble: Ensemble::Nvt,
+            equilibration_steps: 0,
+            production_steps: 1,
+            save_every: 1,
+            friction_per_ps: 1.0,
+            cutoff_angstrom: Some(cutoff),
+            rf_dielectric: Some(78.5),
+            seed: 9,
+            ..Default::default()
+        };
+        let cpu = ExplicitSimulation::new(&system, protocol).unwrap();
+        let box_xyz = system.box_angstrom().map(|v| v as f32);
+        let mut gpu = setup(&system, cutoff, 1.5).await.gpu;
+        gpu.initialize_dynamics_with_rng(
+            &cpu.state.coordinates,
+            &cpu.state.velocities,
+            box_xyz,
+            0.002,
+            &cpu.state.resident_rng.as_ref().unwrap().words,
+        )
+        .unwrap();
+        gpu.energy_and_forces(true).await.unwrap();
+        let masses: Vec<f64> = system.atoms().iter().map(|a| a.mass()).collect();
+        let mut in_water = vec![false; masses.len()];
+        for water in classify_waters(&system) {
+            for atom in water {
+                in_water[atom] = true;
+            }
+        }
+        let waters = in_water.iter().filter(|w| **w).count() / 3;
+        let solute_atoms = masses.len() - 3 * waters;
+        let solute_constraints = 3 * masses.len() - cpu.state.degrees_of_freedom - 3 * waters;
+        let dof = [
+            6. * waters as f64,
+            (3 * solute_atoms - solute_constraints) as f64,
+        ];
+        gpu.dynamics_steps_nvt(1000, 300.0, 1.0).await.unwrap();
+        let mut temperature = [0.; 2];
+        let mut count = 0.;
+        for _ in 0..200 {
+            gpu.dynamics_steps_nvt(10, 300.0, 1.0).await.unwrap();
+            let state = gpu.read_dynamics_checkpoint(box_xyz).await.unwrap();
+            let mut kinetic = [0.; 2];
+            for ((mass, v), water) in masses.iter().zip(&state.velocities).zip(&in_water) {
+                kinetic[usize::from(!*water)] +=
+                    mass * (v.x * v.x + v.y * v.y + v.z * v.z) / (2. * 418.4);
+            }
+            for group in 0..2 {
+                temperature[group] += 2. * kinetic[group] / (dof[group] * 0.00198720425864083);
+            }
+            count += 1.;
+        }
+        assert_eq!(gpu.dynamics_status().await.unwrap(), None);
+        let [water, solute] = temperature.map(|t| t / count);
+        eprintln!("water {water:.1} K, glycan {solute:.1} K ({} dof)", dof[1]);
+        assert!(
+            (solute - water).abs() < 20.,
+            "glycan at {solute:.1} K in water at {water:.1} K"
+        );
+    });
+}
+
 #[test]
 fn resident_langevin_nvt_keeps_rigid_water_stable() {
     pollster::block_on(async {

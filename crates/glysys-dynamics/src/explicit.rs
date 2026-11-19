@@ -1418,7 +1418,9 @@ impl<'a> ExplicitSimulation<'a> {
                 &mut next_coords,
                 &self.masses,
             )?;
-            settle.shake_solute_positions(&mut next_coords)?;
+            // SHAKE corrects along the bonds of the positions it starts
+            // from, as SETTLE does for the waters (see `nvt_step`).
+            settle.shake_solute_positions_from_old(&prev_coords, &mut next_coords)?;
             // Position SHAKE/SETTLE supplies a constraint impulse. Rebuild
             // the half-step velocity from the committed displacement before
             // the second force kick; otherwise the position correction is
@@ -1479,7 +1481,12 @@ impl<'a> ExplicitSimulation<'a> {
                 &mut next_coords,
                 &self.masses,
             )?;
-            settle.shake_solute_positions(&mut next_coords)?;
+            // SHAKE corrects along the bonds of the positions it starts
+            // from, as SETTLE does for the waters. Correcting along the
+            // drifted bond instead shortens every turn of an X-H bond and
+            // drains its kinetic energy (a glycan ran 60-70 K colder than
+            // its water under BAOAB at 2 fs and 1/ps).
+            settle.shake_solute_positions_from_old(&prev_coords, &mut next_coords)?;
             settle.velocity_from_displacement(
                 &prev_coords,
                 &next_coords,
@@ -1528,7 +1535,7 @@ impl<'a> ExplicitSimulation<'a> {
                 &mut next_coords,
                 &self.masses,
             )?;
-            settle.shake_solute_positions(&mut next_coords)?;
+            settle.shake_solute_positions_from_old(&midpoint_coords, &mut next_coords)?;
             settle.velocity_from_displacement(
                 &midpoint_coords,
                 &next_coords,
@@ -2880,6 +2887,68 @@ mod tests {
                 "{ensemble:?}: reported {reported:.2} K for a 300 K thermostat"
             );
         }
+    }
+
+    #[test]
+    fn baoab_keeps_a_constrained_glycan_at_the_bath_temperature() {
+        // SHAKE has to correct along the bonds of the positions a drift
+        // starts from. Correcting along the drifted bond shortens every turn
+        // of an X-H bond: a numerical friction on the solute that a 1/ps
+        // thermostat cannot keep up with. A branched N-glycan ran 55-70 K
+        // colder than its water, and its box 6-11 K under target.
+        let system = SystemBuilder::new(BuildOptions {
+            add_water: true,
+            add_ions: false,
+            padding_angstrom: 6.0,
+            ..Default::default()
+        })
+        .unwrap()
+        .prepare_pdb_str(include_str!(
+            "../../../tests/fixtures/glycam_web_branched_n_glycan.pdb"
+        ))
+        .unwrap();
+        let (equilibration, samples) = (1000, 2000);
+        let mut protocol = baoab_protocol(Ensemble::Nvt, 1.0, 9, equilibration + samples);
+        protocol.cutoff_angstrom = Some(6.0);
+        let mut sim = ExplicitSimulation::new(&system, protocol).unwrap();
+        let mut in_water = vec![false; sim.masses.len()];
+        for water in &sim.waters {
+            for &atom in water {
+                in_water[atom] = true;
+            }
+        }
+        let solute_constraints =
+            sim.settle.as_ref().unwrap().constraint_count() - 3 * sim.waters.len();
+        let solute_atoms = in_water.iter().filter(|w| !**w).count();
+        let dof = [
+            6. * sim.waters.len() as f64,
+            (3 * solute_atoms - solute_constraints) as f64,
+        ];
+        for _ in 0..equilibration {
+            sim.step().unwrap();
+        }
+        let mut temperature = [0.; 2];
+        let mut count = 0.;
+        for step in 0..samples {
+            sim.step().unwrap();
+            if step % 5 == 0 {
+                let middle = sim.middle_velocities().unwrap();
+                let mut kinetic = [0.; 2];
+                for ((mass, v), water) in sim.masses.iter().zip(&middle).zip(&in_water) {
+                    kinetic[usize::from(!*water)] += mass * norm2(*v) / (2. * ACCEL);
+                }
+                for group in 0..2 {
+                    temperature[group] += 2. * kinetic[group] / (dof[group] * KB);
+                }
+                count += 1.;
+            }
+        }
+        let [water, solute] = temperature.map(|t| t / count);
+        eprintln!("water {water:.1} K, glycan {solute:.1} K ({} dof)", dof[1]);
+        assert!(
+            (solute - water).abs() < 20.,
+            "glycan at {solute:.1} K in water at {water:.1} K"
+        );
     }
 
     #[test]
