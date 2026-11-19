@@ -688,4 +688,74 @@ mod tests {
         assert_eq!(resolved.compressed_coordinate_interval_steps, Some(5000));
         assert_eq!(resolved.to_protocol().unwrap().save_every, 5000);
     }
+
+    #[test]
+    fn a_4_fs_recipe_with_mass_repartitioning_resolves_as_gromacs_writes_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let four = |extra: &str| {
+            format!(
+                "{}{COUPLED}{extra}",
+                EQUILIBRATION.replace("dt = 0.002", "dt = 0.004")
+            )
+        };
+        let resolved = parse(&mdp(
+            directory.path(),
+            "hmr.mdp",
+            &four("mass-repartition-factor = 3\n"),
+        ))
+        .unwrap();
+        assert_eq!(resolved.mass_repartition_factor, Some(3.0));
+        let protocol = resolved.to_protocol().unwrap();
+        assert_eq!(protocol.timestep_fs, 4.0);
+        assert_eq!(protocol.mass_repartition_factor, Some(3.0));
+        // GROMACS repartitions the SETTLE waters too
+        assert!(protocol.mass_repartition_water);
+
+        // the underscore spelling, and factor 1 (GROMACS' default) is off
+        let off = parse(&mdp(
+            directory.path(),
+            "off.mdp",
+            &format!("{EQUILIBRATION}{COUPLED}mass_repartition_factor = 1\n"),
+        ))
+        .unwrap();
+        assert_eq!(off.mass_repartition_factor, None);
+        assert_eq!(off.to_protocol().unwrap().mass_repartition_factor, None);
+
+        // 4 fs without the factor resolves: a box prepared with --hmr takes
+        // it, and the engine refuses it for 1.008 Da hydrogens
+        let prepared = parse(&mdp(directory.path(), "prepared.mdp", &four(""))).unwrap();
+        let protocol = prepared.to_protocol().unwrap();
+        assert_eq!(protocol.timestep_fs, 4.0);
+        assert_eq!(protocol.mass_repartition_factor, None);
+
+        // too small a factor for 4 fs, too long a step, a factor below 1
+        let small = parse(&mdp(
+            directory.path(),
+            "small.mdp",
+            &four("mass-repartition-factor = 2\n"),
+        ))
+        .unwrap();
+        assert!(small.to_protocol().is_err());
+        let long = parse(&mdp(
+            directory.path(),
+            "long.mdp",
+            &format!(
+                "{}{COUPLED}mass-repartition-factor = 3\n",
+                EQUILIBRATION.replace("dt = 0.002", "dt = 0.005")
+            ),
+        ))
+        .unwrap();
+        assert!(long.to_protocol().is_err());
+        assert!(
+            parse(&mdp(
+                directory.path(),
+                "below.mdp",
+                &four("mass-repartition-factor = 0.5\n"),
+            ))
+            .is_err()
+        );
+
+        // one run keeps one set of masses
+        assert!(recipe(&[resolved, prepared], None).is_err());
+    }
 }
