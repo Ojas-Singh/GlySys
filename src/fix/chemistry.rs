@@ -61,6 +61,23 @@ pub(crate) const NATIVE_PROTEIN_EXTRAS: &[&str] = &["HYP", "NLN", "OLS", "OLT", 
 pub(crate) const DNA: &[&str] = &["DA", "DC", "DG", "DT"];
 pub(crate) const RNA: &[&str] = &["A", "C", "G", "U"];
 
+/// [`residue_alias`] for a deposited residue with heavy atoms `atoms`.  Some
+/// legacy force-field names are also wwPDB components of another meaning:
+/// ADE, CYT, GUA, THY and URA are the free nucleobases (a nucleotide only
+/// with a sugar, C1'), and NHE is CHES (the Amber C-terminal amide only as a
+/// lone nitrogen).  Those keep their wwPDB meaning.
+pub(crate) fn residue_alias_of(name: &str, atoms: &[&str]) -> (String, Option<&'static str>) {
+    let upper = name.trim().to_ascii_uppercase();
+    let nucleobase = matches!(upper.as_str(), "ADE" | "CYT" | "GUA" | "THY" | "URA");
+    if nucleobase && !atoms.iter().any(|atom| matches!(*atom, "C1'" | "C1*")) {
+        return (upper, None);
+    }
+    if upper == "NHE" && atoms != ["N"] {
+        return (upper, None);
+    }
+    residue_alias(name)
+}
+
 /// Map force-field, CHARMM and legacy names to (standard name, forced variant).
 pub(crate) fn residue_alias(name: &str) -> (String, Option<&'static str>) {
     let upper = name.trim().to_ascii_uppercase();
@@ -311,6 +328,12 @@ mod tests {
         }
         assert_eq!(substitution("MSE"), Some("MET"));
         assert_eq!(residue_alias("HSD"), ("HIS".to_string(), Some("HID")));
+        // wwPDB free nucleobases and CHES are not legacy nucleotide/cap names.
+        assert_eq!(residue_alias_of("ADE", &["N9", "C8", "N7"]).0, "ADE");
+        assert_eq!(residue_alias_of("ADE", &["C1'", "N9"]).0, "DA");
+        assert_eq!(residue_alias_of("URA", &["N1", "C2"]).0, "URA");
+        assert_eq!(residue_alias_of("NHE", &["N", "C1", "C2"]).0, "NHE");
+        assert_eq!(residue_alias_of("NHE", &["N"]).0, "NH2");
         assert_eq!(atom_alias("ALA", "OT2", false), "OXT");
         assert_eq!(atom_alias("DA", "O1P", true), "OP1");
     }

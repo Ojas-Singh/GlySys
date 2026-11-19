@@ -256,7 +256,10 @@ impl StructureFixer {
             .residues
             .iter()
             .filter(|residue| {
-                matches!(residue.kind, ResidueKind::Ligand | ResidueKind::Glycan)
+                // Caps too: one that is not bonded to its chain is a small
+                // molecule for preparation.
+                (matches!(residue.kind, ResidueKind::Ligand | ResidueKind::Glycan)
+                    || residue.is_cap())
                     && self.components.get(&residue.input_name).is_none()
                     // GLYCAM residues (and caps such as ROH) need no CCD entry.
                     && !self.templates.glycan(&residue.name).is_some_and(|template| {

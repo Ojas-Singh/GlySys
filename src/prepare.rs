@@ -115,6 +115,8 @@ impl SystemBuilder {
         for residue in &parsed.residues {
             let name = residue.reference.name.as_str();
             let covered = PROTEIN_RESIDUES.contains(&name)
+                || matches!(name, "ACE" | "NME" | "NH2")
+                || self.templates.ion(&name.to_ascii_uppercase()).is_some()
                 || pdb::NUCLEIC_RESIDUES.contains(&name)
                 || pdb::is_water(name)
                 || pdb::is_free_ion(name)
@@ -350,6 +352,8 @@ impl SystemBuilder {
             })
             .cloned()
             .collect::<Vec<_>>();
+        protein_caps(&mut kept);
+        let ions = self.ion_residues(&mut kept);
         remove_duplicated_anomeric_atoms(&mut kept, &mut Vec::new());
         let mut declared = declared_atom_bonds(parsed);
         let mut inferred = inferred_glycosylation_links(&kept, &declared);
@@ -360,8 +364,39 @@ impl SystemBuilder {
             &mut links,
             &mut inferred,
             &self.carbohydrates,
+            &ions,
             &mut Vec::new(),
         )
+    }
+
+    /// Monatomic ions kept with their Amber ion template (`atomic_ions.lib`):
+    /// the structural metal ions, and any residue of one heavy atom whose name
+    /// is an ion template of that element (IOD, BR, F, CS, RB, LI, FE, SR, BA,
+    /// AL, lanthanides ...).  Their atom takes the template's name.
+    fn ion_residues(&self, residues: &mut [PdbResidue]) -> HashSet<pdb::ResidueKey> {
+        let mut ions = HashSet::new();
+        for residue in residues.iter_mut() {
+            let name = residue.reference.name.to_ascii_uppercase();
+            if pdb::is_metal_ion(&name) {
+                ions.insert(residue_key(residue));
+                continue;
+            }
+            let Some(template) = self.templates.ion(&name) else {
+                continue;
+            };
+            let [atom] = residue.atoms.as_mut_slice() else {
+                continue;
+            };
+            let [ion] = template.atoms.as_slice() else {
+                continue;
+            };
+            let symbol = ion.name.trim_end_matches(|c: char| c.is_ascii_digit());
+            if atom.element.eq_ignore_ascii_case(symbol) {
+                atom.name.clone_from(&ion.name);
+                ions.insert(residue_key(residue));
+            }
+        }
+        ions
     }
 
     fn protonation_decisions(
@@ -438,6 +473,8 @@ impl SystemBuilder {
             })
             .cloned()
             .collect::<Vec<_>>();
+        let caps = protein_caps(&mut kept);
+        let ions = self.ion_residues(&mut kept);
         remove_duplicated_anomeric_atoms(&mut kept, warnings);
         let mut declared_bonds = declared_atom_bonds(parsed);
         let mut inferred_links = inferred_glycosylation_links(&kept, &declared_bonds);
@@ -448,6 +485,7 @@ impl SystemBuilder {
             &mut links,
             &mut inferred_links,
             &self.carbohydrates,
+            &ions,
             warnings,
         );
         for link in &inferred_links {
@@ -466,7 +504,11 @@ impl SystemBuilder {
         }
         normalize_special_residues(&mut kept, &declared_bonds, protonation, warnings);
         normalize_disulfides(&mut kept, &parsed.ssbonds);
-        let terminal = protein_terminal_flags(&kept);
+        let is_protein = |residue: &PdbResidue| {
+            PROTEIN_RESIDUES.contains(&residue.reference.name.as_str())
+                || caps.contains(&residue_key(residue))
+        };
+        let terminal = protein_terminal_flags(&kept, is_protein);
         let nucleic = nucleic_terminal_flags(&kept);
         for (index, residue) in kept.iter_mut().enumerate() {
             // Amber has no 5'-phosphate terminal residues: drop the phosphate.
@@ -498,7 +540,8 @@ impl SystemBuilder {
             let (n_terminal, c_terminal) =
                 terminal.get(&residue_index).copied().unwrap_or_default();
             let is_nucleic = pdb::NUCLEIC_RESIDUES.contains(&name);
-            let is_ion = pdb::is_metal_ion(name);
+            let is_ion = ions.contains(&residue_key(residue));
+            let is_cap = caps.contains(&residue_key(residue));
             // A GLYCAM code is used only when the residue's heavy atoms fit
             // it; otherwise a same-named CCD component (e.g. ASA) wins.
             let glycam_fits = |template: &Template| {
@@ -510,11 +553,32 @@ impl SystemBuilder {
             };
             let chosen = if PROTEIN_RESIDUES.contains(&name) {
                 Ok(self.templates.protein(name, n_terminal, c_terminal))
+            } else if is_cap {
+                // wwPDB NH2 is Amber's NHE.
+                let template = if name == "NH2" { "NHE" } else { name };
+                Ok(self.templates.protein(template, n_terminal, c_terminal))
             } else if is_nucleic {
                 let (five, three) = nucleic.get(&residue_index).copied().unwrap_or((true, true));
                 Ok(self.templates.nucleic(name, five, three))
             } else if is_ion {
-                Ok(self.templates.ion(&name.to_ascii_uppercase()))
+                let template = self.templates.ion(&name.to_ascii_uppercase());
+                match template {
+                    Some(template)
+                        if self
+                            .parameters
+                            .nonbonded(&template.atoms[0].atom_type)
+                            .is_err() =>
+                    {
+                        Err(BuildError::UnsupportedResidue {
+                            residue: residue.reference.to_string(),
+                            reason: format!(
+                                "no TIP3P ion parameters for {} (Joung-Cheatham monovalent and Li/Merz 12-6 multivalent sets)",
+                                template.atoms[0].atom_type
+                            ),
+                        })
+                    }
+                    template => Ok(template),
+                }
             } else if let Some(reason) = carbohydrate_errors
                 .get(&residue_key(residue))
                 .filter(|reason| reason.contains(crate::carbohydrate::LIBRARY_REFUSAL))
@@ -620,7 +684,7 @@ impl SystemBuilder {
                 .map(|atom| (atom.name.as_str(), atom))
                 .collect::<HashMap<_, _>>();
             let generated_glycan_hydrogens =
-                if PROTEIN_RESIDUES.contains(&name) || is_nucleic || is_ion {
+                if PROTEIN_RESIDUES.contains(&name) || is_cap || is_nucleic || is_ion {
                     HashMap::new()
                 } else {
                     glycan_hydrogen_positions(template, residue, &kept)
@@ -638,7 +702,7 @@ impl SystemBuilder {
             // atoms remain hard errors because inventing peptide connectivity
             // would hide a genuinely incomplete model.
             let protein_heavy_transform = if !missing.is_empty()
-                && (PROTEIN_RESIDUES.contains(&name) || is_nucleic)
+                && (PROTEIN_RESIDUES.contains(&name) || is_cap || is_nucleic)
                 && missing
                     .iter()
                     .all(|atom| !matches!(atom.as_str(), "N" | "CA" | "C" | "O"))
@@ -741,12 +805,12 @@ impl SystemBuilder {
             });
         }
 
-        // Standard peptide bonds.
+        // Standard peptide bonds (caps included).
         for (first_index, pair) in kept.windows(2).enumerate() {
             let second_index = first_index + 1;
             if pair[0].reference.chain == pair[1].reference.chain
-                && PROTEIN_RESIDUES.contains(&pair[0].reference.name.as_str())
-                && PROTEIN_RESIDUES.contains(&pair[1].reference.name.as_str())
+                && is_protein(&pair[0])
+                && is_protein(&pair[1])
                 && let (Some(&first), Some(&second)) = (
                     residue_atom.get(&(first_index, "C".into())),
                     residue_atom.get(&(second_index, "N".into())),
@@ -1037,6 +1101,75 @@ fn is_metal_element(element: u8) -> bool {
     matches!(element, 12 | 20 | 25 | 26 | 27 | 28 | 29 | 30 | 48 | 80)
 }
 
+/// Protein caps bonded to their chain: ACE before a residue (its C within
+/// 2 A of the next residue's N), NME and NH2 after one (N within 2 A of the
+/// previous residue's C).  They take the ff14SB ACE/NME/NHE templates; a cap
+/// that is not bonded is left to the generic force field.  Amber names are
+/// accepted (NHE as a lone N is NH2; CCD NHE is CHES), and NME's methyl
+/// carbon (wwPDB C) is renamed CH3 as in the template.
+fn protein_caps(residues: &mut [PdbResidue]) -> HashSet<pdb::ResidueKey> {
+    let position = |residue: &PdbResidue, name: &str| {
+        residue
+            .atoms
+            .iter()
+            .find(|atom| atom.name == name)
+            .map(|atom| atom.position)
+    };
+    let heavy = |residue: &PdbResidue| {
+        residue
+            .atoms
+            .iter()
+            .filter(|atom| !matches!(atom.element.as_str(), "H" | "D"))
+            .map(|atom| atom.name.clone())
+            .collect::<BTreeSet<_>>()
+    };
+    let mut caps = HashSet::new();
+    for index in 0..residues.len() {
+        let names = heavy(&residues[index]);
+        if residues[index].reference.name == "NHE" && names.iter().eq(["N"].iter()) {
+            residues[index].reference.name = "NH2".into();
+        }
+        let residue = &residues[index];
+        let same_chain_protein = |other: &PdbResidue| {
+            other.reference.chain == residue.reference.chain
+                && PROTEIN_RESIDUES.contains(&other.reference.name.as_str())
+        };
+        let bonded = |carbon: Option<Vec3>, nitrogen: Option<Vec3>| matches!((carbon, nitrogen), (Some(c), Some(n)) if c.distance2(n) <= 2.0 * 2.0);
+        let cap = match residue.reference.name.as_str() {
+            "ACE" => {
+                names
+                    .iter()
+                    .all(|name| matches!(name.as_str(), "C" | "O" | "CH3"))
+                    && residues.get(index + 1).is_some_and(|next| {
+                        same_chain_protein(next)
+                            && bonded(position(residue, "C"), position(next, "N"))
+                    })
+            }
+            "NME" | "NH2" => {
+                names
+                    .iter()
+                    .all(|name| matches!(name.as_str(), "N" | "C" | "CH3"))
+                    && (residue.reference.name == "NME" || names.len() == 1)
+                    && index > 0
+                    && same_chain_protein(&residues[index - 1])
+                    && bonded(position(&residues[index - 1], "C"), position(residue, "N"))
+            }
+            _ => false,
+        };
+        if cap {
+            caps.insert(residue_key(residue));
+            if residue.reference.name == "NME" {
+                for atom in &mut residues[index].atoms {
+                    if atom.name == "C" {
+                        atom.name = "CH3".into();
+                    }
+                }
+            }
+        }
+    }
+    caps
+}
+
 /// Remove the anomeric-side copy of every glycosidic atom deposited twice
 /// (see [`crate::carbohydrate::duplicated_anomeric_atoms`]).  Records that
 /// name the removed copy no longer find it and are ignored.
@@ -1135,7 +1268,10 @@ fn nucleic_terminal_flags(residues: &[PdbResidue]) -> HashMap<usize, (bool, bool
     flags
 }
 
-fn protein_terminal_flags(residues: &[PdbResidue]) -> HashMap<usize, (bool, bool)> {
+fn protein_terminal_flags(
+    residues: &[PdbResidue],
+    is_protein: impl Fn(&PdbResidue) -> bool,
+) -> HashMap<usize, (bool, bool)> {
     let position = |residue: &PdbResidue, name: &str| {
         residue
             .atoms
@@ -1145,7 +1281,7 @@ fn protein_terminal_flags(residues: &[PdbResidue]) -> HashMap<usize, (bool, bool
     };
     let mut by_chain: HashMap<&str, Vec<usize>> = HashMap::new();
     for (index, residue) in residues.iter().enumerate() {
-        if PROTEIN_RESIDUES.contains(&residue.reference.name.as_str()) {
+        if is_protein(residue) {
             by_chain
                 .entry(&residue.reference.chain)
                 .or_default()
@@ -1207,6 +1343,7 @@ fn resolve_carbohydrates(
     links: &mut [pdb::DeclaredLink],
     inferred: &mut Vec<pdb::DeclaredLink>,
     library: &CarbohydrateLibrary,
+    ions: &HashSet<pdb::ResidueKey>,
     warnings: &mut Vec<BuildWarning>,
 ) -> HashMap<pdb::ResidueKey, String> {
     use crate::carbohydrate::{
@@ -1219,12 +1356,15 @@ fn resolve_carbohydrates(
             && !pdb::NUCLEIC_RESIDUES.contains(&name)
             && !pdb::is_water(name)
             && !pdb::is_free_ion(name)
-            && !pdb::is_metal_ion(name)
-            && !matches!(name, "ROH" | "OME" | "SO3" | "MEX" | "ACX" | "TBT")
+            && !ions.contains(&residue_key(residue))
+            && !matches!(
+                name,
+                "ROH" | "OME" | "SO3" | "MEX" | "ACX" | "TBT" | "ACE" | "NME" | "NH2"
+            )
     };
     let bonding = |residue: &PdbResidue| {
         let name = residue.reference.name.as_str();
-        !pdb::is_water(name) && !pdb::is_free_ion(name) && !pdb::is_metal_ion(name)
+        !pdb::is_water(name) && !pdb::is_free_ion(name) && !ions.contains(&residue_key(residue))
     };
     // Heavy atoms of every residue that can bond, on a 2.5 A grid.
     let cell = |position: Vec3| {

@@ -355,3 +355,65 @@ fn leaving_anomeric_oxygens_of_linked_sugars_are_removed() {
         2
     );
 }
+
+/// D4: protein caps and monatomic ions are not carbohydrates.  ACE and NH2
+/// take the ff14SB ACE and NHE templates, bonded to their chains; iodide,
+/// bromide, caesium, strontium and iron(III) take their Amber ion templates
+/// (Joung-Cheatham, Li/Merz 12-6).  All failed with "too few heavy atoms for
+/// a carbohydrate residue".
+#[test]
+fn caps_and_monatomic_ions_take_their_amber_templates() {
+    let pdb = include_str!("fixtures/prepare/caps_and_ions.pdb");
+    for repair in [false, true] {
+        let prepared = builder(ComponentLibrary::new(), repair)
+            .prepare_pdb_str(pdb)
+            .unwrap_or_else(|error| panic!("repair {repair}: {error}"));
+        let names = residue_names(&prepared);
+        for expected in ["ACE", "NHE", "IOD", "BR", "CS", "SR", "FE"] {
+            assert!(
+                names.contains(&expected.to_string()),
+                "{expected} {names:?}"
+            );
+        }
+        // ACE-SER-LEU (-1), PRO-LEU-NHE (+1), I- Br- Cs+ Sr2+ Fe3+ (+4).
+        assert!((prepared.report().solute_charge - 4.0).abs() < 1.0e-6);
+        assert!(has_bond_between(&prepared, "A/ACE0/C", "A/SER1/N"));
+        assert!(has_bond_between(&prepared, "I/LEU303/C", "I/NHE304/N"));
+        // Capped termini are not charged termini.
+        let atoms = prepared.atoms();
+        let serine_n = (0..atoms.len())
+            .find(|&a| label(&prepared, a) == "A/SER1/N")
+            .unwrap();
+        assert_eq!(atoms[serine_n].atom_type(), "N");
+        let iron = atoms.iter().find(|atom| atom.name() == "FE").unwrap();
+        assert!((iron.charge() - 3.0).abs() < 1.0e-9);
+    }
+}
+
+/// D25: wwPDB's free nucleobases (ADE, CYT, GUA, THY, URA) and CHES (NHE)
+/// share names with legacy force-field nucleotides and Amber's amide cap;
+/// they keep their wwPDB meaning and are small molecules for OpenFF Sage
+/// (heavy atoms of the CCD ideal coordinates of ADE).
+#[test]
+fn free_adenine_is_a_small_molecule() {
+    let pdb = "\
+HETATM    1  N9  ADE A   1      -0.655  -0.000  -2.079  1.00  0.00           N
+HETATM    2  C8  ADE A   1       0.680  -0.000  -2.352  1.00  0.00           C
+HETATM    3  N7  ADE A   1       1.360  -0.000  -1.242  1.00  0.00           N
+HETATM    4  C5  ADE A   1       0.507   0.005  -0.190  1.00  0.00           C
+HETATM    5  C6  ADE A   1       0.660  -0.000   1.205  1.00  0.00           C
+HETATM    6  N6  ADE A   1       1.919  -0.000   1.780  1.00  0.00           N
+HETATM    7  N1  ADE A   1      -0.432  -0.000   1.962  1.00  0.00           N
+HETATM    8  C2  ADE A   1      -1.637  -0.000   1.423  1.00  0.00           C
+HETATM    9  N3  ADE A   1      -1.829  -0.000   0.121  1.00  0.00           N
+HETATM   10  C4  ADE A   1      -0.796  -0.000  -0.715  1.00  0.00           C
+END
+";
+    let fixer = glysys::StructureFixer::new(glysys::FixOptions::default()).unwrap();
+    assert_eq!(fixer.component_requests(pdb).unwrap(), ["ADE"]);
+    let prepared = builder(ccd(&["ADE"]), true).prepare_pdb_str(pdb).unwrap();
+    assert!(prepared.report().warnings.iter().any(
+        |w| matches!(w, BuildWarning::SmallMoleculeParameterized(m) if m.contains("A/ADE/1"))
+    ));
+    assert_eq!(prepared.atom_count(), 15);
+}

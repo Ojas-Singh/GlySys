@@ -220,12 +220,14 @@ pub(crate) fn load(
         .map(|(key, name, parent)| ((key.clone(), name.clone()), parent.clone()))
         .collect::<HashMap<_, _>>();
     for residue in raw.residues {
-        let (name, variant) = chemistry::residue_alias(&residue.reference.name);
-        let heavy = residue
+        let heavy_names = residue
             .atoms
             .iter()
             .filter(|atom| !matches!(atom.element.as_str(), "H" | "D"))
-            .count();
+            .map(|atom| atom.name.as_str())
+            .collect::<Vec<_>>();
+        let (name, variant) = chemistry::residue_alias_of(&residue.reference.name, &heavy_names);
+        let heavy = heavy_names.len();
         let key = ResidueKey {
             chain: residue.reference.chain.clone(),
             number: residue.reference.number,
