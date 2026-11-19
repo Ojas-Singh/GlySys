@@ -134,13 +134,31 @@ fn f32_from_fixed(lo: u32, hi: u32) -> f32 {
   return f32(bitcast<i32>(hi)) + f32(lo) * 2.3283064365386963e-10;
 }
 
+// The words hold values in (-2^31, 2^31) (kcal/mol, or kcal/mol/A for a
+// gradient). A term or a running sum beyond that would saturate or wrap
+// around into a wrong value of either sign, which a minimiser takes for a
+// real one (a clash at 1e11 kcal/mol read as -2.1e9); such an evaluation is
+// flagged instead, and the host refuses it.
 fn acc_add(word: u32, v: f32) {
   if (v == 0.0) { return; }
+  if (!(abs(v) < 2147483520.0)) {
+    atomicStore(&aux[tc.work3.z], STATUS_FIXED_RANGE);
+    return;
+  }
   let x = fixed_from_f32(v);
   let old = atomicAdd(&acc[word], x.x);
   let carry = select(0u, 1u, old + x.x < old);
   let hi = x.y + carry;
-  if (hi != 0u) { atomicAdd(&acc[word + 1u], hi); }
+  if (hi != 0u) {
+    // Signed overflow of the high word: both operands of one sign and a
+    // result of the other. (A sum that passes the limit on its way to a
+    // representable total is flagged too; no physical total comes near.)
+    let before = atomicAdd(&acc[word + 1u], hi);
+    let after = before + hi;
+    if (((before ^ hi) & 0x80000000u) == 0u && ((before ^ after) & 0x80000000u) != 0u) {
+      atomicStore(&aux[tc.work3.z], STATUS_FIXED_RANGE);
+    }
+  }
 }
 
 fn acc_read(word: u32) -> f32 {
@@ -153,6 +171,7 @@ fn acc_clear(word: u32) {
 }
 
 const STATUS_NONFINITE: u32 = 4u;
+const STATUS_FIXED_RANGE: u32 = 11u;
 
 fn add_gradient(atom: u32, g: vec3<f32>) {
   if (!all(abs(g) < vec3<f32>(1e18))) {

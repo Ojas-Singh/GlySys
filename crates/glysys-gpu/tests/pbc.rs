@@ -668,6 +668,91 @@ fn pbc_eval_is_bitwise_deterministic() {
     });
 }
 
+/// A minimiser's trial step out of a clash can land atoms a few tenths of an
+/// angstrom apart: energies of 1e9-1e11 kcal/mol. The tiled engine sums in
+/// fixed point with a range of 2^31 kcal/mol; beyond it the sum used to
+/// saturate and wrap without a flag (a clash the CPU scored at 1.4e11
+/// kcal/mol came back as -2.1e9), so a GPU-scored minimisation of a freshly
+/// solvated box accepted such steps and ended at 1e11-1e14 kcal/mol. The
+/// device must either agree with the CPU or flag the evaluation.
+#[test]
+fn tiled_engine_flags_energies_beyond_its_fixed_point_range() {
+    pollster::block_on(async {
+        let _guard = gpu_test_guard();
+        let system = solvated_system(6.0);
+        let cutoff = 4.0;
+        let ctx = setup(&system, cutoff, 1.5).await;
+        let field = PbcForceField::new(&system, vec![]).unwrap();
+        let backend = ReactionField::new(cutoff, 78.5).unwrap();
+        let minimized = minimized_coords(&system);
+        let waters = classify_waters(&system);
+        // Water `moved` placed with its oxygen `distance` from the oxygen of
+        // water `fixed`.
+        let clash = |coords: &mut [Vec3], fixed: usize, moved: usize, distance: f64| {
+            let target = coords[waters[fixed][0]];
+            let origin = coords[waters[moved][0]];
+            for &atom in &waters[moved] {
+                let p = coords[atom];
+                coords[atom] = Vec3 {
+                    x: p.x - origin.x + target.x + distance,
+                    y: p.y - origin.y + target.y,
+                    z: p.z - origin.z + target.z,
+                };
+            }
+        };
+        let mut single = minimized.clone();
+        clash(&mut single, 0, 1, 0.3);
+        // several clashes, each one within range, together beyond it
+        let mut several = minimized.clone();
+        for k in 0..4 {
+            clash(&mut several, 10 * k + 2, 10 * k + 7, 0.54);
+        }
+        for (tag, coords, beyond) in [
+            ("minimized", minimized, false),
+            ("one clash", single, true),
+            ("four clashes", several, true),
+        ] {
+            let pairs: Vec<(usize, usize)> = cpu_list(&coords, &ctx.box_vec, cutoff, 1.5)
+                .iter()
+                .map(|&(a, b)| (a as usize, b as usize))
+                .collect();
+            let cpu = field
+                .evaluate(&coords, &ctx.box_vec, &pairs, &backend, cutoff)
+                .unwrap();
+            let cpu_nonbonded = cpu.components.van_der_waals + cpu.components.electrostatics;
+            assert_eq!(
+                cpu_nonbonded.abs() > 2f64.powi(31),
+                beyond,
+                "{tag}: CPU nonbonded energy {cpu_nonbonded:e}"
+            );
+            ctx.gpu.set_coordinates(&coords, ctx.box_f32, true);
+            let gpu = ctx.gpu.energy_and_forces(true).await.unwrap();
+            let status = ctx.gpu.dynamics_status().await.unwrap();
+            if beyond {
+                assert!(
+                    gpu.neighbor_overflow,
+                    "{tag}: GPU returned {:e} kcal/mol unflagged, CPU {cpu_nonbonded:e}",
+                    gpu.lj + gpu.rf
+                );
+                assert!(
+                    status.as_deref().is_some_and(|s| s.contains("fixed-point")),
+                    "{tag}: status {status:?}"
+                );
+            } else {
+                assert!(
+                    !gpu.neighbor_overflow && status.is_none(),
+                    "{tag}: {status:?}"
+                );
+                let gpu_nonbonded = gpu.lj + gpu.rf;
+                assert!(
+                    (gpu_nonbonded - cpu_nonbonded).abs() <= e_tol(cpu_nonbonded),
+                    "{tag}: GPU {gpu_nonbonded} vs CPU {cpu_nonbonded}"
+                );
+            }
+        }
+    });
+}
+
 #[test]
 fn cooperative_pbc_pair_kernel_matches_serial_force_results() {
     pollster::block_on(async {
