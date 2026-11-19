@@ -97,6 +97,8 @@ pub(crate) fn write_prmtop(system: &System) -> Result<String> {
         "%VERSION  VERSION_STAMP = V0001.000  DATE = 01/01/70  00:00:00"
     )
     .unwrap();
+    // sander stops at a topology without a title
+    text_section(&mut output, "TITLE", "20a4", "GlySys");
     let type_names = system
         .atoms
         .iter()
@@ -383,10 +385,11 @@ pub(crate) fn write_prmtop(system: &System) -> Result<String> {
     );
     int_section(&mut output, "JOIN_ARRAY", &vec![0; system.atoms.len()]);
     int_section(&mut output, "IROTAT", &vec![0; system.atoms.len()]);
-    string_section(
+    text_section(
         &mut output,
         "RADIUS_SET",
-        ["modified Bondi radii (mbondi2)"].into_iter(),
+        "1a80",
+        "modified Bondi radii (mbondi2)",
     );
     float_section(
         &mut output,
@@ -682,6 +685,9 @@ fn screen(element: u8) -> f64 {
     }
 }
 
+/// Every section holds at least one record: Fortran readers (sander) read one
+/// line for a section of no values, and otherwise read the next `%FLAG` line as
+/// data.
 fn int_section<T: std::fmt::Display>(output: &mut String, name: &str, values: &[T]) {
     writeln!(output, "%FLAG {name}").unwrap();
     writeln!(output, "%FORMAT(10I8)").unwrap();
@@ -691,12 +697,24 @@ fn int_section<T: std::fmt::Display>(output: &mut String, name: &str, values: &[
         }
         writeln!(output).unwrap();
     }
+    if values.is_empty() {
+        writeln!(output).unwrap();
+    }
 }
 
 fn float_section(output: &mut String, name: &str, values: &[f64]) {
     writeln!(output, "%FLAG {name}").unwrap();
     writeln!(output, "%FORMAT(5E16.8)").unwrap();
     write_floats(output, values, 5, 16, 8);
+    if values.is_empty() {
+        writeln!(output).unwrap();
+    }
+}
+
+fn text_section(output: &mut String, name: &str, format: &str, text: &str) {
+    writeln!(output, "%FLAG {name}").unwrap();
+    writeln!(output, "%FORMAT({format})").unwrap();
+    writeln!(output, "{text}").unwrap();
 }
 
 fn string_section<'a>(output: &mut String, name: &str, values: impl Iterator<Item = &'a str>) {
@@ -710,7 +728,7 @@ fn string_section<'a>(output: &mut String, name: &str, values: impl Iterator<Ite
             writeln!(output).unwrap();
         }
     }
-    if count % 20 != 0 {
+    if count % 20 != 0 || count == 0 {
         writeln!(output).unwrap();
     }
 }

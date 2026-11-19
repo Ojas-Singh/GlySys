@@ -825,3 +825,36 @@ fn amber_water_is_written_as_tleap_writes_it() {
         .count();
     assert_eq!(settles, waters);
 }
+
+#[test]
+fn amber_topology_has_what_sander_reads() {
+    // sander (AmberTools 24.8) stopped at "Flag TITLE not found in PARM file",
+    // and with a title added crashed in rdparm reading the %FLAG line after
+    // the empty HBOND_ACOEF section as data.
+    let system = SystemBuilder::new(BuildOptions {
+        padding_angstrom: 8.0,
+        ..BuildOptions::default()
+    })
+    .unwrap()
+    .prepare_pdb_str(DIPEPTIDE)
+    .unwrap();
+    let prmtop = &system.bundle_strings().unwrap()["system.prmtop"];
+    let lines = prmtop.lines().collect::<Vec<_>>();
+    assert!(lines[0].starts_with("%VERSION"));
+    assert_eq!(&lines[1..4], ["%FLAG TITLE", "%FORMAT(20a4)", "GlySys"]);
+    for (index, line) in lines.iter().enumerate() {
+        if line.starts_with("%FLAG") {
+            assert!(lines[index + 1].starts_with("%FORMAT"), "{line}");
+            let record = lines.get(index + 2).copied().unwrap_or("%FLAG");
+            assert!(!record.starts_with('%'), "{line} has no record");
+        }
+    }
+    let radius_set = lines
+        .iter()
+        .position(|line| *line == "%FLAG RADIUS_SET")
+        .unwrap();
+    assert_eq!(
+        &lines[radius_set + 1..radius_set + 3],
+        ["%FORMAT(1a80)", "modified Bondi radii (mbondi2)"]
+    );
+}
