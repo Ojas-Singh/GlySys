@@ -96,13 +96,8 @@ pub struct PbcPacking {
     /// Size the tile lists for this many times the present density. A
     /// barostat that compresses the box needs the room.
     pub tile_density_headroom: f64,
-    /// Evaluate each pair once (the half tile list) instead of from both of
-    /// its blocks (the full list, the default). The half list halves the pair
-    /// work but adds the tile atoms' gradients up in a separate pass; on the
-    /// GB10 that costs more than it saves for 7,700 to 24,000 atoms.
-    pub half_pair_list: bool,
-    /// Workgroups that share one block's tiles in the pair kernel; 0 chooses
-    /// from the system size. For tuning.
+    /// Workgroups that share one block's tiles in the tiled pair kernel; 0
+    /// chooses from the system size. For tuning.
     pub pair_list_splits: u32,
 }
 
@@ -376,7 +371,6 @@ impl PbcPacking {
             cutoff,
             box_angstrom: b,
             tile_density_headroom: 1.0,
-            half_pair_list: false,
             pair_list_splits: 0,
         })
     }
@@ -855,10 +849,7 @@ impl ResidentPbc {
                 n,
                 packing.box_angstrom.map(|b| b / shrink),
                 packing.limit,
-                crate::pbc_tiles::PairList {
-                    half: packing.half_pair_list,
-                    splits: packing.pair_list_splits,
-                },
+                packing.pair_list_splits,
             )?;
             if n > 4_000_000 {
                 return Err(Error::Capacity);
@@ -1713,7 +1704,7 @@ impl ResidentPbc {
         resort: bool,
     ) -> Vec<(usize, u32)> {
         let mut expanded = Vec::with_capacity(jobs.len() + 12);
-        if let Some(tiles) = &self.tiles {
+        if self.tiles.is_some() {
             for &(pipeline, groups) in jobs {
                 match pipeline {
                     0 => {
@@ -1727,7 +1718,11 @@ impl ResidentPbc {
                         }
                     }
                     2 => {
-                        expanded.push(self.tile_job(tiles.pair_kernel(energy)));
+                        expanded.push(self.tile_job(if energy {
+                            TileKernel::PairEnergy
+                        } else {
+                            TileKernel::PairForces
+                        }));
                         // The mesh adds its gradient to the pair gradient.
                         if self.mesh.is_some() {
                             for kernel in PmeMesh::chain(energy) {

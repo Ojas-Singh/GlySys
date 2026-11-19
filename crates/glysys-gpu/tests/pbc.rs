@@ -853,9 +853,10 @@ fn resident_settle_nve_tracks_cpu_step() {
         // Not bit for bit: the last step of a batch runs the pipelines that
         // also sum energies, which round the forces differently, and the
         // single steps above were each followed by a static evaluation of
-        // every term. Six steps apart, the two runs differ by 9.5e-7 A/ps
-        // (full pair list) and 1.2e-6 (half list) at most on the GB10; a wrong
-        // constraint order or a stale force is orders of magnitude more.
+        // every term. Six steps apart the two runs differed by 9.5e-7 A/ps
+        // on the GB10, and by 1.2e-6 with a pair list (since withdrawn) that
+        // summed the forces in another order; a wrong constraint order or a
+        // stale force is orders of magnitude more.
         for (a, b) in a
             .coordinates
             .iter()
@@ -1444,24 +1445,17 @@ fn nonbonded_kernels_agree_on_a_protein_with_disulfide_bonds() {
         let cell = [box_vec[0] as f32, box_vec[1] as f32, box_vec[2] as f32];
         let context = GpuContext::new(GpuContextOptions::default()).await.unwrap();
         let mut results = Vec::new();
-        // The tiled kernel with the full and the half pair list, each with
-        // one and with several workgroups per block, against the other two.
-        let tiled = |half: bool, splits: u32| {
+        // The tiled kernel with the automatic number of workgroups per block,
+        // with one and with five, against the other two kernels.
+        let tiled = |splits: u32| {
             let mut packing = PbcPacking::new(&system, cutoff, skin).unwrap();
-            packing.half_pair_list = half;
             packing.pair_list_splits = splits;
-            (
-                PbcKernel::Tiles,
-                packing,
-                format!("tiles half {half} splits {splits}"),
-            )
+            (PbcKernel::Tiles, packing, format!("tiles splits {splits}"))
         };
         for (kernel, packing, label) in [
-            tiled(false, 0),
-            tiled(false, 1),
-            tiled(false, 5),
-            tiled(true, 1),
-            tiled(true, 4),
+            tiled(0),
+            tiled(1),
+            tiled(5),
             (
                 PbcKernel::Csr,
                 PbcPacking::new(&system, cutoff, skin).unwrap(),

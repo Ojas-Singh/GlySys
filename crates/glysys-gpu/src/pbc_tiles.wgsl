@@ -2,21 +2,14 @@
 //!
 //! Atoms are ordered along a Hilbert curve of a fine periodic grid and grouped
 //! into blocks of 32. Every Verlet rebuild recomputes the block bounding boxes
-//! and, for each block I, the atoms of the other blocks that lie within
+//! and, for each block I, the atoms of every other block that lie within
 //! cutoff + skin of block I's box. Those atoms are packed into 32-wide tiles,
 //! preceded by block I's own diagonal tile, with one exclusion mask per block
-//! atom. Excluded and 1-4 pairs are masked here; 1-4 pairs are evaluated by the
-//! per-term bonded kernel with their Amber scales (OpenMM exceptions).
-//!
-//! Two list kinds. The half list (`HALF_LIST`, `nb_half`, the default) lists
-//! for block I only the atoms of blocks J > I, and in the diagonal tile only
-//! the pairs whose second atom comes later in the block, so every pair is
-//! evaluated once: the gradient of a tile atom is summed over the block atoms
-//! in workgroup memory and stored for its tile slot, and the finalize pass
-//! adds up the slots an atom occupies, which the rebuild records per atom.
-//! The full list (`nb_tiles`) lists every other block's atoms and evaluates
-//! each pair from both of its blocks, so a block writes its own pair
-//! gradients directly, for twice the pair work.
+//! atom. Each pair is evaluated from both of its blocks, so a block's pair
+//! gradients are computed by the workgroups of that block alone, without
+//! atomics or a j-scatter. Excluded and 1-4 pairs are masked here; 1-4 pairs
+//! are evaluated by the per-term bonded kernel with their Amber scales
+//! (OpenMM exceptions).
 //!
 //! Electrostatics are reaction field or, with `PME`, the direct-space part of
 //! particle-mesh Ewald: regular pairs use `qq erfc(alpha r)/r` and every
@@ -39,7 +32,7 @@ struct TileConfig {
   sizes: vec4<u32>,     // atoms, blocks, tiles per block, far-exclusion offset in `atoms`
   box_: vec4<f32>,      // Lx, Ly, Lz, cutoff
   rf: vec4<f32>,        // krf, crf, list radius (cutoff + skin), half skin
-  grid: vec4<u32>,      // sort cells per axis (2^bits), bits, half-list workgroups per block, bucket count
+  grid: vec4<u32>,      // sort cells per axis (2^bits), bits, pair workgroups per block, bucket count
   work: vec4<u32>,      // `work` offsets: order, bucket of atom, counts, starts
   work2: vec4<u32>,     // `work` offsets: scan partials, block tiles, tile atoms, tile masks
   work3: vec4<u32>,     // `work` offsets: reference positions, counters; aux status, aux rebuild
@@ -48,7 +41,6 @@ struct TileConfig {
   offsets: vec4<u32>,   // `terms` offsets: bonds, angles, torsions; exceptions offset in `atoms`
   ewald: vec4<f32>,     // 2 / cutoff^2, Ewald coefficient, spare, spare
   ewald_terms: vec4<u32>, // excluded-pair corrections: all, without rigid water; `terms` offset; spare
-  half: vec4<u32>,      // half list: `work` offsets of slot counts and slots per atom; slots per atom; `slot_grad` offset of block-atom parts
   // Degree-15 polynomials in u = 2 r^2 / cutoff^2 - 1 (monomial coefficients,
   // fitted on the host): alpha^3 P_F and alpha P_V of the Ewald pair term.
   ewald_force: array<vec4<f32>, 4>,
@@ -81,15 +73,13 @@ struct Special { other: u32, scee: f32, scnb: f32, spare: u32 }
 // The same `work` buffer viewed without atomics for kernels that only read
 // it. Atomic loads of shared words would serialize across workgroups.
 @group(0) @binding(13) var<storage, read> work_ro: array<u32>;
-// Half list: the gradient of the atom in each tile slot (index 32 tile +
-// slot), then the block atoms' gradients from the second and later of the
-// workgroups that share a block's tiles (index (S block + w) 32 + lane).
-@group(0) @binding(14) var<storage, read_write> slot_grad: array<vec4<f32>>;
+// The block atoms' pair gradients from the second and later of the
+// workgroups that share a block's tiles, index (S block + w) 32 + lane.
+@group(0) @binding(14) var<storage, read_write> part_grad: array<vec4<f32>>;
 
 override COMPUTE_ENERGY: bool = false;
 override INCLUDE_CONSTRAINED: bool = true;
 override PME: bool = false;
-override HALF_LIST: bool = false;
 
 const U32MAX: u32 = 4294967295u;
 const COULOMB: f32 = 332.063713299;
@@ -181,24 +171,6 @@ fn add_gradient(atom: u32, g: vec3<f32>) {
 // Energy slots: 0 LJ, 1 electrostatics, 2 evaluated directed pairs, 3 virial,
 // 4 intermolecular pair virial, 5 bonds, 6 angles, 7 proper, 8 improper.
 fn energy_word(slot: u32) -> u32 { return 6u * n_atoms() + 2u * slot; }
-
-// Half list: the tile slots that hold an atom. The rebuild appends each slot
-// with an atomic counter, so their order is not fixed; the finalize pass sums
-// them in fixed point, whose sum does not depend on the order: a coarse word
-// with scale 2^8 and the remainder with scale 2^30 per component (below 2^21
-// each, so a word holds the slots of any atom). Gradients of 2^22 kcal/mol/A
-// or more are refused as non-finite.
-fn slot_count_idx(atom: u32) -> u32 { return tc.half.x + atom; }
-fn slot_idx(atom: u32, k: u32) -> u32 { return tc.half.y + tc.half.z * atom + k; }
-
-fn record_slot(atom: u32, slot: u32) {
-  let k = atomicAdd(&work[slot_count_idx(atom)], 1u);
-  if (k < tc.half.z) {
-    atomicStore(&work[slot_idx(atom, k)], slot);
-  } else {
-    atomicStore(&work[counter_idx(1u)], 1u);
-  }
-}
 
 // ---------------------------------------------------------------------------
 // Rebuild control. A rebuild is requested by a coordinate upload (aux flag)
@@ -440,7 +412,6 @@ fn block_bounds(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocati
     atomicStore(&work[k + 2u], bits.z);
     cached = vec4<f32>(p, bitcast<f32>(atom));
     blocks[rank_idx(atom)] = vec4<f32>(bitcast<f32>(32u * block + lid), 0.0, 0.0, 0.0);
-    if (HALF_LIST) { atomicStore(&work[slot_count_idx(atom)], 0u); }
   }
   // Sorted copy of the rebuild positions (w = atom index bits, all-ones for
   // padding) so tile building reads candidate blocks contiguously and
@@ -601,9 +572,7 @@ fn tile_build(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation
   var total = 0u;
   for (var first = 0u; first < blocks_total; first += 64u) {
     let other = first + lid;
-    // The half list takes each pair of blocks once, from the lower block.
-    let near = other < blocks_total && other != block && (!HALF_LIST || other > block)
-      && box_gap2(block, other) < radius2;
+    let near = other < blocks_total && other != block && box_gap2(block, other) < radius2;
     let candidate = ballot64(lid, near);
     if (near) { tb_candidates[candidate.x] = other; }
     atomicStore(&tb_masks[lid], 0u);
@@ -633,7 +602,6 @@ fn tile_build(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation
       let tile = start + 1u + index / 32u;
       let slot = index % 32u;
       atomicStore(&work[tile_atom_idx(tile, slot)], partner);
-      if (HALF_LIST) { record_slot(partner, 32u * tile + slot); }
       clear_window_exclusions(partner, tile, slot);
     }
     total += added;
@@ -653,10 +621,7 @@ fn tile_build(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation
     atomicStore(&work[tile_atom_idx(start + 1u + slot / 32u, slot % 32u)], U32MAX);
   }
   // Diagonal tile: the block's own atoms, without i == j or exclusions.
-  if (lid < 32u) {
-    atomicStore(&work[tile_atom_idx(start, lid)], tb_block_atom[lid]);
-    if (HALF_LIST && tb_block_atom[lid] != U32MAX) { record_slot(tb_block_atom[lid], 32u * start + lid); }
-  }
+  if (lid < 32u) { atomicStore(&work[tile_atom_idx(start, lid)], tb_block_atom[lid]); }
   let row = lane;
   let row_atom = tb_block_atom[row];
   for (var t = half; t < tiles; t += 2u) {
@@ -666,9 +631,7 @@ fn tile_build(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation
         let window = tb_block_window[row];
         for (var s = 0u; s < 32u; s++) {
           let other = tb_block_atom[s];
-          // The half list keeps a pair of the block in the row of its first atom.
-          let listed = select(s != row, s > row, HALF_LIST);
-          if (listed && other != U32MAX && !window_excludes(window, row_atom, other)) {
+          if (s != row && other != U32MAX && !window_excludes(window, row_atom, other)) {
             keep |= 1u << s;
           }
         }
@@ -732,7 +695,7 @@ var<workgroup> pair_red2: array<vec4<f32>, 128>;
 fn nb_tiles(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
   // `tc.grid.z` workgroups may share a block's tiles (tile t goes to
   // workgroup t mod the count): the first stores the block atoms' gradients
-  // in `pair_grad`, the others for their lanes in `slot_grad`.
+  // in `pair_grad`, the others for their lanes in `part_grad`.
   let splits = max(tc.grid.z, 1u);
   let index = wide_index(group);
   let block = index / splits;
@@ -840,7 +803,7 @@ fn nb_tiles(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_i
       if (split == 0u) {
         pair_grad[atom] = vec4<f32>(total.xyz, 0.0);
       } else {
-        slot_grad[tc.half.w + 32u * (splits * block + split) + lane] = vec4<f32>(total.xyz, 0.0);
+        part_grad[32u * (splits * block + split) + lane] = vec4<f32>(total.xyz, 0.0);
       }
     }
     if (COMPUTE_ENERGY) {
@@ -864,181 +827,6 @@ fn nb_tiles(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_i
       acc_add(energy_word(2u), pair_red[0].w);
       acc_add(energy_word(3u), 0.5 * pair_red2[0].z);
       acc_add(energy_word(4u), 0.5 * pair_red2[0].w);
-    }
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Pair forces of the half list. A 64-lane workgroup owns one block, or one of
-// `tc.grid.z` workgroups that share a block's tiles (tile t goes to workgroup
-// t mod the count), so that a small system still fills the device. Each
-// 32-lane half takes one tile per round. First every lane holds a block atom
-// and walks the 32 tile atoms, as `nb_tiles` does, keeping the pair force
-// magnitude of each pair in workgroup memory; then every lane holds a tile
-// atom and walks the 32 block atoms, summing the tile atom's gradient from
-// the stored magnitudes and the same separation vectors, so the two sides of
-// a pair are equal and opposite to the last bit. A tile atom's gradient is
-// stored for its tile slot; a block atom's gradient is stored in `pair_grad`
-// by the first workgroup of its block and for its lane by each of the
-// others. Every store writes an element no other invocation writes, and the
-// finalize pass adds the parts up.
-
-var<workgroup> half_pos: array<vec4<f32>, 64>;
-var<workgroup> half_par: array<vec4<f32>, 64>;
-var<workgroup> half_atom: array<u32, 64>;
-var<workgroup> half_rows: array<vec4<f32>, 32>;
-// Pair force magnitudes of the two tiles: element (32 + 1) row + slot of
-// each half, padded so that both walks touch distinct banks.
-var<workgroup> half_force: array<f32, 2112>;
-var<workgroup> half_range: vec2<u32>;
-
-@compute @workgroup_size(64)
-fn nb_half(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
-  let splits = max(tc.grid.z, 1u);
-  let index = wide_index(group);
-  let block = index / splits;
-  let split = index - block * splits;
-  if (block >= n_blocks()) { return; }
-  if (lid == 0u) {
-    half_range = vec2<u32>(work_ro[tc.work2.y + 2u * block], work_ro[tc.work2.y + 2u * block + 1u]);
-  }
-  let range = workgroupUniformLoad(&half_range);
-  let half = lid >> 5u;
-  let lane = lid & 31u;
-  let center = blocks[2u * block].xyz;
-  let per_pair = blocks[2u * block].w != 0.0;
-  let atom = work_ro[tc.work.x + 32u * block + lane];
-  let valid = atom != U32MAX;
-  var pi = vec3<f32>(0.0);
-  var ai = vec4<f32>(0.0);
-  if (valid) {
-    pi = center + min_image(position(atom) - center);
-    ai = atoms[atom];
-  }
-  if (half == 0u) { half_rows[lane] = vec4<f32>(pi, 0.0); }
-  let cutoff2 = tc.box_.w * tc.box_.w;
-  let krf2 = 2.0 * tc.rf.x;
-  let qi = COULOMB * ai.z;
-  let ew_scale = tc.ewald.x;
-  let ef0 = tc.ewald_force[0];
-  let ef1 = tc.ewald_force[1];
-  let ef2 = tc.ewald_force[2];
-  let ef3 = tc.ewald_force[3];
-  var gradient = vec3<f32>(0.0);
-  var e_lj = 0.0;
-  var e_rf = 0.0;
-  var virial = 0.0;
-  var pair_virial = 0.0;
-  var evaluated = 0.0;
-  // Rounds in which this workgroup's first half has a tile.
-  let stride = 2u * splits;
-  var rounds = 0u;
-  if (range.y > split) { rounds = (range.y - split + stride - 1u) / stride; }
-  let forces = 1056u * half;
-  for (var round = 0u; round < rounds; round++) {
-    let t = split + stride * round + splits * half;
-    var mask = 0u;
-    var jp = vec4<f32>(0.0);
-    var jq = vec4<f32>(0.0);
-    var partner = U32MAX;
-    if (t < range.y) {
-      let tile = range.x + t;
-      partner = work_ro[tile_atom_idx(tile, lane)];
-      mask = work_ro[tile_mask_idx(tile, lane)];
-      if (partner != U32MAX) {
-        jq = atoms[partner];
-        jp = vec4<f32>(center + min_image(position(partner) - center), jq.z);
-      }
-    }
-    half_pos[lid] = jp;
-    half_par[lid] = jq;
-    half_atom[lid] = partner;
-    workgroupBarrier();
-    // Lane = block atom; the tile atoms one after another.
-    for (var k = 0u; k < 32u; k++) {
-      let pj = half_pos[32u * half + k];
-      var d = pi - pj.xyz;
-      if (per_pair) { d = min_image(d); }
-      let r2 = max(dot(d, d), 1e-12);
-      var fmag = 0.0;
-      if (((mask >> k) & 1u) != 0u && r2 < cutoff2) {
-        let qj = half_par[32u * half + k];
-        let inv_r = inverseSqrt(r2);
-        let inv_r2 = inv_r * inv_r;
-        let sigma = ai.x + qj.x;
-        let eps = ai.y * qj.y;
-        let s2 = sigma * sigma * inv_r2;
-        let s6 = s2 * s2 * s2;
-        let qq = qi * pj.w;
-        var coulomb = krf2;
-        let u = min(r2 * ew_scale - 1.0, 1.0);
-        if (PME) { coulomb = estrin16(ef0, ef1, ef2, ef3, u); }
-        fmag = 12.0 * eps * (s6 - s6 * s6) * inv_r2 + qq * (coulomb - inv_r * inv_r2);
-        gradient += fmag * d;
-        if (COMPUTE_ENERGY) {
-          e_lj += eps * (s6 * s6 - 2.0 * s6);
-          if (PME) {
-            e_rf += qq * (inv_r - estrin16(tc.ewald_energy[0], tc.ewald_energy[1],
-                                           tc.ewald_energy[2], tc.ewald_energy[3], u));
-          } else {
-            e_rf += qq * (inv_r + tc.rf.x * r2 - tc.rf.y);
-          }
-          let w = -fmag * r2;
-          virial += w;
-          if (bitcast<u32>(ai.w) != bitcast<u32>(qj.w)) { pair_virial += w; }
-          // Directed pairs, as the full list counts them.
-          evaluated += 2.0;
-        }
-      }
-      half_force[forces + 33u * lane + k] = fmag;
-    }
-    workgroupBarrier();
-    // Lane = tile atom; the block atoms one after another, with the
-    // separation vectors of the first walk.
-    let pj = half_pos[lid].xyz;
-    var gj = vec3<f32>(0.0);
-    for (var r = 0u; r < 32u; r++) {
-      var d = half_rows[r].xyz - pj;
-      if (per_pair) { d = min_image(d); }
-      gj -= half_force[forces + 33u * r + lane] * d;
-    }
-    if (half_atom[lid] != U32MAX && t < range.y) {
-      slot_grad[32u * (range.x + t) + lane] = vec4<f32>(gj, 0.0);
-    }
-    workgroupBarrier();
-  }
-  // The block atoms' gradients, the two halves in a fixed order. Every lane
-  // has passed the last barrier of the loop, so the tile arrays are free.
-  half_pos[lid] = vec4<f32>(gradient, evaluated);
-  half_par[lid] = vec4<f32>(e_lj, e_rf, virial, pair_virial);
-  workgroupBarrier();
-  if (half == 0u) {
-    let total = half_pos[lane] + half_pos[lane + 32u];
-    if (valid) {
-      if (!all(abs(total.xyz) < vec3<f32>(1e18))) { atomicStore(&aux[tc.work3.z], STATUS_NONFINITE); }
-      if (split == 0u) {
-        pair_grad[atom] = vec4<f32>(total.xyz, 0.0);
-      } else {
-        slot_grad[tc.half.w + 32u * (splits * block + split) + lane] = vec4<f32>(total.xyz, 0.0);
-      }
-    }
-  }
-  if (COMPUTE_ENERGY) {
-    workgroupBarrier();
-    for (var width = 32u; width > 0u; width >>= 1u) {
-      if (lid < width) {
-        half_pos[lid] += half_pos[lid + width];
-        half_par[lid] += half_par[lid + width];
-      }
-      workgroupBarrier();
-    }
-    if (lid == 0u) {
-      // Every pair was evaluated once.
-      acc_add(energy_word(0u), half_par[0].x);
-      acc_add(energy_word(1u), half_par[0].y);
-      acc_add(energy_word(2u), half_pos[0].w);
-      acc_add(energy_word(3u), half_par[0].z);
-      acc_add(energy_word(4u), half_par[0].w);
     }
   }
 }
@@ -1213,27 +1001,8 @@ fn finalize_forces(@builtin(global_invocation_id) id: vec3<u32>) {
   if (splits > 1u) {
     let rank = rank_of(i);
     for (var w = 1u; w < splits; w++) {
-      g += slot_grad[tc.half.w + 32u * (splits * (rank / 32u) + w) + rank % 32u].xyz;
+      g += part_grad[32u * (splits * (rank / 32u) + w) + rank % 32u].xyz;
     }
-  }
-  if (HALF_LIST) {
-    // The tile slots that hold the atom, in fixed point (see `record_slot`).
-    var coarse = vec3<i32>(0);
-    var fine = vec3<i32>(0);
-    let slots = min(work_ro[slot_count_idx(i)], tc.half.z);
-    for (var k = 0u; k < slots; k++) {
-      let v = slot_grad[work_ro[slot_idx(i, k)]].xyz;
-      if (!all(abs(v) < vec3<f32>(4194304.0))) {
-        atomicStore(&aux[tc.work3.z], STATUS_NONFINITE);
-        continue;
-      }
-      let c = round(v * 256.0);
-      // Exact: `c / 256` is within 1/512 of `v`, and the scalings are powers
-      // of two.
-      coarse += vec3<i32>(c);
-      fine += vec3<i32>(round((v - c / 256.0) * 1073741824.0));
-    }
-    g += vec3<f32>(coarse) / 256.0 + vec3<f32>(fine) / 1073741824.0;
   }
   acc_clear(6u * i);
   acc_clear(6u * i + 2u);
