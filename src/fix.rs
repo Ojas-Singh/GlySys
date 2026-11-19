@@ -48,6 +48,12 @@ pub struct FixOptions {
     pub model: u32,
     /// Preferred alternate location; otherwise `A`, then highest occupancy.
     pub altloc: Option<char>,
+    /// Identifiers read from mmCIF input (author by default).
+    pub mmcif_identifiers: crate::MmcifIdentifiers,
+    /// Format of the repaired structure: `None` writes PDB unless PDB
+    /// cannot hold the structure (see [`FixedStructure::format`]), then
+    /// mmCIF; `Some(Pdb)` fails instead; `Some(Mmcif)` always writes mmCIF.
+    pub output_format: Option<crate::StructureFormat>,
     /// pH used for side-chain protonation states.
     pub ph: f64,
     /// Model residues listed in SEQRES but absent from the coordinates.
@@ -73,6 +79,8 @@ impl Default for FixOptions {
         Self {
             model: 1,
             altloc: None,
+            mmcif_identifiers: crate::MmcifIdentifiers::Auth,
+            output_format: None,
             ph: 7.0,
             missing_residues: MissingResidues::All,
             replace_nonstandard: true,
@@ -192,8 +200,15 @@ pub struct FixReport {
 /// A repaired structure and the report describing what was changed.
 #[derive(Debug, Clone)]
 pub struct FixedStructure {
+    /// The repaired structure as text, in [`Self::format`]: PDB, or mmCIF
+    /// when PDB cannot hold it (more than 99,999 atoms, chain identifiers
+    /// longer than one character, residue numbers beyond 9999, names longer
+    /// than the PDB columns, coordinates beyond -999.999..9999.999 Å) or
+    /// when [`FixOptions::output_format`] asks for mmCIF. Both read back
+    /// with the same readers.
     pub pdb: String,
     pub report: FixReport,
+    pub format: crate::StructureFormat,
 }
 
 /// Reusable structure fixer with loaded residue libraries.
@@ -211,6 +226,7 @@ impl SystemBuilder {
         let options = FixOptions {
             model: self.options().model,
             altloc: self.options().altloc,
+            mmcif_identifiers: self.options().mmcif_identifiers,
             protonation: self.options().protonation.clone(),
             ..FixOptions::default()
         };
@@ -250,7 +266,12 @@ impl StructureFixer {
     /// Residue names in `contents` whose CCD definitions the fixer can use:
     /// ligands and modified residues without a built-in template.
     pub fn component_requests(&self, contents: &str) -> Result<Vec<String>> {
-        let raw = pdb::read_model(contents, self.options.model, self.options.altloc)?;
+        let raw = pdb::read_model(
+            contents,
+            self.options.model,
+            self.options.altloc,
+            self.options.mmcif_identifiers,
+        )?;
         let (work, _) = work::load(raw, &self.templates, &self.components);
         let mut names = work
             .residues
@@ -281,16 +302,21 @@ impl StructureFixer {
 
     pub fn fix_pdb(&self, path: impl AsRef<Path>) -> Result<FixedStructure> {
         let path = path.as_ref();
-        let contents =
-            std::fs::read_to_string(path).map_err(crate::error::read_error(path.to_path_buf()))?;
+        let contents = crate::io::read_structure_text(path)?;
         self.fix_pdb_str(&contents)
     }
 
     pub fn fix_pdb_str(&self, contents: &str) -> Result<FixedStructure> {
         let options = &self.options;
         let templates = &self.templates;
-        let raw = pdb::read_model(contents, options.model, options.altloc)?;
+        let raw = pdb::read_model(
+            contents,
+            options.model,
+            options.altloc,
+            options.mmcif_identifiers,
+        )?;
         let atoms_in = raw.residues.iter().map(|r| r.atoms.len()).sum();
+        let cell = raw.cell.clone();
         let mut report = FixReport {
             glysys_version: env!("CARGO_PKG_VERSION").into(),
             input_sha256: format!("{:x}", Sha256::digest(contents.as_bytes())),
@@ -441,10 +467,47 @@ impl StructureFixer {
                 report.hydrogens_added
             ),
         ];
-        let text = output::write(&work, options.naming, &glycam_names, &remarks);
+        let limits = output::pdb_limits(&work, options.naming, &glycam_names);
+        let format = match options.output_format {
+            Some(crate::StructureFormat::Pdb) if !limits.is_empty() => {
+                return Err(BuildError::InvalidPdb(format!(
+                    "the repaired structure cannot be written as PDB: {}",
+                    limits.join("; ")
+                )));
+            }
+            Some(format) => format,
+            None if limits.is_empty() => crate::StructureFormat::Pdb,
+            None => {
+                report.warnings.push(format!(
+                    "written as mmCIF: PDB format cannot hold {}",
+                    limits.join("; ")
+                ));
+                crate::StructureFormat::Mmcif
+            }
+        };
+        let text = match format {
+            crate::StructureFormat::Pdb => output::write(
+                &work,
+                options.naming,
+                &glycam_names,
+                &remarks,
+                cell.as_ref(),
+            ),
+            crate::StructureFormat::Mmcif => output::write_mmcif(
+                &work,
+                options.naming,
+                &glycam_names,
+                &remarks,
+                cell.as_ref(),
+            ),
+        };
         report.atoms_out = work.residues.iter().map(|r| r.atoms.len()).sum();
         report.output_sha256 = format!("{:x}", Sha256::digest(text.as_bytes()));
-        Ok(FixedStructure { pdb: text, report })
+        Ok(FixedStructure {
+            pdb: text,
+            report,
+            format,
+        })
     }
 
     /// Glycosylated residues found by distance get an explicit bond so the

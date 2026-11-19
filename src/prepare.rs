@@ -83,6 +83,7 @@ impl SystemBuilder {
         crate::StructureFixer::new(crate::FixOptions {
             model: self.options.model,
             altloc: self.options.altloc,
+            mmcif_identifiers: self.options.mmcif_identifiers,
             ..crate::FixOptions::default()
         })?
         .component_requests(contents)
@@ -90,16 +91,14 @@ impl SystemBuilder {
 
     pub fn prepare_pdb(&self, path: impl AsRef<Path>) -> Result<ParameterizedSystem> {
         let path = path.as_ref();
-        let contents =
-            std::fs::read_to_string(path).map_err(crate::error::read_error(path.to_path_buf()))?;
+        let contents = crate::io::read_structure_text(path)?;
         self.prepare_pdb_str(&contents)
     }
 
     /// Parse, classify, and validate an input without solvating or writing files.
     pub fn inspect_pdb(&self, path: impl AsRef<Path>) -> Result<BuildReport> {
         let path = path.as_ref();
-        let contents =
-            std::fs::read_to_string(path).map_err(crate::error::read_error(path.to_path_buf()))?;
+        let contents = crate::io::read_structure_text(path)?;
         self.inspect_pdb_str(&contents)
     }
 
@@ -178,10 +177,12 @@ impl SystemBuilder {
         let input_sha256 = format!("{:x}", Sha256::digest(contents.as_bytes()));
         if self.options.repair {
             let (repaired, note) = self.repair(contents)?;
-            // The repaired file holds only the selected model and altloc.
+            // The repaired file holds only the selected model and altloc,
+            // named as the fixer named them (mmCIF output: author fields).
             let mut options = self.options.clone();
             options.model = 1;
             options.altloc = None;
+            options.mmcif_identifiers = crate::MmcifIdentifiers::Auth;
             let structure = crate::read_pdb_str(&repaired, &options)?;
             let mut prepared = self.prepare_structure_with_hash(&structure, input_sha256)?;
             prepared
@@ -200,6 +201,7 @@ impl SystemBuilder {
         let fixer = crate::StructureFixer::new(crate::FixOptions {
             model: self.options.model,
             altloc: self.options.altloc,
+            mmcif_identifiers: self.options.mmcif_identifiers,
             protonation: self.options.protonation.clone(),
             missing_residues: crate::MissingResidues::Internal,
             keep_water: false,
@@ -829,7 +831,7 @@ fn reported_glycans(
     if !rebuilt {
         return Ok(parsed.glycans.clone());
     }
-    let mut prepared = pdb::prepared_glycan_reports(&crate::writers::write_pdb_system(system))?;
+    let mut prepared = pdb::system_glycan_reports(system)?;
     if prepared.len() == parsed.glycans.len() {
         for (glycan, input) in prepared.iter_mut().zip(&parsed.glycans) {
             glycan.attachment_site.clone_from(&input.attachment_site);

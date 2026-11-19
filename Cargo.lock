@@ -768,6 +768,7 @@ dependencies = [
  "anyhow",
  "clap",
  "crabwurcs",
+ "flate2",
  "serde",
  "serde_json",
  "sha2",

@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::model::Vec3;
+pub(crate) use crate::options::MmcifIdentifiers;
 use crate::report::{GlycanReport, ResidueRef};
 use crate::{BuildError, BuildOptions, BuildWarning, Result};
 
@@ -33,6 +34,13 @@ pub(crate) struct ParsedPdb {
     pub chains: Vec<String>,
     pub glycans: Vec<GlycanReport>,
     pub warnings: Vec<BuildWarning>,
+    /// Every connection the input declares, typed when the format says
+    /// (see [`RawModel::connections`]): for the chemistry that must tell
+    /// metal coordination from a covalent bond.
+    #[allow(dead_code)]
+    pub connections: Vec<Connection>,
+    /// Unit cell and space group of the input (CRYST1, `_cell`/`_symmetry`).
+    pub cell: Option<UnitCell>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -48,6 +56,61 @@ pub(crate) struct DeclaredLink {
     pub first_atom: String,
     pub second: ResidueKey,
     pub second_atom: String,
+}
+
+/// What a declared inter-residue connection is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ConnectionKind {
+    /// A covalent bond (mmCIF `covale`, `covale_base`, `covale_phosphate`,
+    /// `covale_sugar`).
+    Covalent,
+    /// A disulfide bond (SSBOND, `disulf`).
+    Disulfide,
+    /// Metal coordination (`metalc`): not a covalent bond.
+    MetalCoordination,
+    /// A hydrogen bond (`hydrog`).
+    HydrogenBond,
+    /// A PDB LINK record: covalent or metal coordination, which the PDB
+    /// format does not distinguish.
+    Link,
+    /// Any other `_struct_conn` type (`mismat`, `saltbr`, ...).
+    Other(String),
+}
+
+/// An inter-residue connection as the input declares it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Connection {
+    pub kind: ConnectionKind,
+    pub first: ResidueKey,
+    pub first_atom: String,
+    pub first_altloc: Option<char>,
+    pub second: ResidueKey,
+    pub second_atom: String,
+    pub second_altloc: Option<char>,
+    /// Symmetry operators of the two partners (`1555`, `1_555`), when given.
+    pub symmetry: Option<(String, String)>,
+    /// Declared distance in Å.
+    pub distance: Option<f64>,
+}
+
+impl Connection {
+    /// A bond `prepare` and `fix` may use: not metal coordination, not a
+    /// hydrogen bond, not a contact of another kind.
+    pub fn is_covalent(&self) -> bool {
+        matches!(
+            self.kind,
+            ConnectionKind::Covalent | ConnectionKind::Disulfide | ConnectionKind::Link
+        )
+    }
+}
+
+/// Unit cell (Å, degrees) and space group.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct UnitCell {
+    pub lengths: [f64; 3],
+    pub angles: [f64; 3],
+    pub space_group: String,
+    pub z: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -80,6 +143,118 @@ pub(crate) struct RawModel {
     /// REMARK 465 residues (unobserved), in the order listed.
     pub unobserved: Vec<(ResidueKey, String)>,
     pub warnings: Vec<BuildWarning>,
+    /// Every inter-residue connection the input declares, with its type.
+    /// `links` and `ssbonds` hold the covalent ones as before; an mmCIF
+    /// input's metal coordination and hydrogen bonds are only here, so they
+    /// are never read as covalent bonds. PDB LINK records cannot tell the
+    /// two apart and appear as [`ConnectionKind::Link`].
+    pub connections: Vec<Connection>,
+    /// Unit cell and space group (CRYST1, `_cell`/`_symmetry`).
+    pub cell: Option<UnitCell>,
+}
+
+/// Groups atom records into residues the way the PDB reader always has, for
+/// every input format: a residue interrupted by other residues continues
+/// unless its number is reused by a different molecule, duplicate serials
+/// get private values, and alternate locations are resolved per residue.
+#[derive(Default)]
+pub(crate) struct ModelAssembler {
+    groups: Vec<((String, i32, Option<char>), Vec<CandidateAtom>)>,
+    group_index: HashMap<(String, i32, Option<char>), usize>,
+    ter_after_group: HashSet<usize>,
+    used_serials: HashSet<u32>,
+    synthetic_serial: u32,
+}
+
+impl ModelAssembler {
+    pub fn new() -> Self {
+        Self {
+            synthetic_serial: 100_000_000,
+            ..Self::default()
+        }
+    }
+
+    /// A TER record (or the end of a polymer chain) after the last atom.
+    pub fn ter(&mut self) {
+        if let Some(last) = self.groups.len().checked_sub(1) {
+            self.ter_after_group.insert(last);
+        }
+    }
+
+    /// One atom record; `occupancy` is the value as written (0 if absent),
+    /// used to rank alternate locations.
+    pub fn add(&mut self, mut atom: PdbAtom, altloc: Option<char>, occupancy: f64) {
+        if !self.used_serials.insert(atom.serial) {
+            // Duplicate or overflowed serials cannot be referenced by
+            // CONECT unambiguously; keep the atom with a private serial.
+            self.synthetic_serial += 1;
+            atom.serial = self.synthetic_serial;
+        }
+        let key = (atom.chain.clone(), atom.residue_number, atom.insertion_code);
+        let candidate = CandidateAtom {
+            altloc,
+            occupancy,
+            atom,
+        };
+        // A residue interrupted by a TER record or by other residues
+        // restarts only when its number is reused non-contiguously by a
+        // different molecule (e.g. waters numbered like the protein).
+        let groups = &mut self.groups;
+        let index = match self.group_index.get(&key) {
+            Some(&index)
+                if index + 1 == groups.len()
+                    || groups[index].1.iter().any(|existing| {
+                        existing.atom.residue_name == candidate.atom.residue_name
+                    }) =>
+            {
+                index
+            }
+            _ => {
+                groups.push((key.clone(), Vec::new()));
+                self.group_index.insert(key, groups.len() - 1);
+                groups.len() - 1
+            }
+        };
+        groups[index].1.push(candidate);
+    }
+
+    /// Resolve alternate locations and append the residues to `result`.
+    pub fn finish(self, altloc: Option<char>, result: &mut RawModel) -> Result<()> {
+        let mut alternate_selections = 0usize;
+        for (group_number, (key, candidates)) in self.groups.into_iter().enumerate() {
+            let ter_after = self.ter_after_group.contains(&group_number);
+            for (name, atoms) in resolve_residue(candidates, altloc, &mut alternate_selections) {
+                if atoms.is_empty() {
+                    continue;
+                }
+                result.residues.push(RawResidue {
+                    reference: ResidueRef {
+                        chain: key.0.clone(),
+                        name,
+                        number: key.1,
+                        insertion_code: key.2,
+                    },
+                    atoms,
+                    ter_after,
+                });
+            }
+        }
+        if alternate_selections != 0 {
+            result
+                .warnings
+                .push(BuildWarning::AlternateLocationSelected(format!(
+                    "{alternate_selections} atoms had alternate locations; selected {}",
+                    altloc.map_or("A or the highest occupancy".to_string(), |value| value
+                        .to_string())
+                )));
+        }
+        if result.residues.is_empty() {
+            return Err(BuildError::InvalidPdb(
+                "selected model contains no atoms".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Read the selected model's atoms and connectivity records.
@@ -89,7 +264,15 @@ pub(crate) struct RawModel {
 /// of the selected alternate location plus the shared, unlabelled atoms.
 /// Distinct residues that merely share a number (no alternate locations) are
 /// kept apart.  Hydrogens are retained; callers decide whether to keep them.
-pub(crate) fn read_model(contents: &str, model: u32, altloc: Option<char>) -> Result<RawModel> {
+pub(crate) fn read_model(
+    contents: &str,
+    model: u32,
+    altloc: Option<char>,
+    identifiers: MmcifIdentifiers,
+) -> Result<RawModel> {
+    if crate::cif::looks_like_cif(contents) {
+        return crate::mmcif::read_model(contents, model, altloc, identifiers);
+    }
     let available_models = available_models(contents);
     if !available_models.contains(&model) {
         return Err(BuildError::ModelNotFound(model));
@@ -99,13 +282,8 @@ pub(crate) fn read_model(contents: &str, model: u32, altloc: Option<char>) -> Re
     } else {
         1
     };
-    type Group = ((String, i32, Option<char>), Vec<CandidateAtom>);
-    let mut groups: Vec<Group> = Vec::new();
-    let mut group_index: HashMap<(String, i32, Option<char>), usize> = HashMap::new();
-    let mut ter_after_group = HashSet::new();
+    let mut assembler = ModelAssembler::new();
     let mut result = RawModel::default();
-    let mut used_serials = HashSet::new();
-    let mut synthetic_serial = 100_000_000u32;
     let mut in_remark_465_table = false;
 
     for (line_number, line) in contents.lines().enumerate() {
@@ -143,14 +321,40 @@ pub(crate) fn read_model(contents: &str, model: u32, altloc: Option<char>) -> Re
         }
         if line.starts_with("LINK  ") {
             if global && let Some(link) = parse_link(line) {
+                result.connections.push(Connection {
+                    kind: ConnectionKind::Link,
+                    first: link.first.clone(),
+                    first_atom: link.first_atom.clone(),
+                    first_altloc: char_field(line, 16),
+                    second: link.second.clone(),
+                    second_atom: link.second_atom.clone(),
+                    second_altloc: char_field(line, 46),
+                    symmetry: symmetry_pair(line, 59, 66),
+                    distance: field(line, 73, 78).trim().parse().ok(),
+                });
                 result.links.push(link);
             }
             continue;
         }
         if line.starts_with("SSBOND") {
             if global && let Some(pair) = parse_ssbond(line) {
+                result.connections.push(Connection {
+                    kind: ConnectionKind::Disulfide,
+                    first: pair.0.clone(),
+                    first_atom: "SG".into(),
+                    first_altloc: None,
+                    second: pair.1.clone(),
+                    second_atom: "SG".into(),
+                    second_altloc: None,
+                    symmetry: symmetry_pair(line, 59, 66),
+                    distance: field(line, 73, 78).trim().parse().ok(),
+                });
                 result.ssbonds.push(pair);
             }
+            continue;
+        }
+        if line.starts_with("CRYST1") {
+            result.cell = parse_cryst1(line);
             continue;
         }
         if line.starts_with("SEQRES") {
@@ -191,81 +395,36 @@ pub(crate) fn read_model(contents: &str, model: u32, altloc: Option<char>) -> Re
             continue;
         }
         if line.starts_with("TER") {
-            if let Some(last) = groups.len().checked_sub(1) {
-                ter_after_group.insert(last);
-            }
+            assembler.ter();
             continue;
         }
         if line.starts_with("ATOM  ") || line.starts_with("HETATM") {
-            let mut atom = parse_atom(line, line_number + 1)?;
-            if !used_serials.insert(atom.serial) {
-                // Duplicate or overflowed serials cannot be referenced by
-                // CONECT unambiguously; keep the atom with a private serial.
-                synthetic_serial += 1;
-                atom.serial = synthetic_serial;
-            }
-            let key = (atom.chain.clone(), atom.residue_number, atom.insertion_code);
-            let candidate = CandidateAtom {
-                altloc: char_field(line, 16),
-                occupancy: field(line, 54, 60).trim().parse().unwrap_or(0.0),
-                atom,
-            };
-            // A residue interrupted by a TER record or by other residues
-            // restarts only when its number is reused non-contiguously by a
-            // different molecule (e.g. waters numbered like the protein).
-            let index = match group_index.get(&key) {
-                Some(&index)
-                    if index + 1 == groups.len()
-                        || groups[index].1.iter().any(|existing| {
-                            existing.atom.residue_name == candidate.atom.residue_name
-                        }) =>
-                {
-                    index
-                }
-                _ => {
-                    groups.push((key.clone(), Vec::new()));
-                    group_index.insert(key, groups.len() - 1);
-                    groups.len() - 1
-                }
-            };
-            groups[index].1.push(candidate);
+            let atom = parse_atom(line, line_number + 1)?;
+            let occupancy = field(line, 54, 60).trim().parse().unwrap_or(0.0);
+            assembler.add(atom, char_field(line, 16), occupancy);
         }
     }
 
-    let mut alternate_selections = 0usize;
-    for (group_number, (key, candidates)) in groups.into_iter().enumerate() {
-        let ter_after = ter_after_group.contains(&group_number);
-        for (name, atoms) in resolve_residue(candidates, altloc, &mut alternate_selections) {
-            if atoms.is_empty() {
-                continue;
-            }
-            result.residues.push(RawResidue {
-                reference: ResidueRef {
-                    chain: key.0.clone(),
-                    name,
-                    number: key.1,
-                    insertion_code: key.2,
-                },
-                atoms,
-                ter_after,
-            });
-        }
-    }
-    if alternate_selections != 0 {
-        result
-            .warnings
-            .push(BuildWarning::AlternateLocationSelected(format!(
-                "{alternate_selections} atoms had alternate locations; selected {}",
-                altloc.map_or("A or the highest occupancy".to_string(), |value| value
-                    .to_string())
-            )));
-    }
-    if result.residues.is_empty() {
-        return Err(BuildError::InvalidPdb(
-            "selected model contains no atoms".into(),
-        ));
-    }
+    assembler.finish(altloc, &mut result)?;
     Ok(result)
+}
+
+/// Symmetry operators of a LINK/SSBOND record (two 6-column fields).
+fn symmetry_pair(line: &str, first: usize, second: usize) -> Option<(String, String)> {
+    let first = field(line, first, first + 6).trim();
+    let second = field(line, second, second + 6).trim();
+    (!first.is_empty() || !second.is_empty()).then(|| (first.to_string(), second.to_string()))
+}
+
+/// CRYST1: a, b, c, alpha, beta, gamma, space group, Z.
+fn parse_cryst1(line: &str) -> Option<UnitCell> {
+    let number = |start, end| field(line, start, end).trim().parse::<f64>().ok();
+    Some(UnitCell {
+        lengths: [number(6, 15)?, number(15, 24)?, number(24, 33)?],
+        angles: [number(33, 40)?, number(40, 47)?, number(47, 54)?],
+        space_group: field(line, 55, 66).trim().to_string(),
+        z: field(line, 66, 70).trim().parse().ok(),
+    })
 }
 
 /// Split one residue-number group into residues and pick alternate locations.
@@ -375,7 +534,31 @@ fn preferred_altloc(candidates: &[CandidateAtom], requested: Option<char>) -> Op
 }
 
 pub(crate) fn parse(contents: &str, options: &BuildOptions) -> Result<ParsedPdb> {
-    let raw = read_model(contents, options.model, options.altloc)?;
+    // pdbtbx (used by crabWURCS) applies column-level validation to every
+    // record it receives, including free-form REMARK text.  Our PDB reader is
+    // intentionally more permissive, so give crabWURCS a canonical,
+    // coordinate-only view of the selected model.  Connectivity records are
+    // retained because Re-Glyco/GlycoShape PDBs use curated CONECT records for
+    // glycosidic and protein-glycan bonds.  mmCIF input, and PDB input beyond
+    // the PDB format's columns, get the same view written by `glycan_view`.
+    let (raw, view) = if crate::cif::looks_like_cif(contents) {
+        crate::mmcif::read_model_and_view(
+            contents,
+            options.model,
+            options.altloc,
+            options.mmcif_identifiers,
+        )?
+    } else {
+        (
+            read_model(
+                contents,
+                options.model,
+                options.altloc,
+                options.mmcif_identifiers,
+            )?,
+            crab_view(contents, options.model)?,
+        )
+    };
     let mut warnings = raw.warnings;
     let mut discarded_hydrogen_count = 0usize;
     let mut preserved_glycan_hydrogen_count = 0usize;
@@ -421,6 +604,8 @@ pub(crate) fn parse(contents: &str, options: &BuildOptions) -> Result<ParsedPdb>
     let conect = raw.conect;
     let links = raw.links;
     let ssbonds = raw.ssbonds;
+    let connections = raw.connections;
+    let cell = raw.cell;
     let chains = residues
         .iter()
         .map(|residue| residue.reference.chain.clone())
@@ -428,13 +613,7 @@ pub(crate) fn parse(contents: &str, options: &BuildOptions) -> Result<ParsedPdb>
         .into_iter()
         .collect();
 
-    // pdbtbx (used by crabWURCS) applies column-level validation to every
-    // record it receives, including free-form REMARK text.  Our PDB reader is
-    // intentionally more permissive, so give crabWURCS a canonical,
-    // coordinate-only view of the selected model.  Connectivity records are
-    // retained because Re-Glyco/GlycoShape PDBs use curated CONECT records for
-    // glycosidic and protein-glycan bonds.
-    let glycans = glycan_reports(&crab_pdb_view(contents, options.model))?;
+    let glycans = view.glycan_reports()?;
 
     Ok(ParsedPdb {
         residues,
@@ -444,6 +623,8 @@ pub(crate) fn parse(contents: &str, options: &BuildOptions) -> Result<ParsedPdb>
         chains,
         glycans,
         warnings,
+        connections,
+        cell,
     })
 }
 
@@ -557,6 +738,149 @@ pub(crate) fn glycan_reports(crab_contents: &str) -> Result<Vec<GlycanReport>> {
 /// The glycans of a prepared solute (written with GLYCAM residue names).
 pub(crate) fn prepared_glycan_reports(pdb: &str) -> Result<Vec<GlycanReport>> {
     glycan_reports(&crab_pdb_view(pdb, 1))
+}
+
+/// The glycans of a prepared solute, read from its atoms: through its PDB
+/// text when PDB columns hold it, otherwise through a renamed view.
+pub(crate) fn system_glycan_reports(system: &crate::model::System) -> Result<Vec<GlycanReport>> {
+    if crate::writers::pdb_holds_solute(system) && system.atoms.len() <= 99_999 {
+        return prepared_glycan_reports(&crate::writers::write_pdb_system(system));
+    }
+    let atoms = system
+        .residues
+        .iter()
+        .flat_map(|residue| {
+            let protein = PROTEIN_RESIDUES.contains(&residue.name.as_str());
+            system.atoms[residue.atom_range()]
+                .iter()
+                .enumerate()
+                .map(move |(offset, atom)| crate::glycan_view::ViewAtom {
+                    hetero: !protein,
+                    id: (residue.first_atom + offset) as u64,
+                    name: atom.name.clone(),
+                    altloc: None,
+                    residue_name: residue.name.clone(),
+                    chain: residue.chain.clone(),
+                    number: residue.number,
+                    insertion_code: residue.insertion_code,
+                    position: atom.position,
+                    occupancy: 1.0,
+                    b_factor: 0.0,
+                    element: crate::writers::element_symbol(atom.element).to_string(),
+                    charge: 0,
+                })
+        })
+        .collect::<Vec<_>>();
+    crate::glycan_view::build(&atoms, &[], &[])?.glycan_reports()
+}
+
+/// The glycan-reading view of PDB text: the records themselves when they
+/// are within the PDB columns (`crab_pdb_view`), otherwise rewritten by
+/// `glycan_view` (hybrid-36 or overflowed serials and residue numbers).
+fn crab_view(contents: &str, selected_model: u32) -> Result<crate::glycan_view::CrabView> {
+    let decimal = |text: &str| {
+        let text = text.trim();
+        text.is_empty() || text.parse::<i64>().is_ok()
+    };
+    let has_models = contents.lines().any(|line| line.starts_with("MODEL "));
+    let mut current_model = if has_models { 0 } else { 1 };
+    let mut fits = true;
+    for line in contents.lines() {
+        if line.starts_with("MODEL ") {
+            current_model = field(line, 10, 14).trim().parse().unwrap_or(0);
+        } else if line.starts_with("ENDMDL") {
+            current_model = 0;
+        } else if (line.starts_with("ATOM  ") || line.starts_with("HETATM"))
+            && current_model == selected_model
+        {
+            fits &= decimal(field(line, 6, 11)) && decimal(field(line, 22, 26));
+        } else if line.starts_with("CONECT") {
+            fits &= line
+                .as_bytes()
+                .get(6..)
+                .into_iter()
+                .flat_map(|rest| rest.chunks(5))
+                .all(|chunk| std::str::from_utf8(chunk).is_ok_and(decimal));
+        }
+        if !fits {
+            break;
+        }
+    }
+    if fits {
+        return Ok(crate::glycan_view::CrabView::verbatim(crab_pdb_view(
+            contents,
+            selected_model,
+        )));
+    }
+    let mut current_model = if has_models { 0 } else { 1 };
+    let mut atoms = Vec::new();
+    let mut id_of_serial: HashMap<u32, u64> = HashMap::new();
+    let mut serial_pairs = Vec::new();
+    let mut ssbonds = Vec::new();
+    for (line_number, line) in contents.lines().enumerate() {
+        if line.starts_with("MODEL ") {
+            current_model = field(line, 10, 14).trim().parse().unwrap_or(0);
+        } else if line.starts_with("ENDMDL") {
+            current_model = 0;
+        } else if (line.starts_with("ATOM  ") || line.starts_with("HETATM"))
+            && current_model == selected_model
+        {
+            let atom = parse_atom(line, line_number + 1)?;
+            let id = line_number as u64;
+            if let Some(serial) = decode_serial(field(line, 6, 11)) {
+                id_of_serial.entry(serial).or_insert(id);
+            }
+            let charge = field(line, 78, 80);
+            let charge = match (charge.chars().next(), charge.chars().nth(1)) {
+                (Some(digit), Some(sign))
+                    if digit.is_ascii_digit() && matches!(sign, '+' | '-') =>
+                {
+                    let value = digit as i32 - '0' as i32;
+                    if sign == '-' { -value } else { value }
+                }
+                _ => 0,
+            };
+            atoms.push(crate::glycan_view::ViewAtom {
+                hetero: line.starts_with("HETATM"),
+                id,
+                altloc: char_field(line, 16),
+                name: atom.name,
+                residue_name: atom.residue_name,
+                chain: atom.chain,
+                number: atom.residue_number,
+                insertion_code: atom.insertion_code,
+                position: atom.position,
+                occupancy: atom.occupancy,
+                b_factor: atom.b_factor,
+                element: atom.element,
+                charge,
+            });
+        } else if line.starts_with("CONECT") {
+            let serials = line
+                .as_bytes()
+                .get(6..)
+                .into_iter()
+                .flat_map(|rest| rest.chunks(5))
+                .filter_map(|chunk| decode_serial(std::str::from_utf8(chunk).ok()?))
+                .collect::<Vec<_>>();
+            if let Some(&first) = serials.first() {
+                for &second in &serials[1..] {
+                    serial_pairs.push((first, second));
+                }
+            }
+        } else if line.starts_with("SSBOND")
+            && let Some(pair) = parse_ssbond(line)
+        {
+            ssbonds.push(pair);
+        }
+    }
+    let conect = serial_pairs
+        .into_iter()
+        .filter_map(|(first, second)| {
+            Some((*id_of_serial.get(&first)?, *id_of_serial.get(&second)?))
+        })
+        .collect::<Vec<_>>();
+    crate::glycan_view::build(&atoms, &conect, &ssbonds)
 }
 
 fn crab_pdb_view(contents: &str, selected_model: u32) -> String {
@@ -705,7 +1029,7 @@ fn parse_atom(line: &str, line_number: usize) -> Result<PdbAtom> {
 }
 
 /// Element symbols are compared upper-case throughout GlySys.
-fn normalize_element(value: &str) -> String {
+pub(crate) fn normalize_element(value: &str) -> String {
     value.to_ascii_uppercase()
 }
 
@@ -722,7 +1046,7 @@ const TWO_LETTER_ELEMENTS: &[&str] = &[
 /// alpha carbon) and starts two-letter elements in column 13 ("CA  " is
 /// calcium).  A left-justified name is therefore two-letter only when it
 /// names a real element and the residue is plausibly that ion/metal.
-fn guess_element(raw: &str, residue_name: &str) -> String {
+pub(crate) fn guess_element(raw: &str, residue_name: &str) -> String {
     let raw = format!("{raw:<4}");
     let trimmed = raw.trim();
     let letters = trimmed
