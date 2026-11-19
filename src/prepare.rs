@@ -603,7 +603,14 @@ impl SystemBuilder {
                     .filter(|atom| atom.element != "H" && atom.element != "D")
                     .all(|atom| template.atom(&atom.name).is_some())
             };
-            let chosen = if PROTEIN_RESIDUES.contains(&name) {
+            let chosen = if PROTEIN_RESIDUES.contains(&name) && n_terminal && c_terminal {
+                // ff14SB has N- and C-terminal forms, none with both: a lone
+                // amino acid would get one terminus and a dangling bond.
+                Err(BuildError::UnsupportedResidue {
+                    residue: residue.reference.to_string(),
+                    reason: "an amino acid bonded to no other residue of a chain (both termini): ff14SB has no template for a free amino acid".into(),
+                })
+            } else if PROTEIN_RESIDUES.contains(&name) {
                 Ok(self.templates.protein(name, n_terminal, c_terminal))
             } else if is_cap {
                 // wwPDB NH2 is Amber's NHE.

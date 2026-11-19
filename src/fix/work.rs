@@ -611,10 +611,19 @@ pub(crate) fn prune_polymer_bonds(work: &mut Work) {
 }
 
 pub(crate) fn bonded_in_chain(first: &WResidue, second: &WResidue) -> bool {
-    let peptide = first
-        .position("C")
-        .zip(second.position("N"))
-        .is_some_and(|(c, n)| distance(c, n) < 2.0);
+    // A peptide bond C-N, or, when the deposit lacks one of the two atoms,
+    // the next backbone atom at peptide distance (C-CA and CA-N are 2.4 A
+    // across a peptide bond): the missing atom is rebuilt there, so fix and
+    // prepare agree that the chain continues (4U61: PHE C209 without N).
+    let peptide = match (first.position("C"), second.position("N")) {
+        (Some(c), Some(n)) => distance(c, n) < 2.0,
+        (Some(c), None) => second
+            .position("CA")
+            .is_some_and(|ca| distance(c, ca) < 2.9),
+        (None, Some(n)) => first.position("CA").is_some_and(|ca| distance(ca, n) < 2.9),
+        (None, None) => false,
+    } && first.kind == ResidueKind::Protein
+        && second.kind == ResidueKind::Protein;
     let phosphodiester = first
         .position("O3'")
         .zip(second.position("P"))

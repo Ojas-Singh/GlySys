@@ -546,3 +546,50 @@ END
         .to_string();
     assert!(!error.contains("hydrogens are missing"), "{error}");
 }
+
+/// D13: fix and prepare agree on where a chain continues when the deposit
+/// lacks a backbone atom at the junction (4U61 PHE C209 without N; 1H3T ASN
+/// B276 without CA and TRP B277 without N, CA, CB).  fix used to cap the
+/// residue before as a C terminus (OXT) while the rebuilt N closed the
+/// peptide bond, and prepare then failed: "heavy atom OXT is not present in
+/// template ALA".
+#[test]
+fn a_missing_backbone_atom_at_a_junction_does_not_break_the_chain() {
+    let pdb = include_str!("fixtures/prepare/missing_backbone_atoms_at_junctions.pdb");
+    let prepared = builder(ComponentLibrary::new(), true)
+        .prepare_pdb_str(pdb)
+        .unwrap();
+    let oxt = prepared
+        .atoms()
+        .iter()
+        .enumerate()
+        .filter(|(_, atom)| atom.name() == "OXT")
+        .map(|(index, _)| label(&prepared, index))
+        .collect::<Vec<_>>();
+    assert_eq!(oxt, ["C/PRO210/OXT", "B/VAL279/OXT"]);
+    assert!(has_bond_between(&prepared, "C/ALA208/C", "C/PHE209/N"));
+    assert!(has_bond_between(&prepared, "B/ASN276/C", "B/TRP277/N"));
+    let charge = prepared.report().solute_charge;
+    assert!((charge - charge.round()).abs() < 1.0e-6);
+}
+
+/// D13: an amino acid bonded to nothing (a free glycine ligand, 6OM2 C/GLY/
+/// 601) has no ff14SB template with both termini; it is rejected as such,
+/// not prepared with one terminus and a dangling bond.
+#[test]
+fn a_free_amino_acid_is_rejected_clearly() {
+    let pdb = "\
+HETATM28563  N   GLY C 601      19.994 -21.017  -2.814  1.00104.33           N
+HETATM28564  CA  GLY C 601      18.812 -21.430  -2.080  1.00103.75           C
+HETATM28565  C   GLY C 601      18.715 -20.799  -0.703  1.00102.89           C
+HETATM28566  O   GLY C 601      18.296 -21.444   0.258  1.00102.26           O
+END
+";
+    for repair in [false, true] {
+        let error = builder(ComponentLibrary::new(), repair)
+            .prepare_pdb_str(pdb)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("free amino acid"), "{error}");
+    }
+}

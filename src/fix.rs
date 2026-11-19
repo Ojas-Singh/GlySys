@@ -371,6 +371,29 @@ impl StructureFixer {
         let planned = self.plan_missing_residues(&mut work, &mut report);
         if options.add_missing_atoms {
             self.complete_residues(&mut work, &mut report, false);
+            // Backbone atoms rebuilt at a junction can close a peptide bond
+            // the deposit lacked an atom of (1H3T: ASN B276 without CA, TRP
+            // B277 without N): link again, and a terminal OXT built on a
+            // residue that turns out to continue the chain goes.
+            work::link_polymers(&mut work);
+            for residue in &mut work.residues {
+                if residue.next.is_some()
+                    && let Some(index) = residue
+                        .atoms
+                        .iter()
+                        .position(|atom| atom.name == "OXT" && atom.origin == Origin::Rebuilt)
+                {
+                    residue.atoms.remove(index);
+                    report.heavy_atoms_added -= 1;
+                    let label = residue.label();
+                    if let Some(entry) =
+                        report.rebuilt_atoms.iter_mut().find(|e| e.residue == label)
+                    {
+                        entry.atoms.retain(|atom| atom != "OXT");
+                    }
+                    report.rebuilt_atoms.retain(|entry| !entry.atoms.is_empty());
+                }
+            }
             self.complete_glycans(&mut work, &mut report);
         }
         if !planned.is_empty() {
