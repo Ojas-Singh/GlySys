@@ -340,6 +340,8 @@ impl StructureFixer {
         }
 
         self.apply_removal_policy(&mut work, &mut report);
+        remove_duplicated_atoms(&mut work, &mut report);
+        self.remove_leaving_anomeric_atoms(&mut work, &mut report);
         if options.replace_nonstandard {
             for residue in &mut work.residues {
                 if residue.kind != ResidueKind::Ligand || residue.parent.is_none() {
@@ -358,7 +360,7 @@ impl StructureFixer {
             }
         }
         work::link_polymers(&mut work);
-        work::infer_glycan_bonds(&mut work);
+        work::infer_glycan_bonds(&mut work, &self.carbohydrates);
 
         let planned = self.plan_missing_residues(&mut work, &mut report);
         if options.add_missing_atoms {
@@ -445,6 +447,97 @@ impl StructureFixer {
         report.atoms_out = work.residues.iter().map(|r| r.atoms.len()).sum();
         report.output_sha256 = format!("{:x}", Sha256::digest(text.as_bytes()));
         Ok(FixedStructure { pdb: text, report })
+    }
+
+    /// A glycan whose anomeric carbon is bonded to another residue by a
+    /// LINK or CONECT record, and which still holds its own anomeric oxygen
+    /// (the leaving O1 that the wwPDB definition drops when the glycosidic
+    /// bond forms), has that oxygen removed: the record names the glycosidic
+    /// bond, and the carbon cannot carry both (6ZP5 keeps O1 on every linked
+    /// GlcNAc).  The partner must be within bonding distance.
+    fn remove_leaving_anomeric_atoms(&self, work: &mut Work, report: &mut FixReport) {
+        use crate::carbohydrate::{atomic_number, inter_residue_bond_limit};
+        let index_of = work.index_of();
+        let mut removals = BTreeMap::<usize, Vec<(String, String)>>::new();
+        for ((uid_a, atom_a), (uid_b, atom_b)) in work.covalent_bonds() {
+            for ((uid, atom), (other_uid, other_atom)) in [
+                ((uid_a, atom_a), (uid_b, atom_b)),
+                ((uid_b, atom_b), (uid_a, atom_a)),
+            ] {
+                let (Some(&index), Some(&other)) = (index_of.get(uid), index_of.get(other_uid))
+                else {
+                    continue;
+                };
+                let residue = &work.residues[index];
+                if residue.kind != ResidueKind::Glycan || index == other {
+                    continue;
+                }
+                let (Some(carbon), Some(partner)) =
+                    (residue.atom(atom), work.residues[other].atom(other_atom))
+                else {
+                    continue;
+                };
+                let limit = inter_residue_bond_limit(
+                    atomic_number(&carbon.element),
+                    atomic_number(&partner.element),
+                ) + 0.15;
+                if work::anomeric_carbon(residue, &self.carbohydrates).as_deref()
+                    != Some(atom.as_str())
+                    || distance(carbon.position, partner.position) > limit
+                {
+                    continue;
+                }
+                let heavy = residue
+                    .atoms
+                    .iter()
+                    .filter(|a| !a.is_hydrogen())
+                    .collect::<Vec<_>>();
+                let bonded = |a: &work::WAtom, b: &work::WAtom| {
+                    a.name != b.name && distance(a.position, b.position) < 1.7
+                };
+                // An exocyclic O/N on the anomeric carbon, bonded to nothing
+                // else in the residue.
+                for candidate in &heavy {
+                    if matches!(candidate.element.as_str(), "O" | "N")
+                        && bonded(carbon, candidate)
+                        && heavy
+                            .iter()
+                            .filter(|other| bonded(candidate, other))
+                            .count()
+                            == 1
+                    {
+                        removals
+                            .entry(index)
+                            .or_default()
+                            .push((candidate.name.clone(), format!(
+                                "{} {} removed: {LEAVING_ANOMERIC_ATOM} of a residue whose {} is bonded to {} {} by a record",
+                                residue.label(),
+                                candidate.name,
+                                atom,
+                                work.residues[other].label(),
+                                other_atom
+                            )));
+                    }
+                }
+            }
+        }
+        for (index, atoms) in removals {
+            let residue = &mut work.residues[index];
+            let mut removed = Vec::new();
+            for (name, note) in atoms {
+                if let Some(position) = residue.atoms.iter().position(|a| a.name == name) {
+                    residue.atoms.remove(position);
+                    removed.push(name);
+                    report.warnings.push(note);
+                }
+            }
+            if !removed.is_empty() {
+                report.removed_atoms.push(ResidueAtoms {
+                    residue: residue.label(),
+                    atoms: removed,
+                });
+            }
+        }
     }
 
     /// Glycosylated residues found by distance get an explicit bond so the
@@ -1143,6 +1236,45 @@ fn pdb_residue(residue: &WResidue, keep_hydrogens: bool) -> PdbResidue {
     }
 }
 
+/// Phrases of the repair notes for atoms removed from carbohydrates
+/// (preparation repeats these notes in its manifest).
+pub(crate) const DEPOSITED_TWICE: &str = "the same glycosidic atom deposited twice";
+pub(crate) const LEAVING_ANOMERIC_ATOM: &str = "the leaving anomeric atom";
+
+/// Remove the anomeric-side copy of glycosidic atoms deposited twice (see
+/// [`crate::carbohydrate::duplicated_anomeric_atoms`]).
+fn remove_duplicated_atoms(work: &mut Work, report: &mut FixReport) {
+    let views = work
+        .residues
+        .iter()
+        .map(|residue| pdb_residue(residue, true))
+        .collect::<Vec<_>>();
+    let duplicates = crate::carbohydrate::duplicated_anomeric_atoms(&views, |index| {
+        !matches!(
+            work.residues[index].kind,
+            ResidueKind::Water | ResidueKind::Ion
+        )
+    });
+    for duplicate in duplicates.iter().rev() {
+        let kept = &work.residues[duplicate.kept_residue];
+        let note = format!(
+            "{} {} removed: {:.2} A from {} {}, {DEPOSITED_TWICE}",
+            work.residues[duplicate.residue].label(),
+            work.residues[duplicate.residue].atoms[duplicate.atom].name,
+            duplicate.distance,
+            kept.label(),
+            kept.atoms[duplicate.kept_atom].name
+        );
+        report.warnings.push(note);
+        let residue = &mut work.residues[duplicate.residue];
+        let removed = residue.atoms.remove(duplicate.atom);
+        report.removed_atoms.push(ResidueAtoms {
+            residue: residue.label(),
+            atoms: vec![removed.name],
+        });
+    }
+}
+
 fn declared_bonds(work: &Work) -> Vec<crate::prepare::DeclaredAtomBond> {
     let index_of = work.index_of();
     work.covalent_bonds()
@@ -1192,7 +1324,7 @@ fn glycam_hydrogens(
     declared: &[crate::prepare::DeclaredAtomBond],
     neighbors: &[PdbResidue],
 ) -> Option<(String, Vec<work::WAtom>, HashSet<String>)> {
-    use crate::carbohydrate::{atomic_number, inter_residue_bond_limit};
+    use crate::carbohydrate::{Contact, atomic_number, inter_residue_bond_limit, partner_kind};
     let view = pdb_residue(residue, true);
     // Atoms of other residues bonded to this one, from coordinates and records.
     let outside = view
@@ -1229,7 +1361,12 @@ fn glycam_hydrogens(
                     });
                     if declared_bond || atom.position.distance2(candidate.position) < limit * limit
                     {
-                        bonded.push(candidate.position);
+                        bonded.push(Contact {
+                            position: candidate.position,
+                            element: other_element,
+                            declared: declared_bond,
+                            partner: partner_kind(&other.reference.name, &candidate.name),
+                        });
                     }
                 }
             }

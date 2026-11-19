@@ -177,17 +177,18 @@ impl SystemBuilder {
     pub fn prepare_pdb_str(&self, contents: &str) -> Result<ParameterizedSystem> {
         let input_sha256 = format!("{:x}", Sha256::digest(contents.as_bytes()));
         if self.options.repair {
-            let (repaired, note) = self.repair(contents)?;
+            let (repaired, note, removed) = self.repair(contents)?;
             // The repaired file holds only the selected model and altloc.
             let mut options = self.options.clone();
             options.model = 1;
             options.altloc = None;
             let structure = crate::read_pdb_str(&repaired, &options)?;
             let mut prepared = self.prepare_structure_with_hash(&structure, input_sha256)?;
-            prepared
-                .report
-                .warnings
-                .insert(0, BuildWarning::StructureRepaired(note));
+            let warnings = &mut prepared.report.warnings;
+            warnings.insert(0, BuildWarning::StructureRepaired(note));
+            for (position, message) in removed.into_iter().enumerate() {
+                warnings.insert(1 + position, BuildWarning::DuplicateAtomRemoved(message));
+            }
             return Ok(prepared);
         }
         let structure = crate::read_pdb_str(contents, &self.options)?;
@@ -196,7 +197,7 @@ impl SystemBuilder {
 
     /// Run the structure fixer as preparation does: internal gaps only,
     /// crystal water removed, every other repair enabled.
-    fn repair(&self, contents: &str) -> Result<(String, String)> {
+    fn repair(&self, contents: &str) -> Result<(String, String, Vec<String>)> {
         let fixer = crate::StructureFixer::new(crate::FixOptions {
             model: self.options.model,
             altloc: self.options.altloc,
@@ -215,7 +216,18 @@ impl SystemBuilder {
             report.replaced_residues.len(),
             report.hydrogens_added
         );
-        Ok((fixed.pdb, note))
+        // Glycosidic atoms the repair removed (deposited twice, or a leaving
+        // O1 kept on a linked anomeric carbon).
+        let removed = report
+            .warnings
+            .iter()
+            .filter(|warning| {
+                warning.contains(crate::fix::DEPOSITED_TWICE)
+                    || warning.contains(crate::fix::LEAVING_ANOMERIC_ATOM)
+            })
+            .cloned()
+            .collect();
+        Ok((fixed.pdb, note, removed))
     }
 
     /// Parameterize an editable structure without serializing and reparsing it.
@@ -338,6 +350,7 @@ impl SystemBuilder {
             })
             .cloned()
             .collect::<Vec<_>>();
+        remove_duplicated_anomeric_atoms(&mut kept, &mut Vec::new());
         let mut declared = declared_atom_bonds(parsed);
         let mut inferred = inferred_glycosylation_links(&kept, &declared);
         let mut links = parsed.links.clone();
@@ -425,6 +438,7 @@ impl SystemBuilder {
             })
             .cloned()
             .collect::<Vec<_>>();
+        remove_duplicated_anomeric_atoms(&mut kept, warnings);
         let mut declared_bonds = declared_atom_bonds(parsed);
         let mut inferred_links = inferred_glycosylation_links(&kept, &declared_bonds);
         let mut links = parsed.links.clone();
@@ -547,7 +561,24 @@ impl SystemBuilder {
                         residue_index,
                         &mut explicit,
                         first_atom,
-                    )?;
+                    )
+                    .map_err(|error| {
+                        // A carbohydrate that was not read as GLYCAM: say why
+                        // first, the small-molecule failure follows from it.
+                        match (error, carbohydrate_errors.get(&residue_key(residue))) {
+                            (BuildError::UnsupportedResidue { residue, reason }, Some(why))
+                                if component.is_saccharide() =>
+                            {
+                                BuildError::UnsupportedResidue {
+                                    residue,
+                                    reason: format!(
+                                        "not read as a GLYCAM carbohydrate ({why}); as a small molecule: {reason}"
+                                    ),
+                                }
+                            }
+                            (error, _) => error,
+                        }
+                    })?;
                     for (offset, &source) in ligand.order.iter().enumerate() {
                         serial_to_atom.insert(residue.atoms[source].serial, first_atom + offset);
                         residue_atom.insert(
@@ -802,7 +833,7 @@ impl SystemBuilder {
         // The small molecules' terms were assigned with the old atom indices.
         explicit.remap(&atom_remap);
         let (bonds, angles, dihedrals, exclusions) =
-            enumerate_parameters(&atoms, &bonds, &self.parameters, &explicit)?;
+            enumerate_parameters(&atoms, &residues, &bonds, &self.parameters, &explicit)?;
         let atom_count = atoms.len();
         Ok(System {
             atoms,
@@ -1006,6 +1037,32 @@ fn is_metal_element(element: u8) -> bool {
     matches!(element, 12 | 20 | 25 | 26 | 27 | 28 | 29 | 30 | 48 | 80)
 }
 
+/// Remove the anomeric-side copy of every glycosidic atom deposited twice
+/// (see [`crate::carbohydrate::duplicated_anomeric_atoms`]).  Records that
+/// name the removed copy no longer find it and are ignored.
+fn remove_duplicated_anomeric_atoms(residues: &mut [PdbResidue], warnings: &mut Vec<BuildWarning>) {
+    let duplicates = crate::carbohydrate::duplicated_anomeric_atoms(residues, |index| {
+        let name = residues[index].reference.name.as_str();
+        !pdb::is_water(name) && !pdb::is_free_ion(name) && !pdb::is_metal_ion(name)
+    });
+    for duplicate in &duplicates {
+        let kept = &residues[duplicate.kept_residue];
+        let message = format!(
+            "{} {}: {:.2} A from {} {}, the same atom deposited twice; the copy on the anomeric side was removed",
+            residues[duplicate.residue].reference,
+            residues[duplicate.residue].atoms[duplicate.atom].name,
+            duplicate.distance,
+            kept.reference,
+            kept.atoms[duplicate.kept_atom].name
+        );
+        warnings.push(BuildWarning::DuplicateAtomRemoved(message));
+    }
+    // Atoms in decreasing index order within each residue.
+    for duplicate in duplicates.iter().rev() {
+        residues[duplicate.residue].atoms.remove(duplicate.atom);
+    }
+}
+
 /// The input without its LINK and CONECT records to metals and monatomic
 /// ions.  Deposited entries record metal coordination with the same LINK and
 /// CONECT records as covalent bonds; GlySys models every ion without bonds,
@@ -1152,7 +1209,9 @@ fn resolve_carbohydrates(
     library: &CarbohydrateLibrary,
     warnings: &mut Vec<BuildWarning>,
 ) -> HashMap<pdb::ResidueKey, String> {
-    use crate::carbohydrate::{atomic_number, inter_residue_bond_limit};
+    use crate::carbohydrate::{
+        COINCIDENT, Contact, atomic_number, inter_residue_bond_limit, partner_kind,
+    };
 
     let candidate = |residue: &PdbResidue| {
         let name = residue.reference.name.as_str();
@@ -1245,6 +1304,7 @@ fn resolve_carbohydrates(
             }
         }
     }
+    let mut declared_pairs = BTreeSet::new();
     for (first, second) in declared.iter() {
         if first.0 == second.0 && first.1 == second.1 {
             continue;
@@ -1254,31 +1314,44 @@ fn resolve_carbohydrates(
             locate(residues, (&second.0, second.1, &second.2)),
         ) && (candidate(&residues[a.0]) || candidate(&residues[b.0]))
         {
-            cross.insert(if a < b { (a, b) } else { (b, a) });
+            let pair = if a < b { (a, b) } else { (b, a) };
+            cross.insert(pair);
+            declared_pairs.insert(pair);
         }
     }
     // GLYCAM-Web builds galactofuranose as L-altrofuranose and beta-D-GlcN as
     // alpha: rebuild those residues from the corrected templates before they
     // are read.
     crate::carbohydrate::rebuild_glycam_web_residues(residues, &cross, library, warnings);
-    let mut outside: HashMap<usize, Vec<Vec<Vec3>>> = HashMap::new();
-    for &((ra, aa), (rb, ab)) in &cross {
+    let mut outside: HashMap<usize, Vec<Vec<Contact>>> = HashMap::new();
+    for &pair in &cross {
+        let ((ra, aa), (rb, ab)) = pair;
         for (own, own_atom, other, other_atom) in [(ra, aa, rb, ab), (rb, ab, ra, aa)] {
-            let position = residues[other].atoms[other_atom].position;
+            let atom = &residues[other].atoms[other_atom];
+            let position = atom.position;
+            let declared = declared_pairs.contains(&pair);
             let slots = outside
                 .entry(own)
                 .or_insert_with(|| vec![Vec::new(); residues[own].atoms.len()]);
-            if slots[own_atom]
-                .iter()
-                .all(|known| known.distance2(position) > 1.0e-8)
+            if let Some(known) = slots[own_atom]
+                .iter_mut()
+                .find(|known| known.position.distance2(position) <= 1.0e-8)
             {
-                slots[own_atom].push(position);
+                known.declared |= declared;
+            } else {
+                slots[own_atom].push(Contact {
+                    position,
+                    element: atomic_number(&atom.element),
+                    declared,
+                    partner: partner_kind(&residues[other].reference.name, &atom.name),
+                });
             }
         }
     }
 
     // Identify, then rebuild the residue list.
     let mut errors = HashMap::new();
+    let mut clashes = BTreeSet::new();
     let mut located: HashMap<(usize, usize), (pdb::ResidueKey, String)> = HashMap::new();
     let mut rebuilt = Vec::with_capacity(residues.len());
     let mut changed = false;
@@ -1314,6 +1387,32 @@ fn resolve_carbohydrates(
                 "{} ({}): {note}",
                 residue.reference, identified.template
             )));
+        }
+        // Contacts the reading does not take for bonds stay unbonded.
+        for &(atom_index, position) in &identified.clashes {
+            for &pair in &cross {
+                let ((ra, aa), (rb, ab)) = pair;
+                for (own, own_atom, other, other_atom) in [(ra, aa, rb, ab), (rb, ab, ra, aa)] {
+                    let partner = &residues[other].atoms[other_atom];
+                    if own == residue_index
+                        && own_atom == atom_index
+                        && partner.position.distance2(position) <= 1.0e-8
+                        && clashes.insert(pair)
+                    {
+                        warnings.push(BuildWarning::ContactNotBonded(format!(
+                            "{} {} - {} {}: {:.2} A, a clash (no carbohydrate bond is made there)",
+                            residue.reference,
+                            residue.atoms[atom_index].name,
+                            residues[other].reference,
+                            partner.name,
+                            residue.atoms[atom_index]
+                                .position
+                                .distance2(position)
+                                .sqrt()
+                        )));
+                    }
+                }
+            }
         }
         let name = residue.reference.name.as_str();
         let renamed = identified
@@ -1520,8 +1619,17 @@ fn resolve_carbohydrates(
             }
         })
         .collect::<HashSet<_>>();
-    for ((ra, aa), (rb, ab)) in cross {
+    for pair in cross {
+        let ((ra, aa), (rb, ab)) = pair;
         if !candidate(&residues[ra]) && !candidate(&residues[rb]) {
+            continue;
+        }
+        // Clashes, and two copies of one atom, are never bonds.
+        let coincident = residues[ra].atoms[aa]
+            .position
+            .distance2(residues[rb].atoms[ab].position)
+            < COINCIDENT * COINCIDENT;
+        if clashes.contains(&pair) || (coincident && !declared_pairs.contains(&pair)) {
             continue;
         }
         let (Some(a), Some(b)) = (located.get(&(ra, aa)), located.get(&(rb, ab))) else {
@@ -1664,67 +1772,8 @@ fn inferred_glycosylation_links(
             }
         }
     }
-    // Glycosidic bonds: a carbohydrate carbon within 1.65 Å of an oxygen or
-    // nitrogen of another carbohydrate residue.
-    let is_sugar = |residue: &PdbResidue| {
-        let name = residue.reference.name.as_str();
-        !PROTEIN_RESIDUES.contains(&name)
-            && !pdb::NUCLEIC_RESIDUES.contains(&name)
-            && !pdb::is_water(name)
-            && residue.atoms.iter().any(|atom| atom.name == "C1")
-            && residue
-                .atoms
-                .iter()
-                .any(|atom| atom.name == "O5" || atom.name == "O6")
-    };
-    let key = |residue: &PdbResidue| pdb::ResidueKey {
-        chain: residue.reference.chain.clone(),
-        number: residue.reference.number,
-        insertion_code: residue.reference.insertion_code,
-    };
-    for (i, first) in residues.iter().enumerate() {
-        if !is_sugar(first) {
-            continue;
-        }
-        for carbon in first.atoms.iter().filter(|atom| atom.element == "C") {
-            for (j, second) in residues.iter().enumerate() {
-                if i == j || !is_sugar(second) {
-                    continue;
-                }
-                for other in second
-                    .atoms
-                    .iter()
-                    .filter(|atom| matches!(atom.element.as_str(), "O" | "N"))
-                {
-                    if carbon.position.distance2(other.position) >= 1.65 * 1.65 {
-                        continue;
-                    }
-                    let declared_already = declared.iter().any(|(a, b)| {
-                        (a.0 == first.reference.chain
-                            && a.1 == first.reference.number
-                            && a.2 == carbon.name
-                            && b.0 == second.reference.chain
-                            && b.1 == second.reference.number
-                            && b.2 == other.name)
-                            || (b.0 == first.reference.chain
-                                && b.1 == first.reference.number
-                                && b.2 == carbon.name
-                                && a.0 == second.reference.chain
-                                && a.1 == second.reference.number
-                                && a.2 == other.name)
-                    });
-                    if !declared_already {
-                        links.push(pdb::DeclaredLink {
-                            first: key(first),
-                            first_atom: carbon.name.clone(),
-                            second: key(second),
-                            second_atom: other.name.clone(),
-                        });
-                    }
-                }
-            }
-        }
-    }
+    // Glycosidic bonds between carbohydrate residues are read from the
+    // coordinates by `resolve_carbohydrates`, which tells them from clashes.
     links
 }
 
@@ -2474,6 +2523,7 @@ type Enumerated = (Vec<Bond>, Vec<Angle>, Vec<Dihedral>, Vec<BTreeSet<usize>>);
 
 fn enumerate_parameters(
     atoms: &[Atom],
+    residues: &[Residue],
     raw_bonds: &[[usize; 2]],
     parameters: &ParameterSet,
     explicit: &ExplicitTerms,
@@ -2497,7 +2547,24 @@ fn enumerate_parameters(
                         .collect::<Vec<_>>()
                         .join("-")
                 ),
-                reason: "covalently bound small molecules are not supported".into(),
+                reason: format!(
+                    "covalently bound small molecules are not supported ({})",
+                    indices
+                        .iter()
+                        .map(|&i| {
+                            let residue = &residues[atoms[i].residue];
+                            format!(
+                                "{}/{}/{}{} {}",
+                                residue.chain,
+                                residue.name,
+                                residue.number,
+                                residue.insertion_code.map(String::from).unwrap_or_default(),
+                                atoms[i].name
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" - ")
+                ),
             })
         }
     };

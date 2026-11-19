@@ -71,6 +71,13 @@ pub enum BuildWarning {
     UnsupportedResidue(String),
     /// What the electronic continuum correction (`ecc`) did and did not scale.
     ChargeScaling(String),
+    /// Two atoms of different residues within bonding distance that are not
+    /// bonded: a steric clash in the deposited model (see
+    /// `carbohydrate::Contact` for the rule).
+    ContactNotBonded(String),
+    /// An atom deposited twice (two copies closer than 0.8 A): the copy on
+    /// the anomeric side of a glycosidic bond was removed.
+    DuplicateAtomRemoved(String),
 }
 
 pub type Result<T> = std::result::Result<T, BuildError>;

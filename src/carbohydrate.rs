@@ -680,6 +680,78 @@ const CCD_HINTS: &[(&str, &str)] = &[
 const MAX_MAPPINGS: usize = 64;
 /// A chiral volume below this (A^3) is too flat to read a configuration from.
 const MIN_CHIRAL_VOLUME: f64 = 0.3;
+/// Two heavy atoms of different residues closer than this (A) are one atom
+/// modelled twice: no covalent bond between heavy atoms is shorter (C#O,
+/// 1.13 A, is the shortest), and a steric clash this deep does not occur in a
+/// refined model.
+pub(crate) const COINCIDENT: f64 = 0.8;
+
+/// What the atom of another residue in a [`Contact`] belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Partner {
+    /// An amino-acid atom that carries glycans: Asn ND2, Ser OG, Thr OG1,
+    /// Hyp OD1 (and Trp CD1, C-mannosylation).
+    GlycosylationSite,
+    /// Any other atom of an amino acid or nucleotide.
+    Polymer,
+    /// An atom of a carbohydrate, ligand, cap or substituent residue.
+    Other,
+}
+
+/// An atom of another residue bonded to a residue's atom: by a LINK or
+/// CONECT record (`declared`), or by distance (within the sum of covalent
+/// radii + 0.25 A).
+///
+/// Bond perception for carbohydrates: a declared contact is a bond (records
+/// are authoritative; metal coordination records are removed before this).
+/// A contact found from the distance alone is a bond only where the residue
+/// type can bond to another residue:
+/// - at the anomeric carbon, to an atom of a non-polymer residue or of a
+///   glycosylation site (a glycosidic, N- or O-glycosidic bond), unless a
+///   record already bonds the anomeric carbon;
+/// - at an exocyclic oxygen that GLYCAM can link or substitute (a hydroxyl
+///   or linkage oxygen), to a carbon, sulfur or phosphorus of a non-polymer
+///   residue (the anomeric carbon of another sugar, an O-substituent);
+/// - at an oxygen of an aglycone or substituent carried by the residue, to a
+///   carbon, sulfur or phosphorus of a non-polymer residue.
+/// Every other contact (a ring carbon, a methyl or an acetamide atom within
+/// bonding distance of anything; an O...O or O...N contact; a protein atom
+/// at a hydroxyl) is a steric clash: it is reported and never bonded.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Contact {
+    pub position: Vec3,
+    pub element: u8,
+    pub declared: bool,
+    pub partner: Partner,
+}
+
+/// What an atom of residue `residue` is as the partner of a contact.
+pub(crate) fn partner_kind(residue: &str, atom: &str) -> Partner {
+    match (residue, atom) {
+        ("ASN" | "NLN", "ND2")
+        | ("SER" | "OLS", "OG")
+        | ("THR" | "OLT", "OG1")
+        | ("HYP" | "OLP", "OD1")
+        | ("TRP", "CD1") => Partner::GlycosylationSite,
+        _ if crate::pdb::PROTEIN_RESIDUES.contains(&residue)
+            || crate::pdb::NUCLEIC_RESIDUES.contains(&residue)
+            || crate::fix::chemistry::DNA.contains(&residue)
+            || crate::fix::chemistry::RNA.contains(&residue)
+            || matches!(residue, "ACE" | "NME" | "NHE" | "NH2") =>
+        {
+            Partner::Polymer
+        }
+        _ => Partner::Other,
+    }
+}
+
+impl Contact {
+    /// A bond from distance alone at an oxygen that can carry a glycosidic
+    /// bond or an O-substituent.
+    fn bonds_oxygen(&self) -> bool {
+        matches!(self.element, 6 | 15 | 16) && self.partner == Partner::Other
+    }
+}
 
 /// The GLYCAM template for a residue and the residues split off from it.
 #[derive(Debug, Clone)]
@@ -697,6 +769,12 @@ pub(crate) struct Identified {
     /// Nothing was bonded to the anomeric carbon, so the ROH oxygen was
     /// placed for the chosen anomer.
     pub rebuilt_anomeric_oxygen: bool,
+    /// Contacts found from distances that are clashes, not bonds (see
+    /// [`Contact`]): (index into the residue's atoms, the other atom's
+    /// position).
+    pub clashes: Vec<(usize, Vec3)>,
+    /// Index into the residue's atoms of the anomeric carbon.
+    pub anomeric: usize,
 }
 
 /// An aglycone or substituent carried by the same input residue.
@@ -820,12 +898,12 @@ impl CarbohydrateLibrary {
         }
     }
 
-    /// Identify `residue`.  `outside[i]` holds the positions of atoms in other
-    /// residues bonded to `residue.atoms[i]`.
+    /// Identify `residue`.  `outside[i]` holds the atoms of other residues
+    /// bonded to `residue.atoms[i]` by records or within bonding distance.
     pub(crate) fn identify(
         &self,
         residue: &PdbResidue,
-        outside: &[Vec<Vec3>],
+        outside: &[Vec<Contact>],
     ) -> std::result::Result<Identified, String> {
         let input = InputGraph::new(residue);
         if input.atoms.len() < 5 {
@@ -945,6 +1023,8 @@ impl CarbohydrateLibrary {
             anomer_from_name: best.undetermined,
             stereo_notes: best.stereo_notes.clone(),
             rebuilt_anomeric_oxygen,
+            clashes: best.clashes.clone(),
+            anomeric: input.atoms[best.mapping[core.anomeric]],
         })
     }
 }
@@ -963,6 +1043,7 @@ struct Candidate {
     anomeric_bonded: bool,
     name_agreement: usize,
     stereo_notes: Vec<String>,
+    clashes: Vec<(usize, Vec3)>,
 }
 
 impl Core {
@@ -1266,7 +1347,7 @@ impl Core {
         input: &InputGraph,
         mapping: &[usize],
         residue: &PdbResidue,
-        outside: &[Vec<Vec3>],
+        outside: &[Vec<Contact>],
     ) -> std::result::Result<Candidate, String> {
         let mut owner = vec![usize::MAX; input.atoms.len()];
         for (core_atom, &local) in mapping.iter().enumerate() {
@@ -1294,13 +1375,45 @@ impl Core {
             }
             groups.push(members);
         }
-        let outside_of = |local: usize| &outside[input.atoms[local]];
+        // The contacts of each atom that are bonds here (see `Contact`).
+        let mut clashes = Vec::new();
+        let mut bonded = |local: usize, core_atom: Option<usize>| {
+            let contacts = &outside[input.atoms[local]];
+            let declared = contacts.iter().any(|contact| contact.declared);
+            let mut kept = Vec::new();
+            for contact in contacts {
+                let bond = contact.declared
+                    || match core_atom {
+                        Some(atom) if atom == self.anomeric => {
+                            !declared && contact.partner != Partner::Polymer
+                        }
+                        Some(atom) => self.atoms[atom].linkable && contact.bonds_oxygen(),
+                        None => input.elements_by_atom[local] == 8 && contact.bonds_oxygen(),
+                    };
+                if bond {
+                    kept.push(contact.position);
+                } else {
+                    clashes.push((input.atoms[local], contact.position));
+                }
+            }
+            kept
+        };
         let mut fragments = Vec::new();
         // The atom bonded to each core atom from outside the GLYCAM residue.
         let mut partner: Vec<Vec<Vec3>> = mapping
             .iter()
-            .map(|&local| outside_of(local).clone())
+            .enumerate()
+            .map(|(core_atom, &local)| bonded(local, Some(core_atom)))
             .collect();
+        let fragment_bonded = (0..input.atoms.len())
+            .map(|local| {
+                if owner[local] == usize::MAX {
+                    bonded(local, None)
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect::<Vec<_>>();
         for members in &groups {
             let mut attachments = Vec::new();
             for &local in members {
@@ -1317,7 +1430,10 @@ impl Core {
                     attachments.len()
                 ));
             };
-            if members.iter().any(|local| !outside_of(*local).is_empty()) {
+            if members
+                .iter()
+                .any(|local| !fragment_bonded[*local].is_empty())
+            {
                 return Err("an aglycone or substituent bonds to another residue".into());
             }
             let on_anomeric_oxygen = !self.open_anomeric
@@ -1449,6 +1565,7 @@ impl Core {
             anomeric_bonded: !partner[self.anomeric].is_empty(),
             name_agreement,
             stereo_notes,
+            clashes,
         })
     }
 }
@@ -1797,6 +1914,130 @@ impl InputGraph {
     }
 }
 
+/// A heavy atom deposited twice: `atom` of `residue` duplicates `kept_atom`
+/// of `kept_residue` (indices into the residues and their atoms).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Duplicate {
+    pub residue: usize,
+    pub atom: usize,
+    pub kept_residue: usize,
+    pub kept_atom: usize,
+    pub distance: f64,
+}
+
+/// Glycosidic atoms deposited twice.  Some entries keep the leaving O1 of a
+/// linked sugar at the place of the atom it is linked through (6ZP5: every
+/// NAG O1 lies 0.06-0.16 A from the parent's O4 or the Asn ND2).  Two heavy
+/// atoms of different residues closer than [`COINCIDENT`] are one atom; the
+/// copy on the anomeric side is removed (the wwPDB and GLYCAM conventions
+/// give the glycosidic atom to the aglycone side), so the anomeric carbon
+/// bonds the kept copy.  A copy is on the anomeric side when it is an O, N or
+/// S bonded to nothing else in its residue but a carbon that also bonds an
+/// ether oxygen of the residue (a ring oxygen: two carbon neighbours).  When
+/// both copies or neither are on an anomeric side, nothing is removed: the
+/// pair is an overlap, never a bond, and preparation rejects it.
+/// `considered(index)` selects the residues that take part (not water or
+/// ions).
+pub(crate) fn duplicated_anomeric_atoms(
+    residues: &[PdbResidue],
+    considered: impl Fn(usize) -> bool,
+) -> Vec<Duplicate> {
+    let cell = |p: Vec3| {
+        (
+            (p.x / COINCIDENT).floor() as i64,
+            (p.y / COINCIDENT).floor() as i64,
+            (p.z / COINCIDENT).floor() as i64,
+        )
+    };
+    let mut grid: HashMap<(i64, i64, i64), Vec<(usize, usize)>> = HashMap::new();
+    for (r, residue) in residues.iter().enumerate() {
+        if !considered(r) {
+            continue;
+        }
+        for (a, atom) in residue.atoms.iter().enumerate() {
+            if atomic_number(&atom.element) > 1 {
+                grid.entry(cell(atom.position)).or_default().push((r, a));
+            }
+        }
+    }
+    let heavy_neighbours = |r: usize, a: usize| {
+        let atoms = &residues[r].atoms;
+        let element = atomic_number(&atoms[a].element);
+        (0..atoms.len())
+            .filter(|&b| {
+                let other = atomic_number(&atoms[b].element);
+                b != a && other > 1 && {
+                    let limit = inter_residue_bond_limit(element, other);
+                    let d2 = atoms[a].position.distance2(atoms[b].position);
+                    d2 < limit * limit && d2 > COINCIDENT * COINCIDENT
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+    let anomeric_side = |r: usize, a: usize| {
+        let atoms = &residues[r].atoms;
+        if !matches!(atomic_number(&atoms[a].element), 7 | 8 | 16) {
+            return false;
+        }
+        let [carbon] = heavy_neighbours(r, a)[..] else {
+            return false;
+        };
+        atomic_number(&atoms[carbon].element) == 6
+            && heavy_neighbours(r, carbon).into_iter().any(|o| {
+                o != a
+                    && atomic_number(&atoms[o].element) == 8
+                    && heavy_neighbours(r, o)
+                        .iter()
+                        .filter(|&&c| atomic_number(&atoms[c].element) == 6)
+                        .count()
+                        == 2
+            })
+    };
+    let mut found = Vec::new();
+    for (&key, members) in &grid {
+        for &(r, a) in members {
+            let p = residues[r].atoms[a].position;
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    for dz in -1..=1 {
+                        let near = (key.0 + dx, key.1 + dy, key.2 + dz);
+                        for &(s, b) in grid.get(&near).into_iter().flatten() {
+                            if s <= r {
+                                continue;
+                            }
+                            let d2 = p.distance2(residues[s].atoms[b].position);
+                            if d2 >= COINCIDENT * COINCIDENT {
+                                continue;
+                            }
+                            let distance = d2.sqrt();
+                            match (anomeric_side(r, a), anomeric_side(s, b)) {
+                                (true, false) => found.push(Duplicate {
+                                    residue: r,
+                                    atom: a,
+                                    kept_residue: s,
+                                    kept_atom: b,
+                                    distance,
+                                }),
+                                (false, true) => found.push(Duplicate {
+                                    residue: s,
+                                    atom: b,
+                                    kept_residue: r,
+                                    kept_atom: a,
+                                    distance,
+                                }),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    found.sort_by(|x, y| (x.residue, x.atom).cmp(&(y.residue, y.atom)));
+    found.dedup_by(|x, y| (x.residue, x.atom) == (y.residue, y.atom));
+    found
+}
+
 /// Bond-length cutoff between atoms of different residues.
 pub(crate) fn inter_residue_bond_limit(first: u8, second: u8) -> f64 {
     covalent_radius(first) + covalent_radius(second) + 0.25
@@ -1895,7 +2136,7 @@ mod tests {
     fn residue_from_template(
         template: &Template,
         rename: impl Fn(&str) -> String,
-    ) -> (PdbResidue, Vec<Vec<Vec3>>) {
+    ) -> (PdbResidue, Vec<Vec<Contact>>) {
         let graph = heavy_graph(template);
         let mut atoms = Vec::new();
         let mut outside = Vec::new();
@@ -1933,10 +2174,15 @@ mod tests {
                     }
                 }
                 let n = (direction[0].powi(2) + direction[1].powi(2) + direction[2].powi(2)).sqrt();
-                partners.push(Vec3 {
-                    x: atom.position.x + 1.43 * direction[0] / n,
-                    y: atom.position.y + 1.43 * direction[1] / n,
-                    z: atom.position.z + 1.43 * direction[2] / n,
+                partners.push(Contact {
+                    position: Vec3 {
+                        x: atom.position.x + 1.43 * direction[0] / n,
+                        y: atom.position.y + 1.43 * direction[1] / n,
+                        z: atom.position.z + 1.43 * direction[2] / n,
+                    },
+                    element: if atom.open_carbon { 8 } else { 6 },
+                    declared: true,
+                    partner: Partner::Other,
                 });
             }
             outside.push(partners);

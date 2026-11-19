@@ -254,3 +254,104 @@ fn repaired_coordination_records_are_not_read_as_bonds() {
         .unwrap();
     assert_eq!(glycam_readings(&prepared), ["0VB + ROH"]);
 }
+
+fn has_bond_between(system: &ParameterizedSystem, first: &str, second: &str) -> bool {
+    system.bonds().iter().any(|bond| {
+        let [a, b] = bond.atoms().map(|atom| label(system, atom));
+        (a == first && b == second) || (a == second && b == first)
+    })
+}
+
+/// D14: a steric clash is not a bond.  6MMT's GlcNAc on Asn C440 has its
+/// acetyl methyl 1.37 A from Asp C441 OD2; `fix` wrote that contact as a
+/// LINK and the reader took it for a bond, so the sugar was not read as
+/// GLYCAM and failed in AM1.
+#[test]
+fn a_clash_at_an_acetyl_methyl_is_not_a_bond() {
+    let pdb = include_str!("fixtures/prepare/6mmt_acetyl_clash.pdb");
+    for repair in [false, true] {
+        let prepared = builder(ComponentLibrary::new(), repair)
+            .prepare_pdb_str(pdb)
+            .unwrap_or_else(|error| panic!("repair {repair}: {error}"));
+        assert_eq!(glycam_readings(&prepared), ["0YB"], "repair {repair}");
+        assert!(residue_names(&prepared).contains(&"NLN".to_string()));
+        assert!((prepared.report().solute_charge + 1.0).abs() < 1.0e-6);
+        assert!(has_bond_between(&prepared, "C/NLN440/ND2", "C/0YB909/C1"));
+        assert!(!has_bond_between(&prepared, "C/0YB909/CME", "C/ASP441/OD2"));
+        assert!(prepared.report().warnings.iter().any(|w| matches!(w,
+            BuildWarning::ContactNotBonded(m) if m.contains("C8") && m.contains("OD2"))));
+    }
+    // fix no longer writes the clash as a LINK record.
+    let fixed = glysys::StructureFixer::new(glysys::FixOptions::default())
+        .unwrap()
+        .fix_pdb_str(pdb)
+        .unwrap();
+    assert!(
+        !fixed
+            .pdb
+            .lines()
+            .any(|line| line.starts_with("LINK") && line.contains(" C8 ")),
+        "{}",
+        fixed.pdb
+    );
+}
+
+/// D14: a sugar deposited with its leaving O1 although it is linked (6ZP5:
+/// every GlcNAc).  Where the O1 lies on the atom it is linked through (0.06-
+/// 0.61 A from the parent's O4 or the Asn ND2) it is one atom deposited twice;
+/// where a LINK names the glycosidic bond and O1 lies elsewhere (W2), O1 is
+/// the leaving atom.  Either way the anomeric-side copy goes and the glycan
+/// is read as GLYCAM.
+#[test]
+fn leaving_anomeric_oxygens_of_linked_sugars_are_removed() {
+    let pdb = include_str!("fixtures/prepare/6zp5_leaving_o1.pdb");
+    let prepared = builder(ComponentLibrary::new(), true)
+        .prepare_pdb_str(pdb)
+        .unwrap();
+    assert_eq!(
+        glycam_readings(&prepared),
+        ["4YB", "0YB", "4YB", "4YB", "0MB"]
+    );
+    let names = residue_names(&prepared);
+    assert_eq!(names.iter().filter(|name| *name == "NLN").count(), 2);
+    let charge = prepared.report().solute_charge;
+    assert!((charge - charge.round()).abs() < 1.0e-6, "{charge}");
+    let removed = prepared
+        .report()
+        .warnings
+        .iter()
+        .filter_map(|w| match w {
+            BuildWarning::DuplicateAtomRemoved(m) => Some(m.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(removed.len(), 5, "{removed:?}");
+    assert!(
+        removed.iter().any(|m| m.starts_with("W/NAG/2 O1")),
+        "{removed:?}"
+    );
+    // Without the repair, prepare removes the copies that coincide; the
+    // chitobiose on Asn A630 alone then prepares as well.
+    let chitobiose = pdb
+        .lines()
+        .filter(|line| {
+            !(line.starts_with("ATOM") || line.starts_with("HETATM") || line.starts_with("LINK"))
+                || line.contains(" A 6")
+                || line.contains(" D ")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let prepared = builder(ComponentLibrary::new(), false)
+        .prepare_pdb_str(&chitobiose)
+        .unwrap();
+    assert_eq!(glycam_readings(&prepared), ["4YB", "0YB"]);
+    assert_eq!(
+        prepared
+            .report()
+            .warnings
+            .iter()
+            .filter(|w| matches!(w, BuildWarning::DuplicateAtomRemoved(_)))
+            .count(),
+        2
+    );
+}
