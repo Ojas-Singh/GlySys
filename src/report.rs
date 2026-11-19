@@ -31,7 +31,7 @@ pub struct GlycanReport {
     pub residue_count: usize,
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+#[derive(Clone, serde::Serialize, serde::Deserialize, PartialEq)]
 pub struct BuildReport {
     pub input_sha256: String,
     pub force_field_versions: BTreeMap<String, String>,
@@ -73,6 +73,53 @@ pub struct BuildReport {
     /// Hydrogen mass repartitioning, when the masses are repartitioned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mass_repartition: Option<crate::MassRepartitionReport>,
+}
+
+/// The derived layout, except that the box check and hydrogen mass
+/// repartitioning fields (`closest_contact`, `closest_heavy_atom_contact`,
+/// `density_g_ml`, `mass_repartition`) are shown only when present: the
+/// dynamics checkpoints hash this text (see the `Debug` of
+/// [`crate::BuildOptions`]), and a system prepared by an earlier build has
+/// none of them.
+impl std::fmt::Debug for BuildReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut out = f.debug_struct("BuildReport");
+        out.field("input_sha256", &self.input_sha256)
+            .field("force_field_versions", &self.force_field_versions)
+            .field("output_sha256", &self.output_sha256)
+            .field("options", &self.options)
+            .field("selected_model", &self.selected_model)
+            .field("chains", &self.chains)
+            .field("glycans", &self.glycans)
+            .field("protonation_decisions", &self.protonation_decisions)
+            .field("unsupported_residues", &self.unsupported_residues)
+            .field("missing_heavy_atoms", &self.missing_heavy_atoms)
+            .field("warnings", &self.warnings)
+            .field("solute_atoms", &self.solute_atoms)
+            .field("total_atoms", &self.total_atoms)
+            .field("residues", &self.residues)
+            .field("waters", &self.waters)
+            .field("sodium_ions", &self.sodium_ions)
+            .field("chloride_ions", &self.chloride_ions)
+            .field("calcium_ions", &self.calcium_ions)
+            .field("magnesium_ions", &self.magnesium_ions)
+            .field("solute_charge", &self.solute_charge)
+            .field("total_charge", &self.total_charge)
+            .field("box_angstrom", &self.box_angstrom);
+        if let Some(contact) = &self.closest_contact {
+            out.field("closest_contact", contact);
+        }
+        if let Some(contact) = &self.closest_heavy_atom_contact {
+            out.field("closest_heavy_atom_contact", contact);
+        }
+        if let Some(density) = &self.density_g_ml {
+            out.field("density_g_ml", density);
+        }
+        if let Some(repartition) = &self.mass_repartition {
+            out.field("mass_repartition", repartition);
+        }
+        out.finish()
+    }
 }
 
 /// Two atoms of a prepared box and their minimum-image distance.

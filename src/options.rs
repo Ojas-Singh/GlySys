@@ -34,7 +34,7 @@ pub struct ProtonationOverrides {
 }
 
 /// Reproducible system-building options.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+#[derive(Clone, serde::Serialize, serde::Deserialize, PartialEq)]
 #[serde(default)]
 pub struct BuildOptions {
     pub profile: ForceFieldProfile,
@@ -84,6 +84,39 @@ pub struct BuildOptions {
 
 fn is_one(value: &f64) -> bool {
     *value == 1.0
+}
+
+/// The derived layout, except that the hydrogen mass repartitioning options
+/// are left out while they hold the value every earlier build had. The
+/// dynamics checkpoints hash the `Debug` text of their system
+/// (`glysys-dynamics` fingerprints), so this text is part of the checkpoint
+/// format: a box prepared, and a checkpoint written, by an earlier build
+/// still resumes. An option added later goes last and is shown only when it
+/// differs from its default.
+impl std::fmt::Debug for BuildOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut out = f.debug_struct("BuildOptions");
+        out.field("profile", &self.profile)
+            .field("padding_angstrom", &self.padding_angstrom)
+            .field("salt_molar", &self.salt_molar)
+            .field("cacl2_molar", &self.cacl2_molar)
+            .field("mgcl2_molar", &self.mgcl2_molar)
+            .field("counterion", &self.counterion)
+            .field("ecc", &self.ecc)
+            .field("add_water", &self.add_water)
+            .field("add_ions", &self.add_ions)
+            .field("seed", &self.seed)
+            .field("model", &self.model)
+            .field("altloc", &self.altloc)
+            .field("protonation", &self.protonation)
+            .field("overwrite", &self.overwrite)
+            .field("repair", &self.repair);
+        if !is_one(&self.mass_repartition_factor) || self.mass_repartition_water {
+            out.field("mass_repartition_factor", &self.mass_repartition_factor)
+                .field("mass_repartition_water", &self.mass_repartition_water);
+        }
+        out.finish()
+    }
 }
 
 impl Default for BuildOptions {
