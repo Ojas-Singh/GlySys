@@ -218,6 +218,12 @@ struct RunArgs {
     /// without generating additional coordinate frames.
     #[arg(long)]
     observables_every: Option<usize>,
+    /// Independent replicas of the system in this process. Replica r,
+    /// counted from 1, uses the seed plus r - 1 and writes to
+    /// OUTPUT/replica-NNN. On the GPU they share one device and queue, each
+    /// driven by its own thread.
+    #[arg(long, default_value_t = 1)]
+    replicas: usize,
     #[command(flatten)]
     trajectory: TrajectoryArgs,
 }
@@ -282,6 +288,11 @@ struct BenchmarkArgs {
     /// Optional JSON result destination; stdout always receives the result.
     #[arg(long)]
     json_output: Option<PathBuf>,
+    /// Time this many copies of the starting state at once, sharing one GPU
+    /// device and queue, one thread each; reports every replica and their
+    /// aggregate.
+    #[arg(long, default_value_t = 1)]
+    replicas: usize,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum, serde::Serialize, serde::Deserialize)]
@@ -1005,6 +1016,17 @@ fn run(args: RunArgs) -> Result<()> {
         args.common.explicit_gpu_neighbor_skin_angstrom,
     );
     options.memory_budget_bytes = budget;
+    let requested_backend = match args.common.backend {
+        Backend::Auto => "auto",
+        Backend::Cpu => "cpu",
+        Backend::Vulkan => "vulkan",
+    };
+    if args.replicas > 1 {
+        return run_replicas(&args, system, protocol, options, threads, requested_backend);
+    }
+    if args.replicas == 0 {
+        bail!("--replicas must be positive");
+    }
     let started = Instant::now();
     let session = construct(system.clone(), protocol, options)?;
     run_loop(
@@ -1013,14 +1035,97 @@ fn run(args: RunArgs) -> Result<()> {
         &args.output,
         threads,
         started,
-        match args.common.backend {
-            Backend::Auto => "auto",
-            Backend::Cpu => "cpu",
-            Backend::Vulkan => "vulkan",
-        },
+        requested_backend,
         args.observables_every,
         args.trajectory,
     )
+}
+
+/// The GPU context replicas share, or none for a CPU run (each CPU session
+/// works alone) or when no adapter is available (each session then makes
+/// its own choice and records it).
+fn shared_replica_context(options: &ExecutionOptions) -> Option<glysys_gpu::GpuContext> {
+    if options.backend == BackendPreference::Cpu {
+        return None;
+    }
+    pollster::block_on(glysys_gpu::GpuContext::new(
+        options.context_options("GlySys replicas"),
+    ))
+    .ok()
+}
+
+fn replica_directory(output: &Path, replica: usize) -> PathBuf {
+    output.join(format!("replica-{:03}", replica + 1))
+}
+
+/// `run --replicas N`: N sessions of one system with seeds seed, seed + 1,
+/// ..., each in its own thread and output directory, all on one GPU context.
+fn run_replicas(
+    args: &RunArgs,
+    system: ParameterizedSystem,
+    protocol: SimulationProtocol,
+    options: ExecutionOptions,
+    threads: usize,
+    requested_backend: &'static str,
+) -> Result<()> {
+    for replica in 0..args.replicas {
+        let output = replica_directory(&args.output, replica);
+        if output.join("checkpoint.json").exists() {
+            bail!(
+                "replica directory {} already contains a run; use 'resume' on it or choose a new output",
+                output.display()
+            );
+        }
+    }
+    let context = shared_replica_context(&options);
+    let started = Instant::now();
+    let results: Vec<Result<()>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..args.replicas)
+            .map(|replica| {
+                let system = system.clone();
+                let mut protocol = protocol.clone();
+                protocol.seed = protocol.seed.wrapping_add(replica as u64);
+                let options = options.clone();
+                let context = context.clone();
+                let output = replica_directory(&args.output, replica);
+                let observables_every = args.observables_every;
+                let trajectory = args.trajectory;
+                scope.spawn(move || -> Result<()> {
+                    let session =
+                        pollster::block_on(ExecutionSession::new_simulation_with_context(
+                            system.clone(),
+                            protocol,
+                            options,
+                            context,
+                        ))
+                        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+                    run_loop(
+                        session,
+                        &system,
+                        &output,
+                        threads,
+                        started,
+                        requested_backend,
+                        observables_every,
+                        trajectory,
+                    )
+                    .with_context(|| format!("replica {}", replica + 1))
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("replica thread panicked")))
+            })
+            .collect()
+    });
+    for result in results {
+        result?;
+    }
+    Ok(())
 }
 
 fn resume(args: ResumeArgs) -> Result<()> {
@@ -1246,6 +1351,19 @@ fn benchmark(args: BenchmarkArgs) -> Result<()> {
             .map_err(|e| anyhow::anyhow!(e.to_string()))?
     };
     let initial_setup_seconds = initial_setup.elapsed().as_secs_f64();
+    if args.replicas == 0 {
+        bail!("--replicas must be positive");
+    }
+    if args.replicas > 1 {
+        return benchmark_replicas(
+            &args,
+            &system,
+            canonical,
+            options,
+            threads,
+            initial_setup_seconds,
+        );
+    }
     let fixed_steps = args.steps.unwrap_or(100);
     let mut records = Vec::with_capacity(args.repeats);
     let mut total_restore_seconds = 0.0;
@@ -1369,6 +1487,207 @@ fn benchmark(args: BenchmarkArgs) -> Result<()> {
     }
     println!("{}", String::from_utf8(json).expect("JSON is UTF-8"));
     Ok(())
+}
+
+/// `benchmark --replicas N`: N sessions restored from the same starting
+/// state on one GPU context, one thread each. After its warmup every thread
+/// waits for the others, then all advance through the same wall-clock window
+/// (or the same number of steps); the aggregate is the simulated time of all
+/// replicas over the time from the common start to the last finish.
+fn benchmark_replicas(
+    args: &BenchmarkArgs,
+    system: &ParameterizedSystem,
+    canonical: RuntimeCheckpoint,
+    options: ExecutionOptions,
+    threads: usize,
+    initial_setup_seconds: f64,
+) -> Result<()> {
+    if args.repeats != 1 || args.ending_checkpoint.is_some() {
+        bail!("--replicas takes one repeat and no ending checkpoint");
+    }
+    let replicas = args.replicas;
+    let context = shared_replica_context(&options);
+    let restore_started = Instant::now();
+    let mut sessions = Vec::with_capacity(replicas);
+    for _ in 0..replicas {
+        sessions.push(
+            pollster::block_on(ExecutionSession::from_checkpoint_with_context(
+                system.clone(),
+                canonical.clone(),
+                options.clone(),
+                context.clone(),
+            ))
+            .map_err(|e| anyhow::anyhow!(e.to_string()))?,
+        );
+    }
+    let restore_seconds = restore_started.elapsed().as_secs_f64();
+    let barrier = std::sync::Barrier::new(replicas);
+    let window = args.seconds.map(std::time::Duration::from_secs_f64);
+    let fixed_steps = args.steps.unwrap_or(100);
+    let common_start = std::sync::OnceLock::<Instant>::new();
+    let records: Vec<Result<serde_json::Value>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = sessions
+            .into_iter()
+            .enumerate()
+            .map(|(replica, mut session)| {
+                let barrier = &barrier;
+                let common_start = &common_start;
+                scope.spawn(move || -> Result<serde_json::Value> {
+                    let warmup = advance_exact_steps(&mut session, args.warmup_steps);
+                    // Every thread reaches the barrier, also after a failed
+                    // warmup, so that no other thread waits forever.
+                    barrier.wait();
+                    let warmup = warmup?;
+                    let start = *common_start.get_or_init(Instant::now);
+                    let initial_step = session.state().step;
+                    let steps = if let Some(window) = window {
+                        // Batches sized to end near the window, as for one
+                        // replica.
+                        let mut completed = 0usize;
+                        let mut rate = None;
+                        while start.elapsed() < window {
+                            let elapsed = start.elapsed().as_secs_f64();
+                            let batch = timed_benchmark_batch_steps(
+                                preferred_batch_steps(&session),
+                                elapsed,
+                                window.as_secs_f64(),
+                                rate,
+                            );
+                            let packet = Instant::now();
+                            let advanced = advance_exact_steps(&mut session, batch)?;
+                            completed += advanced;
+                            let observed =
+                                advanced as f64 / packet.elapsed().as_secs_f64().max(1e-9);
+                            rate = Some(rate.map_or(observed, |r: f64| 0.5 * r + 0.5 * observed));
+                        }
+                        completed
+                    } else {
+                        advance_exact_steps(&mut session, fixed_steps)?
+                    };
+                    let seconds = start.elapsed().as_secs_f64();
+                    let simulated_ps =
+                        steps as f64 * session.state().protocol.timestep_fs * 0.001;
+                    Ok(serde_json::json!({
+                        "replica": replica + 1,
+                        "backend": session.diagnostics().actual_backend,
+                        "fallbackReason": session.diagnostics().fallback_reason,
+                        "startStep": initial_step,
+                        "warmupSteps": warmup,
+                        "steps": steps,
+                        "simulatedPs": simulated_ps,
+                        "secondsFromCommonStart": seconds,
+                        "nsPerDay": simulated_ps / 1000.0 / seconds.max(f64::MIN_POSITIVE) * 86400.0,
+                    }))
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("replica thread panicked")))
+            })
+            .collect()
+    });
+    let records: Vec<serde_json::Value> = records.into_iter().collect::<Result<_>>()?;
+    let total_ps: f64 = records
+        .iter()
+        .filter_map(|record| record["simulatedPs"].as_f64())
+        .sum();
+    let wall = records
+        .iter()
+        .filter_map(|record| record["secondsFromCommonStart"].as_f64())
+        .fold(0.0, f64::max);
+    let mut rates: Vec<f64> = records
+        .iter()
+        .filter_map(|record| record["nsPerDay"].as_f64())
+        .collect();
+    let result = serde_json::json!({
+        "schemaVersion": 1,
+        "atoms": system.atom_count(),
+        "threads": threads,
+        "replicas": replicas,
+        "replicaExecution": "one GPU context (device and queue) shared by all replicas; one host thread per replica, each submitting its own command buffers",
+        "requestedBackend": args.common.backend,
+        "warmupSteps": args.warmup_steps,
+        "fixedSteps": args.steps,
+        "durationSeconds": args.seconds,
+        "replicaRecords": records,
+        "aggregateNsPerDay": total_ps / 1000.0 / wall.max(f64::MIN_POSITIVE) * 86400.0,
+        "medianReplicaNsPerDay": median(&mut rates),
+        "initialSetupSeconds": initial_setup_seconds,
+        "restoreSeconds": restore_seconds,
+        "protocol": canonical.state.protocol,
+        "modelVersion": canonical.state.model_version,
+        "outputPolicy": "coordinate frames suppressed; full-state synchronization occurs at each native advance boundary",
+    });
+    let json = serde_json::to_vec_pretty(&result)?;
+    if let Some(path) = &args.json_output {
+        fs::write(path, &json)
+            .with_context(|| format!("writing benchmark JSON {}", path.display()))?;
+    }
+    println!("{}", String::from_utf8(json).expect("JSON is UTF-8"));
+    Ok(())
+}
+
+#[cfg(test)]
+mod replica_tests {
+    use super::*;
+
+    /// `run --replicas 2` on the CPU: one directory per replica, seeds
+    /// counted up from the protocol's, independent trajectories.
+    #[test]
+    fn replicas_run_in_their_own_directories_with_consecutive_seeds() {
+        let system = glysys::SystemBuilder::new(glysys::BuildOptions {
+            add_water: false,
+            add_ions: false,
+            ..Default::default()
+        })
+        .unwrap()
+        .prepare_pdb_str(include_str!("../../../tests/fixtures/dipeptide.pdb"))
+        .unwrap();
+        let input = tempfile::tempdir().unwrap();
+        system.write_bundle(input.path()).unwrap();
+        let output = tempfile::tempdir().unwrap();
+        let out = output.path().join("replicas");
+        let cli = Cli::try_parse_from([
+            "glysys-md",
+            "run",
+            "--input",
+            input.path().to_str().unwrap(),
+            "--output",
+            out.to_str().unwrap(),
+            "--backend",
+            "cpu",
+            "--threads",
+            "1",
+            "--minimization-iterations",
+            "0",
+            "--steps",
+            "20",
+            "--seed",
+            "41",
+            "--replicas",
+            "2",
+        ])
+        .unwrap();
+        let Command::Run(args) = cli.command else {
+            panic!("parsed as another command");
+        };
+        run(args).unwrap();
+        let read = |replica: &str| -> RuntimeCheckpoint {
+            let json = fs::read_to_string(out.join(replica).join("checkpoint.json")).unwrap();
+            RuntimeCheckpoint::decode(&json).unwrap()
+        };
+        let (first, second) = (read("replica-001"), read("replica-002"));
+        assert_eq!(first.state.step, 20);
+        assert_eq!(second.state.step, 20);
+        assert_eq!(first.state.protocol.seed, 41);
+        assert_eq!(second.state.protocol.seed, 42);
+        assert_ne!(first.state.velocities, second.state.velocities);
+        assert_eq!(replica_directory(&out, 9), out.join("replica-010"));
+    }
 }
 
 #[cfg(test)]
