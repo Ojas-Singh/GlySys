@@ -72,11 +72,16 @@ and OpenMM rebuilds the identical chemistry from it
 
 Method matching (all verified, not assumed): CutoffPeriodic, 9 A cutoff,
 no switching, reaction-field dielectric 78.5, no dispersion correction,
-no COM removal, rigid TIP3P on both sides. OpenMM's `rigidWater` lists
-only the two O-H bonds (2 constraints per water); the checker adds the
-H-H constraint explicitly so both sides sample the fully rigid ensemble
-(true DOF 3N - 3N_water = 2298 here; using OpenMM's bookkeeping count
-would bias every temperature by ~42 K). 1-4 exception pairs use plain
+no COM removal, rigid TIP3P on both sides. The prmtop writes TIP3P as
+tleap does (O-H, O-H and H-H bonds, no H-O-H angle), so OpenMM constrains
+all three distances; `glysys_water.py` sets the H-H constraint to GlySys'
+distance (1.51390 Å from the 104.52° angle, where the prmtop's bond has
+tleap's 1.5136 Å) and gives OpenMM GlySys' H-O-H angle term in place of the
+H-H spring, so both sides evaluate the same Hamiltonian. Prmtops written
+before 2026-11 had no H-H bond (OpenMM's `rigidWater` then made 2
+constraints per water and left the angle flexible); the helper adds the
+constraint for them. True DOF 3N - 3N_water = 2298 here; using a count with
+two constraints per water would bias every temperature by ~42 K. 1-4 exception pairs use plain
 Coulomb on both sides (OpenMM exception convention); applying
 reaction-field screening to them errs by 61 kcal/mol on this fixture.
 
@@ -158,7 +163,7 @@ is gone.
 
 Other fixes caught by this harness: 1-4 pairs bypass reaction-field screening
 (plain Coulomb, OpenMM exception convention); fully rigid TIP3P requires the
-explicit H-H constraint in the OpenMM oracle; NVT needs approximately 8 ps of
+H-H constraint in the OpenMM oracle (now from the prmtop's H-H bond); NVT needs approximately 8 ps of
 equilibration from a minimized start; GPU 1-4 specials are bidirectional; and
 nonbonded GPU force checks subtract the bonded baseline. The pressure
 conversion constant is correct: `BAR_PER_KCAL_MOL_A3 = 69476.95457` from

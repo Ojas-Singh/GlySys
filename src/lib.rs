@@ -31,7 +31,7 @@ pub use fix::{
 pub use model::{Angle, Atom, Bond, Dihedral, ParameterizedSystem, PreparedSystem, Residue, Vec3};
 pub use options::{BuildOptions, Counterion, ForceFieldProfile, ProtonationOverrides};
 pub use prepare::SystemBuilder;
-pub use report::{BuildReport, GlycanReport, ResidueRef};
+pub use report::{BoxContact, BuildReport, GlycanReport, ResidueRef};
 pub use smirnoff::{
     Assignment, AssignmentError, ForceField as SmallMoleculeForceField, MolAtom, MolBond, Molecule,
     am1_mulliken, atomic_number, molecule_from_component,

@@ -171,6 +171,9 @@ impl SystemBuilder {
             solute_charge,
             total_charge: solute_charge,
             box_angstrom: [0.0; 3],
+            closest_contact: None,
+            closest_heavy_atom_contact: None,
+            density_g_ml: None,
         })
     }
 
@@ -294,6 +297,22 @@ impl SystemBuilder {
                 crate::ecc::SCALE
             )));
         }
+        // The box as written: no two molecules (or a molecule and its image)
+        // in each other, by the minimum image.
+        let box_check = if self.options.add_water {
+            Some(crate::solvate::check_box(&system)?)
+        } else {
+            None
+        };
+        let contact = |pair: Option<(f64, usize, usize)>| {
+            pair.map(|(distance, first, second)| crate::BoxContact {
+                distance_angstrom: distance,
+                atoms: [
+                    crate::solvate::atom_label(&system, first),
+                    crate::solvate::atom_label(&system, second),
+                ],
+            })
+        };
         let report = BuildReport {
             input_sha256,
             force_field_versions: crate::report::force_field_versions(),
@@ -317,6 +336,11 @@ impl SystemBuilder {
             solute_charge,
             total_charge: system.charge(),
             box_angstrom: system.box_angstrom,
+            closest_contact: box_check.as_ref().and_then(|check| contact(check.closest)),
+            closest_heavy_atom_contact: box_check
+                .as_ref()
+                .and_then(|check| contact(check.closest_heavy)),
+            density_g_ml: box_check.as_ref().map(|check| check.density_g_ml),
         };
         Ok(ParameterizedSystem {
             system,

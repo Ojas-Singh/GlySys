@@ -41,6 +41,10 @@ pub enum BuildError {
     Glycan(String),
     #[error("serialization failed: {0}")]
     Serialization(String),
+    /// Two molecules of a prepared box, or a molecule and its periodic image,
+    /// in contact (see [`crate::BuildReport::closest_heavy_atom_contact`]).
+    #[error("prepared box has a clash: {0}")]
+    BoxContact(String),
 }
 
 /// Non-fatal decisions recorded in the build manifest.

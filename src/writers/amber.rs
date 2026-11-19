@@ -1,10 +1,45 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write;
 
-use crate::model::{Dihedral, System};
+use crate::model::{Angle, Bond, Dihedral, System};
 use crate::{BuildError, Result};
 
 const AMBER_CHARGE_SCALE: f64 = 18.2223;
+/// TIP3P's H-H bond as tleap writes it (`HW-HW 553.0 1.5136` in parm10.dat
+/// and GLYCAM_06j.dat).
+const TIP3P_HH_FORCE: f64 = 553.0;
+const TIP3P_HH_LENGTH: f64 = 1.5136;
+
+/// The bonds and angles of the topology file. TIP3P waters are written as
+/// tleap writes them: two O-H bonds and an H-H bond, and no H-O-H angle. Amber
+/// (SHAKE, SETTLE) and OpenMM (`rigidWater`, `HBonds`) make a water rigid by
+/// constraining its bonds, so without the H-H bond its angle stays flexible.
+/// The angle term is left out so that a flexible water is not held by both.
+/// The system itself keeps the angle (GlySys' rigid water is built from it).
+fn amber_bonds_and_angles(system: &System) -> (Vec<Bond>, Vec<Angle>) {
+    let mut water = vec![false; system.atoms.len()];
+    let mut bonds = system.bonds.clone();
+    for residue in &system.residues {
+        let atoms = &system.atoms[residue.first_atom..residue.first_atom + residue.atom_count];
+        let elements = atoms.iter().map(|atom| atom.element).collect::<Vec<_>>();
+        if residue.name == "WAT" && elements == [8, 1, 1] {
+            let oxygen = residue.first_atom;
+            water[oxygen..oxygen + 3].fill(true);
+            bonds.push(Bond {
+                atoms: [oxygen + 1, oxygen + 2],
+                force: TIP3P_HH_FORCE,
+                length: TIP3P_HH_LENGTH,
+            });
+        }
+    }
+    let angles = system
+        .angles
+        .iter()
+        .filter(|angle| !angle.atoms.iter().all(|&atom| water[atom]))
+        .copied()
+        .collect();
+    (bonds, angles)
+}
 
 pub(crate) fn write_inpcrd(system: &System) -> String {
     let mut output = String::new();
@@ -62,6 +97,8 @@ pub(crate) fn write_prmtop(system: &System) -> Result<String> {
         "%VERSION  VERSION_STAMP = V0001.000  DATE = 01/01/70  00:00:00"
     )
     .unwrap();
+    // sander stops at a topology without a title
+    text_section(&mut output, "TITLE", "20a4", "GlySys");
     let type_names = system
         .atoms
         .iter()
@@ -74,14 +111,14 @@ pub(crate) fn write_prmtop(system: &System) -> Result<String> {
         .enumerate()
         .map(|(index, name)| (name.as_str(), index))
         .collect::<HashMap<_, _>>();
-    let bond_types = unique_bonds(system);
-    let angle_types = unique_angles(system);
+    let (bonds, angles) = amber_bonds_and_angles(system);
+    let bond_types = unique_bonds(&bonds);
+    let angle_types = unique_angles(&angles);
     let dihedral_types = unique_dihedrals(system);
     let bond_type_index = index_bonds(&bond_types);
     let angle_type_index = index_angles(&angle_types);
     let dihedral_type_index = index_dihedrals(&dihedral_types);
-    let bonds_h = system
-        .bonds
+    let bonds_h = bonds
         .iter()
         .filter(|bond| {
             bond.atoms
@@ -89,8 +126,7 @@ pub(crate) fn write_prmtop(system: &System) -> Result<String> {
                 .any(|atom| system.atoms[*atom].element == 1)
         })
         .collect::<Vec<_>>();
-    let bonds_no_h = system
-        .bonds
+    let bonds_no_h = bonds
         .iter()
         .filter(|bond| {
             bond.atoms
@@ -98,8 +134,7 @@ pub(crate) fn write_prmtop(system: &System) -> Result<String> {
                 .all(|atom| system.atoms[*atom].element != 1)
         })
         .collect::<Vec<_>>();
-    let angles_h = system
-        .angles
+    let angles_h = angles
         .iter()
         .filter(|angle| {
             angle
@@ -108,8 +143,7 @@ pub(crate) fn write_prmtop(system: &System) -> Result<String> {
                 .any(|atom| system.atoms[*atom].element == 1)
         })
         .collect::<Vec<_>>();
-    let angles_no_h = system
-        .angles
+    let angles_no_h = angles
         .iter()
         .filter(|angle| {
             angle
@@ -351,10 +385,11 @@ pub(crate) fn write_prmtop(system: &System) -> Result<String> {
     );
     int_section(&mut output, "JOIN_ARRAY", &vec![0; system.atoms.len()]);
     int_section(&mut output, "IROTAT", &vec![0; system.atoms.len()]);
-    string_section(
+    text_section(
         &mut output,
         "RADIUS_SET",
-        ["modified Bondi radii (mbondi2)"].into_iter(),
+        "1a80",
+        "modified Bondi radii (mbondi2)",
     );
     float_section(
         &mut output,
@@ -435,9 +470,9 @@ fn amber_exclusions(system: &System) -> Exclusions {
     Exclusions { counts, values }
 }
 
-fn unique_bonds(system: &System) -> Vec<(f64, f64)> {
+fn unique_bonds(bonds: &[Bond]) -> Vec<(f64, f64)> {
     let mut result = Vec::new();
-    for bond in &system.bonds {
+    for bond in bonds {
         let value = (bond.force, bond.length);
         if !result.contains(&value) {
             result.push(value);
@@ -446,9 +481,9 @@ fn unique_bonds(system: &System) -> Vec<(f64, f64)> {
     result
 }
 
-fn unique_angles(system: &System) -> Vec<(f64, f64)> {
+fn unique_angles(angles: &[Angle]) -> Vec<(f64, f64)> {
     let mut result = Vec::new();
-    for angle in &system.angles {
+    for angle in angles {
         let value = (angle.force, angle.radians);
         if !result.contains(&value) {
             result.push(value);
@@ -511,7 +546,7 @@ fn index_dihedrals(values: &[(f64, i32, f64, f64, f64)]) -> HashMap<DihedralKey,
         .collect()
 }
 
-fn bond_records(bonds: &[&crate::model::Bond], indices: &HashMap<(u64, u64), usize>) -> Vec<usize> {
+fn bond_records(bonds: &[&Bond], indices: &HashMap<(u64, u64), usize>) -> Vec<usize> {
     bonds
         .iter()
         .flat_map(|bond| {
@@ -524,10 +559,7 @@ fn bond_records(bonds: &[&crate::model::Bond], indices: &HashMap<(u64, u64), usi
         .collect()
 }
 
-fn angle_records(
-    angles: &[&crate::model::Angle],
-    indices: &HashMap<(u64, u64), usize>,
-) -> Vec<usize> {
+fn angle_records(angles: &[&Angle], indices: &HashMap<(u64, u64), usize>) -> Vec<usize> {
     angles
         .iter()
         .flat_map(|angle| {
@@ -653,6 +685,9 @@ fn screen(element: u8) -> f64 {
     }
 }
 
+/// Every section holds at least one record: Fortran readers (sander) read one
+/// line for a section of no values, and otherwise read the next `%FLAG` line as
+/// data.
 fn int_section<T: std::fmt::Display>(output: &mut String, name: &str, values: &[T]) {
     writeln!(output, "%FLAG {name}").unwrap();
     writeln!(output, "%FORMAT(10I8)").unwrap();
@@ -662,12 +697,24 @@ fn int_section<T: std::fmt::Display>(output: &mut String, name: &str, values: &[
         }
         writeln!(output).unwrap();
     }
+    if values.is_empty() {
+        writeln!(output).unwrap();
+    }
 }
 
 fn float_section(output: &mut String, name: &str, values: &[f64]) {
     writeln!(output, "%FLAG {name}").unwrap();
     writeln!(output, "%FORMAT(5E16.8)").unwrap();
     write_floats(output, values, 5, 16, 8);
+    if values.is_empty() {
+        writeln!(output).unwrap();
+    }
+}
+
+fn text_section(output: &mut String, name: &str, format: &str, text: &str) {
+    writeln!(output, "%FLAG {name}").unwrap();
+    writeln!(output, "%FORMAT({format})").unwrap();
+    writeln!(output, "{text}").unwrap();
 }
 
 fn string_section<'a>(output: &mut String, name: &str, values: impl Iterator<Item = &'a str>) {
@@ -681,7 +728,7 @@ fn string_section<'a>(output: &mut String, name: &str, values: impl Iterator<Ite
             writeln!(output).unwrap();
         }
     }
-    if count % 20 != 0 {
+    if count % 20 != 0 || count == 0 {
         writeln!(output).unwrap();
     }
 }
@@ -704,5 +751,18 @@ fn write_floats(
             .unwrap();
         }
         writeln!(output).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn tip3p_hh_bond_is_the_one_of_the_parameter_files() {
+        let parameters = crate::forcefield::ParameterSet::load().unwrap();
+        let hh = parameters.bond("HW", "HW").unwrap();
+        assert_eq!(
+            (hh.force, hh.length),
+            (super::TIP3P_HH_FORCE, super::TIP3P_HH_LENGTH)
+        );
     }
 }

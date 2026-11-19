@@ -2,6 +2,62 @@
 
 ## Unreleased
 
+Solvated boxes are clear of clashes by the minimum image and start at the
+water template's density, and the Amber files hold TIP3P as tleap writes it
+and can be read by sander. Measured on 25 boxes (the dipeptide, 1CRN, the two
+GOTW glycans `example/gotw-a9e1ab91.pdb` and 1ogg_4ogg_5ogg, and
+`example/glycoprotein.pdb`, at 8, 9, 10, 12 and 15 Å padding; record and
+scripts in the paper notes, `solvation.md`).
+
+Output changes (every solvated system changes):
+
+- Waters were tiled from Amber's TIP3P box and cut at the box faces without
+  looking at their periodic images. The tiling repeats every 18.77 Å, not
+  every box length, so across each pair of faces it met its own image out of
+  register, and each tile started 0.7-0.9 Å inside the box. The 25 boxes had
+  14-1,960 contacts under 1.6 Å between molecules by the minimum image
+  (closest 0.21 Å; 3-479 heavy-atom pairs under 2.2 Å) and started at
+  0.915-0.966 g/mL; 14 of them started at a positive energy (CPU, reaction
+  field, 9 Å; up to 2.2e8 kcal/mol, the 9 Å dipeptide 843,907), with forces
+  up to 1.9e7 kcal/mol/Å. Every distance is now taken by the minimum
+  image: waters that clash with the solute (oxygen within 2.4 Å of a solute
+  atom, now also a hydrogen within 1.6 Å) are left out, of the waters that
+  clash with each other (oxygens under 2.5 Å, a hydrogen under 1.6 Å) the one
+  in the most clashes is removed until none is left, and the seams are
+  refilled from shifted copies of the template up to the number of waters
+  the tiling put clear of the solute. The same boxes have no contact under
+  1.6 Å (closest heavy-atom pair 2.40 Å), start at 0.960-0.992 g/mL, at
+  negative energies, with forces of 86-267 kcal/mol/Å (the glycoprotein's
+  5,063 is its own, at every padding). After the standard minimisation, 5 ps
+  NVT and 40 ps NPT (leap-frog, Nose-Hoover and Parrinello-Rahman, reaction
+  field) the dipeptide, 1CRN and both glycan boxes (12 Å) reach 0.998-1.012
+  g/mL from either start; 1 ps into NPT the old boxes were at 0.950-0.973
+  g/mL, the new ones at 0.992-0.997.
+- `prepare` checks the box as written and refuses one in which two heavy
+  atoms of different molecules, or of a molecule and its own periodic image,
+  are closer than 2.2 Å (`BuildError::BoxContact`; the dipeptide at 0.2 Å
+  padding has two oxygens 1.80 Å from their images). The report and
+  `manifest.json` give `closest_contact`, `closest_heavy_atom_contact`
+  (distance and atoms) and `density_g_ml`, absent for a dry system.
+- Ions keep 5 Å from the solute by the minimum image; the distance was taken
+  within the box, and at 3 Å padding and 0.5 M an ion went 3.66-4.96 Å from
+  the solute's image in 24 of 57 seeded boxes. SLTCAP's N0 is counted from
+  the waters left once the ions have taken their place, as documented; 3 of
+  the 25 boxes (the glycoprotein at 9, 12 and 15 Å) had one ion pair more.
+  The seed still moves only the ions.
+- `system.prmtop`: TIP3P waters are written as tleap writes them, O-H, O-H
+  and H-H bonds (HW-HW 553.0, 1.5136 Å) and no H-O-H angle. Without the H-H
+  bond OpenMM's `rigidWater`/`HBonds` made 2 constraints per water and left
+  the angle free (102.5 ± 3.0° after 1 ps at 2 fs; now 3 constraints and
+  104.49° as with tleap's file), and sander refused the file ("not defined by
+  a triangle of three bonds"). The topology now has `%FLAG TITLE`, a record
+  in every empty section and tleap's `RADIUS_SET` text: sander stopped at the
+  missing title before, and now runs it with SETTLE on every water. GlySys'
+  own model (snapshot), the exclusions and the GROMACS files (SETTLE, water
+  hydrogens excluded from each other; checked with grompp 2025.4) are
+  unchanged. `benchmarks/glysys_water.py` gives the OpenMM parity scripts
+  GlySys' water from either kind of prmtop.
+
 Carbohydrates are read from their atoms, and GLYCAM-Web's residues are added.
 On the 2,542 reference lectin-glycan sites of SugarGLIDER, `inspect` now
 parameterizes 91.8% with GLYCAM (0.1.2: 48.0%), 99.3% with `prepare --fix`.
