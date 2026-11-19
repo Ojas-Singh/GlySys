@@ -34,6 +34,8 @@ def prepare(
     mgcl2: float = 0.0,
     counterion: str = "na",
     ecc: bool = False,
+    hmr: Union[None, bool, float] = None,
+    hmr_water: bool = False,
     model: int = 1,
     altloc: Optional[str] = None,
     ccd: Any = None,
@@ -62,6 +64,12 @@ def prepare(
         counterion: cation neutralizing a negative solute: ``"na"``, ``"ca"``
             or ``"mg"``.
         ecc: electronic continuum correction (prosECCo75 conventions).
+        hmr: hydrogen mass repartitioning, as ``prepare --hmr``: every
+            hydrogen carries ``hmr`` x 1.008 Da (``True``: 3, 3.024 Da, which
+            allows a 4 fs step), taken from the heavy atom it is bonded to.
+        hmr_water: repartition the water too (GROMACS' rule); by default water
+            is left alone (ParmEd's rule). A :class:`Simulation` can instead
+            repartition at run time (``Simulation(..., hmr=...)``).
         model: PDB MODEL number.
         altloc: preferred alternate-location identifier.
         ccd: Chemical Component Dictionary mmCIF files, directories or text.
@@ -93,6 +101,11 @@ def prepare(
         "repair": bool(fix),
         "protonation": _protonation(protonation),
     }
+    if hmr is not None and hmr is not False:
+        options["mass_repartition_factor"] = 3.0 if hmr is True else float(hmr)
+        options["mass_repartition_water"] = bool(hmr_water)
+    elif hmr_water:
+        raise InvalidOptionError("hmr_water needs hmr", kind="invalid_option")
     text = read_source(source, offline=offline)
     native, notes = _native.prepare(text, json.dumps(options), ccd_entries(ccd), offline, cache_path(ccd_cache))
     report_components(notes)
@@ -108,6 +121,59 @@ def load(path: PathLike) -> "System":
     except OSError as error:
         raise GlySysIOError(f"cannot read {snapshot}: {error}", kind="read", path=str(snapshot)) from error
     return System(_native.NativeSystem.from_snapshot(text))
+
+
+_HOH_DEGREES = 104.52
+_HOH_KCAL_MOL_RAD2 = 100.0
+_OH_NM = 0.09572
+
+
+def _glysys_water(system: Any, topology: Any, rigid: bool) -> None:
+    """Give every TIP3P water of an OpenMM system made from a GlySys prmtop
+    GlySys' own terms: the H-O-H angle, no H-H spring, and for a rigid water
+    the H-H constraint at the distance that angle gives (as
+    ``benchmarks/glysys_water.py``)."""
+    import math
+
+    import openmm
+
+    waters = []
+    for residue in topology.residues():
+        if residue.name not in ("HOH", "WAT", "TIP3"):
+            continue
+        atoms = list(residue.atoms())
+        oxygens = [a.index for a in atoms if a.element is not None and a.element.symbol == "O"]
+        hydrogens = [a.index for a in atoms if a.element is not None and a.element.symbol == "H"]
+        if len(oxygens) == 1 and len(hydrogens) == 2:
+            waters.append((oxygens[0], hydrogens[0], hydrogens[1]))
+    hh_pairs = {frozenset((h1, h2)) for _, h1, h2 in waters}
+    for force in system.getForces():
+        if isinstance(force, openmm.HarmonicBondForce):
+            for index in range(force.getNumBonds()):
+                a, b, length, _ = force.getBondParameters(index)
+                if frozenset((a, b)) in hh_pairs:
+                    force.setBondParameters(index, a, b, length, 0.0)
+    angles = next(f for f in system.getForces() if isinstance(f, openmm.HarmonicAngleForce))
+    present = set()
+    for index in range(angles.getNumAngles()):
+        a, b, c, _, _ = angles.getAngleParameters(index)
+        present.add((min(a, c), b, max(a, c)))
+    for oxygen, h1, h2 in waters:
+        if (min(h1, h2), oxygen, max(h1, h2)) not in present:
+            # OpenMM's harmonic angle is k/2 (theta - theta0)^2, Amber's K (theta - theta0)^2
+            angles.addAngle(h1, oxygen, h2, math.radians(_HOH_DEGREES), 2.0 * _HOH_KCAL_MOL_RAD2 * 4.184)
+    if rigid:
+        hh_nm = 2.0 * _OH_NM * math.sin(math.radians(_HOH_DEGREES) / 2.0)
+        constrained = {}
+        for index in range(system.getNumConstraints()):
+            a, b, _ = system.getConstraintParameters(index)
+            constrained[frozenset((a, b))] = index
+        for _, h1, h2 in waters:
+            index = constrained.get(frozenset((h1, h2)))
+            if index is None:
+                system.addConstraint(h1, h2, hh_nm)
+            else:
+                system.setConstraintParameters(index, h1, h2, hh_nm)
 
 
 class OpenMMSystem(NamedTuple):
@@ -491,6 +557,7 @@ class System:
         cutoff: float = 9.0,
         constraints: Any = "h-bonds",
         rigid_water: bool = True,
+        water: str = "amber",
         **create_system: Any,
     ) -> OpenMMSystem:
         """Build an OpenMM ``System`` from the Amber files of this system.
@@ -508,6 +575,14 @@ class System:
             constraints: ``"h-bonds"``, ``"all-bonds"``, ``"h-angles"``,
                 ``None``, or an ``openmm.app`` constraint object.
             rigid_water: keep TIP3P waters rigid.
+            water: ``"amber"`` (default) keeps TIP3P as the prmtop has it, as
+                tleap writes it: O-H and H-H bonds, no H-O-H angle, so a
+                rigid water's H-H distance is tleap's 1.5136 Å and a flexible
+                one has an H-H spring. ``"glysys"`` gives it GlySys' own
+                terms instead: the H-O-H angle (100 kcal/mol/rad², 104.52°),
+                no H-H spring, and for a rigid water the H-H distance of
+                GlySys' SETTLE (1.51390 Å); use it to compare energies or
+                dynamics with GlySys.
             **create_system: passed on to ``AmberPrmtopFile.createSystem``
                 (e.g. ``hydrogenMass=``, ``implicitSolvent=``).
 
@@ -547,6 +622,10 @@ class System:
             path.write_text(self._native.prmtop())
             prmtop = app.AmberPrmtopFile(str(path))
         system = prmtop.createSystem(**kwargs)
+        if water == "glysys":
+            _glysys_water(system, prmtop.topology, rigid_water)
+        elif water != "amber":
+            raise InvalidOptionError("water is 'amber' or 'glysys'", kind="invalid_option")
         if reaction_field:
             for force in system.getForces():
                 if isinstance(force, openmm.NonbondedForce):

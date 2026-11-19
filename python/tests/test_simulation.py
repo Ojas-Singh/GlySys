@@ -196,6 +196,47 @@ def test_protocol_overrides(solvated_glycan):
         glysys.Simulation(solvated_glycan, backend="tpu")
 
 
+def test_run_time_hydrogen_mass_repartitioning(solvated_glycan, tmp_path):
+    """``hmr`` as ``glysys-md run --hmr``: 4 fs steps on a box prepared
+    without it; the water follows the integrator unless ``hmr_water`` says."""
+    sim = glysys.Simulation(solvated_glycan, backend="cpu", threads=THREADS, hmr=True, timestep_fs=4.0,
+                            frame_interval=5, seed=4,
+                            protocol={"langevin_discretization": "lf_middle", "equilibration_steps": 0,
+                                      "production_steps": 10})
+    protocol = sim.protocol
+    assert protocol["timestep_fs"] == 4.0
+    assert protocol["mass_repartition_factor"] == 3.0
+    assert protocol.get("mass_repartition_water", False) is False  # Langevin: ParmEd's rule
+    sim.minimize(20)
+    trajectory = sim.run()
+    assert list(trajectory.step) == [5, 10]
+    assert np.all(np.isfinite(trajectory.potential_energy))
+    current = sim.current_system()
+    water = np.isin(current.residue_names[current.residue_index], ["WAT", "HOH"])
+    hydrogen = current.elements == 1
+    assert np.allclose(current.masses[hydrogen & ~water], 3.024)
+    assert np.allclose(current.masses[hydrogen & water], 1.008)
+    assert sim.temperature > 0
+    # without repartitioned masses 4 fs is refused
+    with pytest.raises(glysys.GlySysError):
+        glysys.Simulation(solvated_glycan, backend="cpu", threads=THREADS, timestep_fs=4.0,
+                          protocol={"langevin_discretization": "lf_middle"}).run(steps=5)
+
+    # The leap-frog recipe above 2 fs repartitions the water too (GROMACS'
+    # rule), unless told otherwise.
+    nvt = tmp_path / "nvt.mdp"
+    nvt.write_text(GOTW_DYNAMICS.format(steps=10).replace("dt = 0.002", "dt = 0.004"))
+    leapfrog = glysys.Simulation(solvated_glycan, mdp=[nvt], hmr=True, backend="cpu", threads=THREADS)
+    assert leapfrog.protocol["mass_repartition_water"] is True
+    light = glysys.Simulation(solvated_glycan, mdp=[nvt], hmr=True, hmr_water=False, backend="cpu",
+                              threads=THREADS)
+    assert light.protocol.get("mass_repartition_water", False) is False
+    with pytest.raises(glysys.InvalidOptionError):
+        glysys.Simulation(solvated_glycan, hmr_water=True)
+    with pytest.raises(glysys.InvalidOptionError):
+        glysys.Simulation(solvated_glycan, timestep=2.0, timestep_fs=4.0)
+
+
 def test_implicit_solvent_run(dry_glycan):
     sim = glysys.Simulation(dry_glycan, backend="cpu", threads=THREADS, frame_interval=10)
     assert sim.protocol["solvent"] == "implicit"

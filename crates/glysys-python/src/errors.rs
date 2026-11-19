@@ -76,6 +76,7 @@ fn build_kind(error: &BuildError) -> &'static str {
         BuildError::MissingParameter { .. } => "missing_parameter",
         BuildError::NonIntegralCharge(..) => "non_integral_charge",
         BuildError::InsufficientSolvent { .. } => "insufficient_solvent",
+        BuildError::BoxContact(_) => "box_contact",
         BuildError::OutputExists(_) => "output_exists",
         BuildError::InvalidOption(_) => "invalid_option",
         BuildError::Glycan(_) => "glycan",
@@ -141,7 +142,8 @@ pub(crate) fn build_error(py: Python<'_>, error: BuildError, report: Option<Stri
         }
         BuildError::AmbiguousConnectivity(_)
         | BuildError::ForceField(_)
-        | BuildError::Glycan(_) => "PreparationError",
+        | BuildError::Glycan(_)
+        | BuildError::BoxContact(_) => "PreparationError",
         BuildError::Serialization(_) => "GlySysError",
     };
     raise(py, class, message, attrs)

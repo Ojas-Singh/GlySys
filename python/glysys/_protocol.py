@@ -97,17 +97,31 @@ def _overrides(protocol: ProtocolInput) -> Dict[str, Any]:
     return to_native(protocol)
 
 
+def _hmr_factor(hmr: Union[None, bool, float]) -> Optional[float]:
+    """``hmr=True`` is factor 3 (3.024 Da hydrogens), as a bare ``--hmr``."""
+    if hmr is None or hmr is False:
+        return None
+    if hmr is True:
+        return 3.0
+    return float(hmr)
+
+
 def resolve(
     system: "System",
     protocol: ProtocolInput = None,
     mdp: Optional[Sequence[Union[str, "os.PathLike[str]"]]] = None,
+    hmr: Union[None, bool, float] = None,
+    hmr_water: Optional[bool] = None,
     **overrides: Any,
 ) -> str:
     """The validated protocol JSON for a run (native form)."""
     fields = _overrides(protocol)
     fields.update(to_native({k: v for k, v in overrides.items() if v is not None}))
     files = [os.fspath(path) for path in (mdp or [])]
-    return _native.resolve_protocol(system._native, json.dumps(fields) if fields else None, files)
+    return _native.resolve_protocol(
+        system._native, json.dumps(fields) if fields else None, files, _hmr_factor(hmr),
+        None if hmr_water is None else bool(hmr_water),
+    )
 
 
 def default_protocol(

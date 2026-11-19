@@ -271,13 +271,15 @@ impl Inner {
         Ok(checkpoint)
     }
 
+    /// Kinetic energy and temperature as the frames report them: the
+    /// session's masses (after any hydrogen mass repartitioning of the
+    /// protocol) and, for BAOAB, the velocities of the middle of the step.
     fn kinetic(&self) -> Option<(f64, f64)> {
         let session = self.session.as_ref()?;
         let state = session.state();
-        let masses: Vec<f64> = self.system.atoms().iter().map(|atom| atom.mass()).collect();
-        let kinetic = glysys_dynamics::explicit::kinetic_energy(&masses, &state.velocities);
+        let kinetic = session.reported_kinetic_energy();
         let dof = if state.degrees_of_freedom == 0 {
-            3 * masses.len()
+            3 * session.system().atom_count()
         } else {
             state.degrees_of_freedom
         };
@@ -611,12 +613,14 @@ impl NativeSimulation {
             });
         };
         let state = session.state();
+        // the session's system: the masses the run integrates
+        let system = session.system();
         let box_angstrom = if state.box_angstrom.iter().all(|edge| *edge > 0.0) {
             state.box_angstrom
         } else {
-            inner.system.box_angstrom()
+            system.box_angstrom()
         };
-        with_state(&inner.system, &state.coordinates, box_angstrom)
+        with_state(system, &state.coordinates, box_angstrom)
             .map(NativeSystem::new)
             .map_err(|error| errors::build_error(py, error, None))
     }

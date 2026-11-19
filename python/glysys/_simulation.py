@@ -186,7 +186,16 @@ class Simulation:
             (a minimisation first, then one stage per dynamics file), read as
             ``glysys-md run --gromacs-mdp`` reads them.
         temperature: temperature (K).
-        timestep: time step (fs).
+        timestep, timestep_fs: time step (fs); above 2 fs the hydrogens need
+            repartitioned masses (``hmr``, or a system prepared with it).
+        hmr: hydrogen mass repartitioning for this run, as ``glysys-md run
+            --hmr``: every hydrogen carries ``hmr`` x 1.008 Da (``True``: 3,
+            3.024 Da), taken from the heavy atom it is bonded to.
+        hmr_water: repartition the water hydrogens too (``True``) or not
+            (``False``). ``None`` follows the integrator: water too for the
+            leap-frog Nose-Hoover recipe above 2 fs (GROMACS' rule, which keeps
+            its water at the right temperature and density), water left alone
+            otherwise (ParmEd's rule, as :func:`prepare` with ``hmr``).
         seed: random seed (velocities and thermostat noise).
         frame_interval: steps between recorded frames.
         frame_atoms: atoms whose coordinates frames keep: ``"all"``,
@@ -217,6 +226,9 @@ class Simulation:
         mdp: Optional[Sequence[PathLike]] = None,
         temperature: Optional[float] = None,
         timestep: Optional[float] = None,
+        timestep_fs: Optional[float] = None,
+        hmr: Union[None, bool, float] = None,
+        hmr_water: Optional[bool] = None,
         seed: Optional[int] = None,
         frame_interval: Optional[int] = None,
         frame_atoms: Union[str, Sequence[int], np.ndarray] = "all",
@@ -228,12 +240,16 @@ class Simulation:
         """The prepared system the simulation started from."""
         if frame_interval is not None and int(frame_interval) <= 0:
             raise InvalidOptionError("frame_interval must be positive", kind="invalid_option")
+        if timestep is not None and timestep_fs is not None and float(timestep) != float(timestep_fs):
+            raise InvalidOptionError("timestep and timestep_fs disagree; give one", kind="invalid_option")
         protocol_json = resolve(
             self.system,
             protocol,
             mdp,
+            hmr=hmr,
+            hmr_water=hmr_water,
             temperature_k=temperature,
-            timestep_fs=timestep,
+            timestep_fs=timestep if timestep_fs is None else timestep_fs,
             seed=seed,
             save_every=None if frame_interval is None else int(frame_interval),
         )

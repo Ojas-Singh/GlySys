@@ -160,3 +160,19 @@ def test_divalent_salt_and_ecc():
     assert report["options"]["ecc"] is True
     assert report["calcium_ions"] >= 0
     assert any(w["code"] == "charge_scaling" for w in system.warnings)
+
+
+def test_hydrogen_mass_repartitioning(solvated_glycan):
+    """``hmr`` as ``prepare --hmr``: 3.024 Da hydrogens outside water, the
+    heavy atoms lighter by the difference, the total mass unchanged."""
+    system = glysys.prepare(GLYCAN_PDB, seed=7, hmr=True)
+    water = np.isin(system.residue_names[system.residue_index], ["WAT", "HOH"])
+    hydrogen = system.elements == 1
+    assert np.allclose(system.masses[hydrogen & ~water], 3.024)
+    assert np.allclose(system.masses[hydrogen & water], 1.008)
+    assert np.isclose(system.masses.sum(), solvated_glycan.masses.sum())
+    assert system.report["options"]["mass_repartition_factor"] == 3.0
+    with_water = glysys.prepare(GLYCAN_PDB, seed=7, hmr=3.0, hmr_water=True)
+    assert np.allclose(with_water.masses[hydrogen], 3.024)
+    with pytest.raises(glysys.InvalidOptionError):
+        glysys.prepare(GLYCAN_PDB, hmr_water=True)

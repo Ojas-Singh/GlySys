@@ -100,6 +100,7 @@ fn build_error_json(error: &BuildError) -> serde_json::Value {
         BuildError::InvalidPdb(_) => "invalid_pdb",
         BuildError::ModelNotFound(_) => "model_not_found",
         BuildError::InsufficientSolvent { .. } => "insufficient_solvent",
+        BuildError::BoxContact(_) => "box_contact",
         BuildError::InvalidOption(_) => "invalid_option",
         BuildError::Read { .. } => "read",
         BuildError::Write { .. } => "write",

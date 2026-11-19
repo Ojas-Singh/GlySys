@@ -46,7 +46,13 @@ def default_fix_options() -> str: ...
 def fetch_pdb(pdb_id: str, cache: Optional[str] = ..., offline: bool = ...) -> Tuple[str, bool]:
     """Returns ``(pdb_text, read_from_cache)``."""
 
-def resolve_protocol(system: NativeSystem, overrides_json: Optional[str] = ..., mdp: List[str] = ...) -> str: ...
+def resolve_protocol(
+    system: NativeSystem,
+    overrides_json: Optional[str] = ...,
+    mdp: List[str] = ...,
+    hmr: Optional[float] = ...,
+    hmr_water: Optional[bool] = ...,
+) -> str: ...
 def devices() -> str: ...
 
 class NativeSystem:

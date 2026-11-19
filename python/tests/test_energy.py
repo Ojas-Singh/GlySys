@@ -1,7 +1,9 @@
 """Energies and gradients, and the same energies from OpenMM.
 
 The OpenMM comparisons evaluate the written prmtop in OpenMM's Reference
-platform (double precision) at the GlySys coordinates. The tolerances are
+platform (double precision) at the GlySys coordinates, with GlySys' own water
+terms (``to_openmm(water="glysys")``: the prmtop holds TIP3P as tleap writes
+it, with an H-H bond and no H-O-H angle). The tolerances are
 those of `benchmarks/openmm_reference.py` (1e-3 kcal/mol and 1e-3
 kcal/mol/Å, vacuum) and `benchmarks/openmm_pme.py` (1e-4 kcal/mol per atom,
 force RMS ratio 1e-4, PME); reaction field uses the PME ones.
@@ -111,7 +113,7 @@ def test_vacuum_energy_matches_openmm(dry_glycan):
 def test_reaction_field_energy_matches_openmm(solvated_glycan):
     openmm_or_skip()
     handoff = solvated_glycan.to_openmm(nonbonded_method="rf", cutoff=9.0, constraints=None,
-                                        rigid_water=False, removeCMMotion=False)
+                                        rigid_water=False, water="glysys", removeCMMotion=False)
     energy, forces = _openmm_energy_forces(handoff)
     ours = solvated_glycan.energy(model="rf", cutoff=9.0, rf_dielectric=78.5)
     our_forces = solvated_glycan.forces(model="rf")
@@ -127,7 +129,7 @@ def test_pme_energy_matches_openmm(solvated_glycan):
     # OpenMM's B-splines are of order 5; GlySys follows GROMACS (4) by default.
     parameters = solvated_glycan.pme_parameters(cutoff=9.0, pme_order=5)
     handoff = solvated_glycan.to_openmm(nonbonded_method="pme", cutoff=9.0, constraints=None,
-                                        rigid_water=False, removeCMMotion=False)
+                                        rigid_water=False, water="glysys", removeCMMotion=False)
     for force in handoff.system.getForces():
         if isinstance(force, openmm.NonbondedForce):
             force.setUseSwitchingFunction(False)
