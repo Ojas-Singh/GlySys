@@ -448,9 +448,9 @@ fn fill_box(
             );
         }
     }
-    // (each clash is found from both waters, so `clashes` is symmetric)
-    // The water in the most clashes goes first (the later one in the tiling
-    // on a tie), until no clash is left.
+    // Each clash is found from both waters, so `clashes` is symmetric. The
+    // water in the most clashes goes first (the later one in the tiling on a
+    // tie), until no clash is left.
     let mut queue = clashes
         .iter()
         .enumerate()
@@ -753,7 +753,11 @@ fn divalent_count(waters: f64, molar: f64) -> usize {
 /// from the water left in the box once the ions are in (N0 = c × waters left
 /// / 55.34 M), not from the waters there were before. The number left depends
 /// on the counts, so it is found by iteration; each ion changes it by one
-/// water and the counts by about 0.005 ions, so a few steps converge.
+/// water and the counts by about 0.005 ions, so a few steps converge. The
+/// equation is solved before the counts are rounded: on a rounding boundary
+/// no whole count fits its own water exactly (the example glycoprotein at
+/// 10 Å padding: 111 Na+ leave water for 111.501, 112 leave water for 111.496;
+/// the solution is 111.499 and gives 111).
 fn bath_ions(
     available: usize,
     counterions: usize,
