@@ -873,14 +873,17 @@ impl SimulationProtocol {
         if self.thermostat != Thermostat::NoseHoover
             && self.langevin_discretization == LangevinDiscretization::LfMiddle
         {
-            if self.has_npt()
-                || self
-                    .execution_stages()
-                    .iter()
-                    .any(|stage| stage.ensemble != Ensemble::Nvt)
-            {
+            // Explicit solvent takes NPT stages with the Monte Carlo barostat
+            // (OpenMM's LangevinMiddleIntegrator + MonteCarloBarostat): the
+            // barostat moves molecule centroids between steps and leaves the
+            // velocities alone. NVE stages and implicit NPT are not offered.
+            let npt_allowed = self.solvent == SolventModel::Explicit
+                && self.pressure_coupling == PressureCoupling::MonteCarlo;
+            if self.execution_stages().iter().any(|stage| {
+                stage.ensemble == Ensemble::Nve || (stage.ensemble == Ensemble::Npt && !npt_allowed)
+            }) {
                 return Err(invalid(
-                    "LF-middle is currently supported only for NVT schedules",
+                    "LF-middle runs NVT stages, and explicit-solvent NPT stages with the Monte Carlo barostat",
                 ));
             }
             let expected_constraint = match self.solvent {

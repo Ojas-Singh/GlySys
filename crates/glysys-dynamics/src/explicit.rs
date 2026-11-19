@@ -356,11 +356,21 @@ fn fingerprint(
     // physical recipe and integrator settings, but not stage lengths or
     // coordinate-output cadence.
     if model_version(protocol) == super::EXPLICIT_LF_MIDDLE_MODEL_VERSION {
+        // With the Monte Carlo barostat the pressure and its schedule are
+        // part of the model too; NVT digests stay as they were.
+        let barostat = if protocol.has_npt() {
+            format!(
+                ":P={}:barostat-interval={}",
+                protocol.pressure_bar, protocol.barostat_interval
+            )
+        } else {
+            String::new()
+        };
         return format!(
             "{:x}",
             Sha256::digest(
                 format!(
-                    "{}:{:?}:{:?}:{:?}:dt={}:T={}:friction={}:cutoff={:?}:rf={:?}:dispersion={}:restraints={restraints}:{system:?}",
+                    "{}:{:?}:{:?}:{:?}:dt={}:T={}:friction={}:cutoff={:?}:rf={:?}:dispersion={}{barostat}:restraints={restraints}:{system:?}",
                     model_version(protocol),
                     electrostatics_kind(protocol),
                     protocol.constraints,
@@ -3222,6 +3232,55 @@ mod tests {
             dispersion_correction: true,
             ..leapfrog_protocol(steps)
         }
+    }
+
+    #[test]
+    fn lf_middle_runs_npt_with_the_monte_carlo_barostat() {
+        // OpenMM's usual NPT pairing: LF-middle Langevin with the Monte Carlo
+        // barostat. The barostat moves molecule centroids every 10 steps; the
+        // waters stay rigid, the temperature at the bath's.
+        let system = solvated_dipeptide();
+        let mut protocol = baoab_protocol(Ensemble::Npt, 5.0, 11, 2000);
+        protocol.langevin_discretization = LangevinDiscretization::LfMiddle;
+        protocol.barostat_interval = 10;
+        let mut sim = ExplicitSimulation::new(&system, protocol.clone()).unwrap();
+        assert_eq!(
+            sim.state.velocity_convention,
+            VelocityConvention::LfMiddleCentered
+        );
+        let volume = |sim: &ExplicitSimulation| sim.state.box_angstrom.iter().product::<f64>();
+        let start = volume(&sim);
+        let mut temperature = 0.;
+        for step in 0..2000 {
+            sim.step().unwrap();
+            if step >= 1000 {
+                temperature += sim.frame().temperature_k / 1000.;
+            }
+        }
+        assert_eq!(sim.state.barostat_attempts, 200);
+        assert!(sim.state.barostat_accepts > 0);
+        assert_ne!(volume(&sim), start);
+        assert!(
+            sim.settle
+                .as_ref()
+                .unwrap()
+                .max_violation(&sim.state.coordinates)
+                < 1e-6
+        );
+        assert!((temperature - 300.).abs() < 20., "{temperature} K");
+        // and resumes from its own checkpoint
+        let restored = ExplicitSimulation::restore(&system, sim.state.clone()).unwrap();
+        assert_eq!(restored.state.step, 2000);
+
+        // not with an NVE stage, nor with Parrinello-Rahman
+        let mut nve = protocol.clone();
+        nve.production_ensemble = Ensemble::Nve;
+        assert!(ExplicitSimulation::new(&system, nve).is_err());
+        let mut parrinello = protocol;
+        parrinello.pressure_coupling = PressureCoupling::ParrinelloRahman;
+        parrinello.pressure_tau_ps = Some(2.0);
+        parrinello.pressure_compressibility_bar_inverse = vec![4.5e-5];
+        assert!(ExplicitSimulation::new(&system, parrinello).is_err());
     }
 
     #[test]
