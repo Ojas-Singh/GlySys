@@ -163,7 +163,9 @@ pub(crate) fn build_model(
                     .get(&(residue_index, atom.name.as_str()))
                     .map(|&site| (index, site))
             })
-            .collect::<HashMap<_, _>>();
+            // Ordered: the restraints are built in iteration order, and a
+            // hash map's order changes from run to run (so did the output).
+            .collect::<std::collections::BTreeMap<_, _>>();
         let mut adjacency = vec![Vec::new(); template.atoms.len()];
         for &[a, b] in &template.bonds {
             if template.atoms[a].element != 1 && template.atoms[b].element != 1 {
