@@ -68,6 +68,21 @@ Output changes:
 - Removed: the reducing-O1 splitter that moved any atom named O1 (a ketose's
   C1 hydroxyl) into `ROH`.
 
+### GPU engine
+
+- PME on the GPU transforms meshes of any size with prime factors 2, 3, 5
+  and 7 (8 to 256 points per axis) and takes the protocol's mesh as it is;
+  it rounded every axis up to a power of two before (a 7,714-atom glycan box:
+  35 x 45 x 35 now, 64 x 64 x 64 before), so GPU runs now evaluate the same
+  mesh as CPU runs. The splines are laid from the origin of the box frame,
+  which matters for odd mesh sizes.
+- The tiled pair kernel spreads a block's tiles over several workgroups
+  (`PbcPacking::pair_list_splits`, chosen from the system size).
+- `glysys-md run --replicas N` and `benchmark --replicas N`: N copies in one
+  process on one GPU device.
+- The GPU stage profile writes timestamps between the dispatches of one pass
+  and keeps per-step stage times (`take_gpu_stage_samples_us`).
+
 ## 0.1.2 - 2026-10-15
 
 Everything since 0.1.1 (2026-09-24). The main additions are a
