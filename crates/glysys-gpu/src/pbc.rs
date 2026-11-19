@@ -2592,8 +2592,10 @@ impl ResidentPbc {
                 "LF-middle batch must contain at least one step",
             ));
         }
-        if !self.dt_ps.is_finite() || self.dt_ps <= 0.0 || self.dt_ps > 0.002 {
-            return Err(Error::Input("LF-middle timestep must be in (0, 2 fs]"));
+        // 4 fs needs repartitioned hydrogen masses; the session checks that
+        // against the system before it builds this evaluator.
+        if !self.dt_ps.is_finite() || self.dt_ps <= 0.0 || self.dt_ps > 0.004 {
+            return Err(Error::Input("LF-middle timestep must be in (0, 4 fs]"));
         }
         if !temperature_k.is_finite() || temperature_k <= 0.0 {
             return Err(Error::Input("NVT temperature must be finite and positive"));

@@ -193,6 +193,19 @@ struct CommonArgs {
     /// always uses the checkpoint's persisted random streams.
     #[arg(long)]
     seed: Option<u64>,
+    /// Hydrogen mass repartitioning for this run: every hydrogen carries
+    /// FACTOR x 1.008 Da, taken from its heavy atom (default 3: 3.024 Da,
+    /// which allows a 4 fs time step), on a box prepared without it. Water is
+    /// left alone unless --hmr-water is given. A resume keeps the
+    /// checkpoint's masses.
+    #[arg(long, value_name = "FACTOR", num_args = 0..=1, default_missing_value = "3")]
+    hmr: Option<f64>,
+    /// Repartition the water hydrogens too (as GROMACS' mass-repartition-factor).
+    #[arg(long, requires = "hmr")]
+    hmr_water: bool,
+    /// Time step in fs, replacing the protocol's (for example 4 with --hmr).
+    #[arg(long)]
+    timestep_fs: Option<f64>,
     /// GPU allocation policy. Adaptive is the default and does not impose a
     /// synthetic 256 MiB cap; device limits and allocation failures still
     /// control the usable size.
@@ -487,16 +500,36 @@ fn memory_policy(mode: MemoryMode, mib: Option<u64>) -> Result<(MemoryPolicy, Op
 
 fn apply_cli_overrides(
     mut protocol: SimulationProtocol,
-    minimization_iterations: Option<usize>,
-    seed: Option<u64>,
-) -> SimulationProtocol {
-    if let Some(iterations) = minimization_iterations {
+    common: &CommonArgs,
+) -> Result<SimulationProtocol> {
+    if let Some(iterations) = common.minimization_iterations {
         protocol.minimization_iterations = iterations;
     }
-    if let Some(seed) = seed {
+    if let Some(seed) = common.seed {
         protocol.seed = seed;
     }
+    if let Some(factor) = common.hmr {
+        protocol.mass_repartition_factor = Some(factor);
+        protocol.mass_repartition_water = common.hmr_water;
+    }
+    if let Some(timestep_fs) = common.timestep_fs {
+        protocol.timestep_fs = timestep_fs;
+    }
     protocol
+        .validate()
+        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    Ok(protocol)
+}
+
+/// A resume continues the checkpoint's model: options that would change it
+/// are refused rather than ignored.
+fn refuse_model_overrides_on_resume(common: &CommonArgs) -> Result<()> {
+    if common.hmr.is_some() || common.timestep_fs.is_some() {
+        bail!(
+            "--hmr and --timestep-fs set up a new run; a resume keeps the checkpoint's masses and time step"
+        );
+    }
+    Ok(())
 }
 
 fn configure_threads(threads: Option<usize>) -> Result<usize> {
@@ -971,9 +1004,8 @@ fn run(args: RunArgs) -> Result<()> {
             &args.common.gromacs_mdp,
             &system,
         )?,
-        args.common.minimization_iterations,
-        args.common.seed,
-    );
+        &args.common,
+    )?;
     if let Some(steps) = args.steps {
         protocol.production_steps = steps;
         protocol.equilibration_steps = 0;
@@ -1006,7 +1038,10 @@ fn run(args: RunArgs) -> Result<()> {
     );
     options.memory_budget_bytes = budget;
     let started = Instant::now();
-    let session = construct(system.clone(), protocol, options)?;
+    let session = construct(system, protocol, options)?;
+    // The session's system carries the masses the run integrates (after any
+    // hydrogen mass repartitioning of the protocol).
+    let system = session.system().clone();
     run_loop(
         session,
         &system,
@@ -1030,6 +1065,7 @@ fn resume(args: ResumeArgs) -> Result<()> {
             args.output.display()
         );
     }
+    refuse_model_overrides_on_resume(&args.common)?;
     let system = load_system(&args.common.input)?;
     let checkpoint = fs::read_to_string(args.output.join("checkpoint.json"))
         .with_context(|| format!("reading checkpoint in {}", args.output.display()))?;
@@ -1051,11 +1087,12 @@ fn resume(args: ResumeArgs) -> Result<()> {
     options.memory_budget_bytes = budget;
     let started = Instant::now();
     let session = pollster::block_on(ExecutionSession::from_checkpoint(
-        system.clone(),
+        system,
         runtime_checkpoint,
         options,
     ))
     .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    let system = session.system().clone();
     run_loop(
         session,
         &system,
@@ -1202,6 +1239,7 @@ fn benchmark(args: BenchmarkArgs) -> Result<()> {
         })
         .transpose()?;
     let mut protocol = if let Some(checkpoint) = &checkpoint {
+        refuse_model_overrides_on_resume(&args.common)?;
         checkpoint.state.protocol.clone()
     } else {
         apply_cli_overrides(
@@ -1210,9 +1248,8 @@ fn benchmark(args: BenchmarkArgs) -> Result<()> {
                 &args.common.gromacs_mdp,
                 &system,
             )?,
-            args.common.minimization_iterations,
-            args.common.seed,
-        )
+            &args.common,
+        )?
     };
     extend_benchmark_schedule(&mut protocol)?;
     if let Some(checkpoint) = &mut checkpoint {

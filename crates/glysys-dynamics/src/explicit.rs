@@ -32,12 +32,41 @@ const PER_ATOM_TASK: usize = 512;
 /// Below this many atoms the per-atom loops of a step run on the calling
 /// thread: waking the pool for one of them takes longer than the loop.
 const PARALLEL_ATOMS: usize = 32_768;
-/// 1 fs for flexible waters, 2 fs with SETTLE. Larger requests are rejected
-/// rather than silently integrated.
+/// 1 fs for flexible waters, 2 fs with SETTLE, for standard hydrogen masses.
+/// Larger requests are rejected rather than silently integrated;
+/// [`timestep_limit_fs`] gives the limit of a system.
 pub fn max_timestep_fs(constraints: ConstraintModel) -> f64 {
     match constraints {
         ConstraintModel::None => 1.0,
         ConstraintModel::Settle | ConstraintModel::HBonds => 2.0,
+    }
+}
+
+/// Lightest mass a hydrogen outside rigid water needs for a 4 fs step:
+/// three times 1.008 Da (`mass-repartition-factor = 3`), less rounding.
+pub const REPARTITIONED_HYDROGEN_AMU: f64 = 3.0 * glysys::HYDROGEN_MASS_AMU * (1. - 1e-9);
+
+/// Longest time step of a system: [`max_timestep_fs`], and 4 fs when the
+/// bonds to hydrogen are constrained and every hydrogen outside rigid water
+/// carries at least three times its standard mass (hydrogen mass
+/// repartitioning with factor 3 or more). Rigid waters do not limit it.
+pub fn timestep_limit_fs(system: &ParameterizedSystem, constraints: ConstraintModel) -> f64 {
+    let limit = max_timestep_fs(constraints);
+    if constraints == ConstraintModel::None {
+        return limit;
+    }
+    let water: std::collections::HashSet<usize> =
+        classify_waters(system).into_iter().flatten().collect();
+    let repartitioned = system
+        .atoms()
+        .iter()
+        .enumerate()
+        .filter(|(index, atom)| atom.element() == 1 && !water.contains(index))
+        .all(|(_, atom)| atom.mass() >= REPARTITIONED_HYDROGEN_AMU);
+    if repartitioned {
+        super::MAX_EXPLICIT_TIMESTEP_FS
+    } else {
+        limit
     }
 }
 
@@ -902,12 +931,12 @@ impl<'a> ExplicitSimulation<'a> {
                 "Parrinello-Rahman requires the Nose-Hoover leap-frog integrator",
             ));
         }
-        if protocol.timestep_fs > max_timestep_fs(protocol.constraints) {
+        super::check_mass_repartitioning(system, &protocol)?;
+        let limit = timestep_limit_fs(system, protocol.constraints);
+        if protocol.timestep_fs > limit {
             return Err(invalid(format!(
-                "timestep {:.2} fs exceeds the {:?} limit of {:.1} fs",
-                protocol.timestep_fs,
-                protocol.constraints,
-                max_timestep_fs(protocol.constraints)
+                "timestep {:.2} fs exceeds this system's {:?} limit of {:.1} fs (above 2 fs the hydrogens need repartitioned masses, factor 3 or more)",
+                protocol.timestep_fs, protocol.constraints, limit
             )));
         }
         let box_vec = BoxVectors::from_system(system).map_err(Error::Energy)?;
@@ -1127,7 +1156,8 @@ impl<'a> ExplicitSimulation<'a> {
         {
             return Err(invalid("incompatible or invalid explicit checkpoint"));
         }
-        if state.protocol.timestep_fs > max_timestep_fs(state.protocol.constraints) {
+        super::check_mass_repartitioning(system, &state.protocol)?;
+        if state.protocol.timestep_fs > timestep_limit_fs(system, state.protocol.constraints) {
             return Err(invalid("checkpoint timestep exceeds the constraint limit"));
         }
         let box_vec = BoxVectors::new(
