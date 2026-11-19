@@ -521,6 +521,29 @@ fn apply_cli_overrides(
     Ok(protocol)
 }
 
+/// The leap-frog Nose-Hoover integrator holds the kinetic energy of the
+/// half-step velocities at the target; at 4 fs that energy overstates the
+/// fast librations of water whose hydrogens keep 1.008 Da, so water
+/// translation runs cold and the box dense (README, hydrogen mass
+/// repartitioning). Repartitioning the water too removes the difference.
+fn note_light_water(system: &ParameterizedSystem, protocol: &SimulationProtocol) {
+    if !protocol.uses_leapfrog() || protocol.timestep_fs <= 2.0 {
+        return;
+    }
+    let light = glysys_energy::pbc::classify_waters(system)
+        .iter()
+        .flat_map(|water| [water[1], water[2]])
+        .any(|hydrogen| {
+            system.atoms()[hydrogen].mass() < glysys_dynamics::explicit::REPARTITIONED_HYDROGEN_AMU
+        });
+    if light {
+        eprintln!(
+            "note: leap-frog Nose-Hoover at {} fs with 1.008 Da water hydrogens runs water translation cold and the box dense; repartition the water too (--hmr-water, or mass-repartition-factor in the .mdp, as GROMACS does)",
+            protocol.timestep_fs
+        );
+    }
+}
+
 /// A resume continues the checkpoint's model: options that would change it
 /// are refused rather than ignored.
 fn refuse_model_overrides_on_resume(common: &CommonArgs) -> Result<()> {
@@ -1042,6 +1065,7 @@ fn run(args: RunArgs) -> Result<()> {
     // The session's system carries the masses the run integrates (after any
     // hydrogen mass repartitioning of the protocol).
     let system = session.system().clone();
+    note_light_water(&system, &session.state().protocol);
     run_loop(
         session,
         &system,
