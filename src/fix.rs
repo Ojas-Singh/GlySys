@@ -11,7 +11,7 @@
 //! The command line and the browser worker share this entry point, so both
 //! always apply the same repairs.
 
-mod chemistry;
+pub(crate) mod chemistry;
 mod complete;
 mod components;
 mod geometry;
@@ -462,10 +462,13 @@ impl StructureFixer {
             let Some(anchor) = residue.position(attachment) else {
                 continue;
             };
-            let declared = work.bonds.iter().any(|((a, atom_a), (b, atom_b))| {
-                (*a == residue.uid && atom_a == attachment)
-                    || (*b == residue.uid && atom_b == attachment)
-            });
+            let declared = work
+                .covalent_bonds()
+                .into_iter()
+                .any(|((a, atom_a), (b, atom_b))| {
+                    (*a == residue.uid && atom_a == attachment)
+                        || (*b == residue.uid && atom_b == attachment)
+                });
             if declared {
                 continue;
             }
@@ -820,7 +823,7 @@ impl StructureFixer {
             );
         }
         let index_of = work.index_of();
-        for ((uid_a, atom_a), (uid_b, atom_b)) in &work.bonds {
+        for ((uid_a, atom_a), (uid_b, atom_b)) in work.covalent_bonds() {
             for ((this_uid, this_atom), (other_uid, other_atom)) in [
                 ((uid_a, atom_a), (uid_b, atom_b)),
                 ((uid_b, atom_b), (uid_a, atom_a)),
@@ -1142,8 +1145,8 @@ fn pdb_residue(residue: &WResidue, keep_hydrogens: bool) -> PdbResidue {
 
 fn declared_bonds(work: &Work) -> Vec<crate::prepare::DeclaredAtomBond> {
     let index_of = work.index_of();
-    work.bonds
-        .iter()
+    work.covalent_bonds()
+        .into_iter()
         .filter_map(|((a, atom_a), (b, atom_b))| {
             let ra = &work.residues[*index_of.get(a)?];
             let rb = &work.residues[*index_of.get(b)?];

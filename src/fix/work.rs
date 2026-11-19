@@ -140,10 +140,36 @@ impl Work {
             .collect()
     }
 
-    /// External bond partners of each (residue, atom) from explicit bonds.
+    /// Explicit bonds that are covalent: LINK/CONECT records to a metal or a
+    /// monatomic ion are coordination (kept for the output, never used as
+    /// chemistry: linkage forms, glycosylated residues, leaving hydrogens).
+    pub(crate) fn covalent_bonds(&self) -> Vec<&(AtomRef, AtomRef)> {
+        let index_of = self.index_of();
+        let coordination = |(uid, name): &AtomRef| {
+            index_of.get(uid).is_some_and(|&index| {
+                let residue = &self.residues[index];
+                let heavy = residue
+                    .atoms
+                    .iter()
+                    .filter(|atom| !atom.is_hydrogen())
+                    .count();
+                residue.kind == ResidueKind::Ion
+                    || residue
+                        .atom(name)
+                        .is_some_and(|atom| chemistry::is_coordination_atom(&atom.element, heavy))
+            })
+        };
+        self.bonds
+            .iter()
+            .filter(|(first, second)| !coordination(first) && !coordination(second))
+            .collect()
+    }
+
+    /// External covalent bond partners of each (residue, atom) from explicit
+    /// bonds.
     pub(crate) fn explicit_partners(&self) -> HashMap<(usize, String), Vec<AtomRef>> {
         let mut partners = HashMap::<(usize, String), Vec<AtomRef>>::new();
-        for (first, second) in &self.bonds {
+        for (first, second) in self.covalent_bonds() {
             partners
                 .entry(first.clone())
                 .or_default()

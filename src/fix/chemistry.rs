@@ -177,6 +177,34 @@ pub(crate) fn is_ion_residue(name: &str, heavy_atoms: usize) -> bool {
         )
 }
 
+/// Metals (alkali, alkaline-earth, transition, post-transition, lanthanide
+/// and actinide): a LINK or CONECT record to one of these in a deposited
+/// entry describes coordination, not a covalent bond.  GlySys models every
+/// ion without bonds, so such records never become bonds (see
+/// [`is_coordination_atom`]).
+pub(crate) fn is_metal_element(element: &str) -> bool {
+    METALS.contains(&element.trim().to_ascii_uppercase().as_str())
+}
+
+const METALS: &[&str] = &[
+    "LI", "NA", "K", "RB", "CS", "FR", "BE", "MG", "CA", "SR", "BA", "RA", "SC", "TI", "V", "CR",
+    "MN", "FE", "CO", "NI", "CU", "ZN", "Y", "ZR", "NB", "MO", "TC", "RU", "RH", "PD", "AG", "CD",
+    "HF", "TA", "W", "RE", "OS", "IR", "PT", "AU", "HG", "AL", "GA", "IN", "SN", "TL", "PB", "BI",
+    "LA", "CE", "PR", "ND", "PM", "SM", "EU", "GD", "TB", "DY", "HO", "ER", "TM", "YB", "LU", "TH",
+    "PA", "U", "NP", "PU", "AM",
+];
+
+/// An atom whose LINK/CONECT records are coordination: a metal atom, or the
+/// atom of a monatomic ion residue (halide ions included).
+pub(crate) fn is_coordination_atom(element: &str, residue_heavy_atoms: usize) -> bool {
+    is_metal_element(element)
+        || (residue_heavy_atoms == 1
+            && matches!(
+                element.trim().to_ascii_uppercase().as_str(),
+                "F" | "CL" | "BR" | "I"
+            ))
+}
+
 /// Elements that coordinate protein side chains (metal-binding logic).
 pub(crate) fn is_metal(element: &str) -> bool {
     matches!(

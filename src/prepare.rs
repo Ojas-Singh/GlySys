@@ -328,6 +328,7 @@ impl SystemBuilder {
     /// Why each residue that is not a GLYCAM carbohydrate could not be read
     /// as one (see `resolve_carbohydrates`).
     fn carbohydrate_diagnostics(&self, parsed: &ParsedPdb) -> HashMap<pdb::ResidueKey, String> {
+        let parsed = &without_coordination_records(parsed);
         let mut kept = parsed
             .residues
             .iter()
@@ -407,6 +408,7 @@ impl SystemBuilder {
         protonation: &[String],
         warnings: &mut Vec<BuildWarning>,
     ) -> Result<System> {
+        let parsed = &without_coordination_records(parsed);
         let mut kept = parsed
             .residues
             .iter()
@@ -791,8 +793,12 @@ impl SystemBuilder {
 
         let (component_count, component_by_residue) =
             molecular_components(kept.len(), &bonds, &atoms);
-        let atom_remap =
-            order_molecular_components(&mut atoms, &mut residues, &mut bonds, &component_by_residue);
+        let atom_remap = order_molecular_components(
+            &mut atoms,
+            &mut residues,
+            &mut bonds,
+            &component_by_residue,
+        );
         // The small molecules' terms were assigned with the old atom indices.
         explicit.remap(&atom_remap);
         let (bonds, angles, dihedrals, exclusions) =
@@ -998,6 +1004,45 @@ fn normalize_special_residues(
 
 fn is_metal_element(element: u8) -> bool {
     matches!(element, 12 | 20 | 25 | 26 | 27 | 28 | 29 | 30 | 48 | 80)
+}
+
+/// The input without its LINK and CONECT records to metals and monatomic
+/// ions.  Deposited entries record metal coordination with the same LINK and
+/// CONECT records as covalent bonds; GlySys models every ion without bonds,
+/// so coordination must not select linkage forms (a C-type lectin's sugar
+/// whose O3 and O4 bind Ca2+ is not 3,4-linked), glycosylated amino acids
+/// (a Thr whose OG1 binds Na+ is not OLT) or bonds.
+fn without_coordination_records(parsed: &ParsedPdb) -> ParsedPdb {
+    use crate::fix::chemistry::is_coordination_atom;
+    let mut serials = HashSet::new();
+    let mut atoms = HashSet::new();
+    for residue in &parsed.residues {
+        let heavy = residue
+            .atoms
+            .iter()
+            .filter(|atom| !matches!(atom.element.as_str(), "H" | "D"))
+            .count();
+        let ion =
+            pdb::is_free_ion(&residue.reference.name) || pdb::is_metal_ion(&residue.reference.name);
+        for atom in &residue.atoms {
+            if ion || is_coordination_atom(&atom.element, heavy) {
+                serials.insert(atom.serial);
+                atoms.insert((residue_key(residue), atom.name.clone()));
+            }
+        }
+    }
+    let mut parsed = parsed.clone();
+    if serials.is_empty() {
+        return parsed;
+    }
+    parsed
+        .conect
+        .retain(|(first, second)| !serials.contains(first) && !serials.contains(second));
+    parsed.links.retain(|link| {
+        !atoms.contains(&(link.first.clone(), link.first_atom.clone()))
+            && !atoms.contains(&(link.second.clone(), link.second_atom.clone()))
+    });
+    parsed
 }
 
 /// (5'-terminal, 3'-terminal) for nucleotides, from O3'-P connectivity.

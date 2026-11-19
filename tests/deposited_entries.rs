@@ -53,6 +53,21 @@ fn acetate() -> ComponentLibrary {
     library
 }
 
+/// wwPDB chemical component definitions kept with the fixtures.
+fn ccd(names: &[&str]) -> ComponentLibrary {
+    let mut library = ComponentLibrary::new();
+    for name in names {
+        let path = format!(
+            "{}/tests/fixtures/prepare/ccd/{name}.cif",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        library
+            .add_cif(&std::fs::read_to_string(&path).unwrap())
+            .unwrap();
+    }
+    library
+}
+
 fn label(system: &ParameterizedSystem, atom: usize) -> String {
     let atom = &system.atoms()[atom];
     let residue = &system.residues()[atom.residue_index()];
@@ -82,7 +97,10 @@ fn term_signatures(system: &ParameterizedSystem) -> BTreeMap<String, usize> {
     }
     for angle in system.angles() {
         let labels = angle.atoms().iter().map(|&a| label(system, a)).collect();
-        add(labels, format!("{:.6} {:.6}", angle.force(), angle.radians()));
+        add(
+            labels,
+            format!("{:.6} {:.6}", angle.force(), angle.radians()),
+        );
     }
     for dihedral in system.dihedrals() {
         let labels = dihedral.atoms().iter().map(|&a| label(system, a)).collect();
@@ -140,4 +158,99 @@ fn ligand_terms_follow_their_atoms_when_molecules_are_regrouped() {
     assert!(regrouped.report().warnings.iter().any(
         |w| matches!(w, BuildWarning::SmallMoleculeParameterized(m) if m.contains("A/ACT/901"))
     ));
+}
+
+fn glycam_readings(system: &ParameterizedSystem) -> Vec<String> {
+    system
+        .report()
+        .warnings
+        .iter()
+        .filter_map(|warning| match warning {
+            BuildWarning::GlycanNameNormalized(message) => message
+                .split(" as GLYCAM ")
+                .nth(1)
+                .map(|tail| tail.split(';').next().unwrap().to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn residue_names(system: &ParameterizedSystem) -> Vec<String> {
+    system
+        .residues()
+        .iter()
+        .map(|residue| residue.name().to_string())
+        .collect()
+}
+
+/// D1: deposited LINK records for metal coordination are not covalent
+/// bonds.  A C-type lectin's GalNAc whose O3 and O4 coordinate Ca2+ (1BCJ)
+/// used to get the 3,4-linked form (WVB, charge -0.194).
+#[test]
+fn a_sugar_coordinating_calcium_keeps_its_hydroxyls() {
+    let pdb = include_str!("fixtures/prepare/1bcj_galnac_calcium.pdb");
+    for repair in [false, true] {
+        let prepared = builder(ComponentLibrary::new(), repair)
+            .prepare_pdb_str(pdb)
+            .unwrap();
+        assert_eq!(glycam_readings(&prepared), ["0VB + ROH"], "repair {repair}");
+        assert!((prepared.report().solute_charge - 2.0).abs() < 1.0e-6);
+        // The calcium stays, with no bond to the sugar.
+        let calcium = prepared
+            .atoms()
+            .iter()
+            .position(|atom| atom.element() == 20)
+            .unwrap();
+        assert!(
+            prepared
+                .bonds()
+                .iter()
+                .all(|bond| !bond.atoms().contains(&calcium))
+        );
+    }
+}
+
+/// D1: a Thr whose OG1 coordinates Na+ (2I2S) is not an O-glycosylated
+/// threonine (OLT).
+#[test]
+fn a_threonine_coordinating_sodium_is_not_glycosylated() {
+    let pdb = include_str!("fixtures/prepare/2i2s_thr_sodium.pdb");
+    let prepared = builder(ComponentLibrary::new(), true)
+        .prepare_pdb_str(pdb)
+        .unwrap();
+    assert_eq!(residue_names(&prepared), ["TYR", "THR", "TYR"]);
+    assert!(prepared.report().solute_charge.abs() < 1.0e-6);
+}
+
+/// D1: `fix` keeps the deposited coordination records (they document the
+/// site), and its own `prepare` reads the repaired file as above.
+#[test]
+fn repaired_coordination_records_are_not_read_as_bonds() {
+    let fixer = glysys::StructureFixer::new(glysys::FixOptions::default())
+        .unwrap()
+        .with_components(ccd(&["NGA"]));
+    let fixed = fixer
+        .fix_pdb_str(include_str!("fixtures/prepare/1bcj_galnac_calcium.pdb"))
+        .unwrap();
+    assert!(
+        fixed
+            .pdb
+            .lines()
+            .any(|line| line.starts_with("LINK") && line.contains("NGA") && line.contains("CA")),
+        "{}",
+        fixed.pdb
+    );
+    // The fixer gave the coordinating O3 and O4 their hydroxyl hydrogens.
+    let names = fixed
+        .pdb
+        .lines()
+        .filter(|line| line.starts_with("HETATM") && line.contains("NGA"))
+        .map(|line| line[12..16].trim().to_string())
+        .collect::<Vec<_>>();
+    assert!(names.contains(&"HO3".to_string()), "{names:?}");
+    assert!(names.contains(&"HO4".to_string()), "{names:?}");
+    let prepared = builder(ComponentLibrary::new(), false)
+        .prepare_pdb_str(&fixed.pdb)
+        .unwrap();
+    assert_eq!(glycam_readings(&prepared), ["0VB + ROH"]);
 }
