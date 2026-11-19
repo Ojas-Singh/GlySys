@@ -134,8 +134,11 @@ GlySys is not yet a replacement for GROMACS. The Slurm adapter is in
 
 The output bundle contains:
 
-- `system.prmtop` and `system.inpcrd` for OpenMM's Amber readers
-- `system.top` and `system.gro` for GROMACS
+- `system.prmtop` and `system.inpcrd` for Amber and OpenMM's Amber readers;
+  TIP3P waters are written as tleap writes them (O-H, O-H and H-H bonds, no
+  H-O-H angle), so Amber's SHAKE and OpenMM's `rigidWater` or `HBonds` keep
+  them rigid
+- `system.top` and `system.gro` for GROMACS (waters as SETTLE)
 - `system.snapshot.json` for lossless native GlySys execution
 - `manifest.json` with options, provenance, detected glycans, system counts,
   charge, box dimensions, and warnings

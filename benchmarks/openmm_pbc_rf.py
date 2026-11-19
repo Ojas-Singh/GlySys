@@ -37,6 +37,8 @@ import openmm as mm
 from openmm import app, unit
 import numpy as np
 
+from glysys_water import glysys_water
+
 failures = []
 report = {"schemaVersion": 1, "openmmVersion": mm.__version__, "tolerances": TOL}
 
@@ -58,22 +60,13 @@ with tempfile.TemporaryDirectory() as folder:
             rigidWater=False,
             removeCMMotion=False,
         )
-        if rigid_water:
-            # HBonds already adds the two O-H distances. Add H-H to close the
-            # triangle; ReferenceConstraints then dispatches the water through
-            # its analytic SETTLE implementation. The solute X-H constraints
-            # remain in the CCMA side, matching GlySys's general RATTLE path.
-            for res in prmtop.topology.residues():
-                if res.name not in ("HOH", "WAT"):
-                    continue
-                hs = [a.index for a in res.atoms()
-                      if a.element.symbol == "H"]
-                assert len(hs) == 2, f"non-TIP3P water residue {res}"
-                # Ideal TIP3P H-H (2*0.9572*sin(104.52/2) A); prmtop files
-                # carry no coordinates. Matches minimized-geometry targets
-                # to ~1e-3 A (manifold shift negligible at our tolerances).
-                d = 2 * 0.09572 * math.sin(math.radians(104.52) / 2)
-                system.addConstraint(hs[0], hs[1], d)
+        # HBonds constrains the water's O-H bonds and the H-H bond of the
+        # prmtop; glysys_water sets that H-H distance to GlySys' (or adds the
+        # constraint for an older prmtop) so ReferenceConstraints dispatches
+        # the water through its analytic SETTLE, and gives both legs GlySys'
+        # H-O-H angle term. The solute X-H constraints stay on the CCMA side,
+        # matching GlySys's general RATTLE path.
+        glysys_water(system, prmtop.topology, rigid=rigid_water)
         nb = [f for f in system.getForces() if isinstance(f, mm.NonbondedForce)][0]
         nb.setUseSwitchingFunction(False)
         nb.setReactionFieldDielectric(rf_dielectric)

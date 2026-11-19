@@ -18,6 +18,8 @@ import numpy as np
 import openmm as mm
 from openmm import app, unit
 
+from glysys_water import glysys_water
+
 
 if len(sys.argv) != 2:
     raise SystemExit("usage: openmm_npt.py EXPORT.json")
@@ -38,16 +40,8 @@ with tempfile.TemporaryDirectory() as folder:
         rigidWater=False,
         removeCMMotion=False,
     )
-    # Close the TIP3P triangle exactly as the GlySys constraint model does.
-    for residue in prmtop.topology.residues():
-        if residue.name not in ("HOH", "WAT"):
-            continue
-        hydrogens = [a.index for a in residue.atoms() if a.element and a.element.symbol == "H"]
-        if len(hydrogens) != 2:
-            raise RuntimeError(f"unsupported water residue {residue}")
-        d = 2 * 0.09572 * math.sin(math.radians(104.52) / 2)
-        # `d` is already in nanometres (the O-H target above is in nm).
-        system.addConstraint(hydrogens[0], hydrogens[1], d * unit.nanometer)
+    # GlySys' rigid TIP3P: H-O-H angle term, H-H constrained at GlySys' distance.
+    glysys_water(system, prmtop.topology, rigid=True)
     nonbonded = next(f for f in system.getForces() if isinstance(f, mm.NonbondedForce))
     nonbonded.setUseSwitchingFunction(False)
     nonbonded.setReactionFieldDielectric(float(data["electrostatics"]["solventDielectric"]))

@@ -684,3 +684,144 @@ fn a_branched_glycam_web_glycan_is_reported_as_one_glycan() {
         "WURCS=2.0/5,10,9/[a2122h-1b_1-5_2*NCC/3=O][a1122h-1b_1-5][a1122h-1a_1-5][a2122h-1a_1-5][a1221m-1a_1-5]/1-1-2-3-3-3-3-3-4-5/a4-b1_a6-j1_b4-c1_c3-d1_c6-e1_e3-f1_e6-g1_g2-h1_h3-i1"
     );
 }
+
+/// Values of a `%FLAG` section of a prmtop.
+fn string_flag(prmtop: &str, name: &str) -> Vec<String> {
+    let marker = format!("%FLAG {name}");
+    prmtop
+        .lines()
+        .skip_while(|line| line.trim_end() != marker)
+        .skip(2)
+        .take_while(|line| !line.starts_with("%FLAG"))
+        .flat_map(|line| line.split_whitespace().map(str::to_string))
+        .collect()
+}
+
+#[test]
+fn amber_water_is_written_as_tleap_writes_it() {
+    // tleap's TIP3P: O-H, O-H and H-H bonds (HW-HW 553.0, 1.5136 Å) and no
+    // H-O-H angle, so Amber's SHAKE and OpenMM's rigidWater/HBonds constrain
+    // all three distances. The H-H bond was missing and OpenMM left the water
+    // angle flexible (2 constraints per water, H-O-H 102.5 ± 3.0° after 1 ps).
+    let system = SystemBuilder::new(BuildOptions {
+        padding_angstrom: 8.0,
+        ..BuildOptions::default()
+    })
+    .unwrap()
+    .prepare_pdb_str(DIPEPTIDE)
+    .unwrap();
+    let files = system.bundle_strings().unwrap();
+    let prmtop = &files["system.prmtop"];
+    let labels = string_flag(prmtop, "RESIDUE_LABEL");
+    let pointers = numeric_flag(prmtop, "RESIDUE_POINTER");
+    let water_of = {
+        let mut water_of = vec![None; system.atom_count()];
+        for (index, label) in labels.iter().enumerate() {
+            if label == "WAT" {
+                let first = pointers[index] as usize - 1;
+                water_of[first..first + 3].fill(Some(index));
+            }
+        }
+        water_of
+    };
+    let waters = labels.iter().filter(|label| *label == "WAT").count();
+    assert_eq!(waters, system.report().waters);
+    let force = numeric_flag(prmtop, "BOND_FORCE_CONSTANT");
+    let length = numeric_flag(prmtop, "BOND_EQUIL_VALUE");
+    let mut water_bonds = std::collections::BTreeMap::<usize, Vec<(usize, usize, f64, f64)>>::new();
+    for record in numeric_flag(prmtop, "BONDS_INC_HYDROGEN")
+        .as_chunks::<3>()
+        .0
+    {
+        let (i, j, kind) = (
+            record[0] as usize / 3,
+            record[1] as usize / 3,
+            record[2] as usize - 1,
+        );
+        if let Some(water) = water_of[i] {
+            assert_eq!(water_of[j], Some(water));
+            water_bonds
+                .entry(water)
+                .or_default()
+                .push((i, j, force[kind], length[kind]));
+        }
+    }
+    assert_eq!(water_bonds.len(), waters);
+    for bonds in water_bonds.values() {
+        let oxygen = bonds.iter().map(|b| b.0.min(b.1)).min().unwrap();
+        let mut found = bonds
+            .iter()
+            .map(|&(i, j, k, r)| (i.min(j) - oxygen, i.max(j) - oxygen, k, r))
+            .collect::<Vec<_>>();
+        found.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert_eq!(
+            found,
+            [
+                (0, 1, 553.0, 0.9572),
+                (0, 2, 553.0, 0.9572),
+                (1, 2, 553.0, 1.5136)
+            ]
+        );
+    }
+    for flag_name in ["ANGLES_INC_HYDROGEN", "ANGLES_WITHOUT_HYDROGEN"] {
+        for record in numeric_flag(prmtop, flag_name).as_chunks::<4>().0 {
+            let atoms = record[..3].iter().map(|&value| value as usize / 3);
+            assert!(
+                atoms.into_iter().any(|atom| water_of[atom].is_none()),
+                "water angle in {flag_name}"
+            );
+        }
+    }
+    // exclusions as before: the oxygen excludes both hydrogens, H1 excludes H2
+    let counts = numeric_flag(prmtop, "NUMBER_EXCLUDED_ATOMS");
+    let excluded = numeric_flag(prmtop, "EXCLUDED_ATOMS_LIST");
+    let mut offset = 0;
+    for (atom, &count) in counts.iter().enumerate() {
+        let list = &excluded[offset..offset + count as usize];
+        offset += count as usize;
+        if water_of[atom].is_some() {
+            let first = (0..=atom)
+                .rev()
+                .find(|&a| a == 0 || water_of[a - 1] != water_of[atom])
+                .unwrap();
+            let expected: Vec<f64> = match atom - first {
+                0 => vec![(first + 2) as f64, (first + 3) as f64],
+                1 => vec![(first + 3) as f64],
+                _ => vec![],
+            };
+            assert_eq!(list, expected.as_slice(), "atom {atom}");
+        }
+    }
+    // GlySys' own model is unchanged: O-H bonds and the H-O-H angle its rigid
+    // water is built from, no H-H term counted twice
+    let water_atoms = |atoms: &[usize]| atoms.iter().all(|&atom| water_of[atom].is_some());
+    assert_eq!(
+        system
+            .bonds()
+            .iter()
+            .filter(|b| water_atoms(&b.atoms()))
+            .count(),
+        2 * waters
+    );
+    assert_eq!(
+        system
+            .angles()
+            .iter()
+            .filter(|a| water_atoms(&a.atoms()))
+            .count(),
+        waters
+    );
+    // and GROMACS keeps SETTLE with the water's exclusions
+    let topology = &files["system.top"];
+    let settles = topology
+        .split("[ settles ]")
+        .nth(1)
+        .unwrap()
+        .split("[ exclusions ]")
+        .next()
+        .unwrap()
+        .lines()
+        .filter(|line| !line.trim().is_empty() && !line.starts_with(';'))
+        .count();
+    assert_eq!(settles, waters);
+}

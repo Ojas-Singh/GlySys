@@ -39,6 +39,8 @@ import sys
 
 import numpy as np
 
+from glysys_water import glysys_water
+
 TOL = {
     # Total potential energy, kcal/mol per atom.
     "energy_per_atom_kcal_mol": 1e-4,
@@ -73,6 +75,8 @@ def build_system(prmtop, run, zero_particle_charges=False, zero_exception_charge
         rigidWater=False,
         removeCMMotion=False,
     )
+    # GlySys' flexible TIP3P: H-O-H angle term instead of the prmtop's H-H spring.
+    glysys_water(system, prmtop.topology, rigid=False)
     nb = [f for f in system.getForces() if isinstance(f, mm.NonbondedForce)][0]
     nb.setUseSwitchingFunction(False)
     nb.setUseDispersionCorrection(False)

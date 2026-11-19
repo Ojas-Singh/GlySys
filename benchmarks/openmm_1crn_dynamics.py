@@ -15,6 +15,8 @@ import openmm as mm
 from openmm import app, unit
 import numpy as np
 
+from glysys_water import glysys_water
+
 
 def parse_args():
     parser = argparse.ArgumentParser()
@@ -85,20 +87,11 @@ def make_system(prmtop, mode, protocol):
     nonbonded.setReactionFieldDielectric(protocol["rfDielectric"])
     nonbonded.setUseDispersionCorrection(False)
     # GlySys SETTLE mode also SHAKE/RATTLE-constrains solute X-H bonds. OpenMM
-    # HBonds matches those plus both water O-H edges; add the water H-H edge
-    # so the rigid-water constraint count is exactly three per TIP3P molecule.
-    hh_nm = 2.0 * 0.09572 * math.sin(math.radians(104.52) / 2.0)
-    for residue in prmtop.topology.residues():
-        if residue.name not in ("HOH", "WAT", "TIP3"):
-            continue
-        atoms = list(residue.atoms())
-        oxygens = [atom.index for atom in atoms
-                   if atom.element is not None and atom.element.symbol == "O"]
-        hydrogens = [atom.index for atom in atoms
-                     if atom.element is not None and atom.element.symbol == "H"]
-        if len(oxygens) != 1 or len(hydrogens) != 2:
-            raise ValueError(f"water residue {residue} does not have O + 2 H atoms")
-        system.addConstraint(hydrogens[0], hydrogens[1], hh_nm * unit.nanometer)
+    # HBonds matches those and the water's three bonds; glysys_water sets the
+    # H-H distance to GlySys' (adding it for an older prmtop without the H-H
+    # bond) so the rigid-water constraint count is exactly three per TIP3P
+    # molecule, and adds GlySys' H-O-H angle term.
+    glysys_water(system, prmtop.topology, rigid=True)
     return system
 
 
