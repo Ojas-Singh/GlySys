@@ -5,10 +5,11 @@
 //! and, for each block I, the atoms of every other block that lie within
 //! cutoff + skin of block I's box. Those atoms are packed into 32-wide tiles,
 //! preceded by block I's own diagonal tile, with one exclusion mask per block
-//! atom. Each pair is evaluated from both of its blocks, so a block writes its
-//! own pair gradients and the pair kernel needs no atomics or j-scatter.
-//! Excluded and 1-4 pairs are masked here; 1-4 pairs are evaluated by the
-//! per-term bonded kernel with their Amber scales (OpenMM exceptions).
+//! atom. Each pair is evaluated from both of its blocks, so a block's pair
+//! gradients are computed by the workgroups of that block alone, without
+//! atomics or a j-scatter. Excluded and 1-4 pairs are masked here; 1-4 pairs
+//! are evaluated by the per-term bonded kernel with their Amber scales
+//! (OpenMM exceptions).
 //!
 //! Electrostatics are reaction field or, with `PME`, the direct-space part of
 //! particle-mesh Ewald: regular pairs use `qq erfc(alpha r)/r` and every
@@ -31,7 +32,7 @@ struct TileConfig {
   sizes: vec4<u32>,     // atoms, blocks, tiles per block, far-exclusion offset in `atoms`
   box_: vec4<f32>,      // Lx, Ly, Lz, cutoff
   rf: vec4<f32>,        // krf, crf, list radius (cutoff + skin), half skin
-  grid: vec4<u32>,      // sort cells per axis (2^bits), bits, spare, bucket count
+  grid: vec4<u32>,      // sort cells per axis (2^bits), bits, pair workgroups per block, bucket count
   work: vec4<u32>,      // `work` offsets: order, bucket of atom, counts, starts
   work2: vec4<u32>,     // `work` offsets: scan partials, block tiles, tile atoms, tile masks
   work3: vec4<u32>,     // `work` offsets: reference positions, counters; aux status, aux rebuild
@@ -72,6 +73,9 @@ struct Special { other: u32, scee: f32, scnb: f32, spare: u32 }
 // The same `work` buffer viewed without atomics for kernels that only read
 // it. Atomic loads of shared words would serialize across workgroups.
 @group(0) @binding(13) var<storage, read> work_ro: array<u32>;
+// The block atoms' pair gradients from the second and later of the
+// workgroups that share a block's tiles, index (S block + w) 32 + lane.
+@group(0) @binding(14) var<storage, read_write> part_grad: array<vec4<f32>>;
 
 override COMPUTE_ENERGY: bool = false;
 override INCLUDE_CONSTRAINED: bool = true;
@@ -708,7 +712,13 @@ var<workgroup> pair_red2: array<vec4<f32>, 128>;
 
 @compute @workgroup_size(128)
 fn nb_tiles(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
-  let block = wide_index(group);
+  // `tc.grid.z` workgroups may share a block's tiles (tile t goes to
+  // workgroup t mod the count): the first stores the block atoms' gradients
+  // in `pair_grad`, the others for their lanes in `part_grad`.
+  let splits = max(tc.grid.z, 1u);
+  let index = wide_index(group);
+  let block = index / splits;
+  let split = index - block * splits;
   if (block >= n_blocks()) { return; }
   if (lid == 0u) {
     tile_range = vec2<u32>(work_ro[tc.work2.y + 2u * block], work_ro[tc.work2.y + 2u * block + 1u]);
@@ -741,9 +751,11 @@ fn nb_tiles(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_i
   var virial = 0.0;
   var pair_virial = 0.0;
   var evaluated = 0.0;
-  let rounds = (range.y + 3u) / 4u;
+  let stride = 4u * splits;
+  var rounds = 0u;
+  if (range.y > split) { rounds = (range.y - split + stride - 1u) / stride; }
   for (var round = 0u; round < rounds; round++) {
-    let t = 4u * round + quarter;
+    let t = split + splits * (4u * round + quarter);
     var mask = 0u;
     var jp = vec4<f32>(0.0);
     var jq = vec4<f32>(0.0);
@@ -807,7 +819,11 @@ fn nb_tiles(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_i
     let total = ((pair_red[lane] + pair_red[lane + 32u]) + pair_red[lane + 64u]) + pair_red[lane + 96u];
     if (valid) {
       if (!all(abs(total.xyz) < vec3<f32>(1e18))) { atomicStore(&aux[tc.work3.z], STATUS_NONFINITE); }
-      pair_grad[atom] = vec4<f32>(total.xyz, 0.0);
+      if (split == 0u) {
+        pair_grad[atom] = vec4<f32>(total.xyz, 0.0);
+      } else {
+        part_grad[32u * (splits * block + split) + lane] = vec4<f32>(total.xyz, 0.0);
+      }
     }
     if (COMPUTE_ENERGY) {
       pair_red[lane] = vec4<f32>(0.0, 0.0, 0.0, total.w);
@@ -996,8 +1012,17 @@ fn finalize_forces(@builtin(global_invocation_id) id: vec3<u32>) {
   let i = id.x;
   let n = n_atoms();
   if (i >= n) { return; }
-  let g = pair_grad[i].xyz
+  var g = pair_grad[i].xyz
     + vec3<f32>(acc_read(6u * i), acc_read(6u * i + 2u), acc_read(6u * i + 4u));
+  // The block-atom parts of the other workgroups of the atom's block, in
+  // workgroup order.
+  let splits = max(tc.grid.z, 1u);
+  if (splits > 1u) {
+    let rank = rank_of(i);
+    for (var w = 1u; w < splits; w++) {
+      g += part_grad[32u * (splits * (rank / 32u) + w) + rank % 32u].xyz;
+    }
+  }
   acc_clear(6u * i);
   acc_clear(6u * i + 2u);
   acc_clear(6u * i + 4u);

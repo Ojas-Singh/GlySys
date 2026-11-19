@@ -44,9 +44,9 @@ pub(crate) const KERNELS: [(&str, &[u32]); 16] = [
     ("tile_build", &[0, 3, 5, 6]),
     ("far_exclusions", &[0, 3, 5, 6]),
     ("finish_rebuild", &[0, 2, 5]),
-    ("nb_tiles", &[0, 1, 2, 3, 6, 7, 12, 13]),
+    ("nb_tiles", &[0, 1, 2, 3, 6, 7, 12, 13, 14]),
     ("bonded_terms", &[0, 1, 2, 3, 7, 9, 10]),
-    ("finalize_forces", &[0, 2, 7, 8, 12]),
+    ("finalize_forces", &[0, 2, 6, 7, 8, 12, 14]),
 ];
 
 /// Pipelines in creation order. Variants of one entry point differ only in
@@ -503,11 +503,15 @@ pub(crate) struct TileSizing {
     /// Tiles reserved per block (the diagonal tile included).
     pub stride: u32,
     pub capacity: u32,
+    /// Workgroups sharing one block's tiles in the pair kernel.
+    pub pair_splits: u32,
     pub layout: WorkLayout,
 }
 
 impl TileSizing {
-    pub fn new(n: u32, box_xyz: [f64; 3], list_radius: f64) -> Result<Self, Error> {
+    /// `splits`: workgroups per block of the pair kernel, 0 to choose from
+    /// the number of blocks.
+    pub fn new(n: u32, box_xyz: [f64; 3], list_radius: f64, splits: u32) -> Result<Self, Error> {
         let blocks = n.div_ceil(BLOCK).max(1);
         let longest = box_xyz.iter().copied().fold(0.0f64, f64::max);
         let bits =
@@ -543,6 +547,7 @@ impl TileSizing {
             scan_groups,
             stride,
             capacity,
+            pair_splits: pair_splits(splits, blocks),
             layout,
         })
     }
@@ -556,8 +561,17 @@ impl TileSizing {
         self.layout.words * 4
     }
 
+    /// Fixed-point words: bonded gradients (6 per atom), nine energies (2
+    /// each).
     pub fn accumulator_words(&self) -> u64 {
         6 * u64::from(self.n) + 2 * 9
+    }
+
+    /// Elements of `part_grad`: one per block atom and workgroup sharing its
+    /// block (the first workgroup's part goes to `pair_grad`, so its
+    /// elements stay unused).
+    pub fn part_grad_elements(&self) -> u64 {
+        32 * u64::from(self.blocks) * u64::from(self.pair_splits)
     }
 }
 
@@ -571,6 +585,24 @@ pub(crate) fn wide_groups(groups: u32) -> (u32, u32) {
     }
 }
 
+/// Workgroups the pair kernel should have at least, if it can, so that a
+/// small system keeps the device busy: measured on the GB10 (48 SMs), where
+/// 3 to 6 workgroups per block of a 7,714-atom box all take the same time.
+const PAIR_WORKGROUP_TARGET: u32 = 1024;
+/// Most workgroups sharing one block's tiles.
+const MAX_PAIR_SPLITS: u32 = 8;
+
+/// Workgroups per block of the pair kernel: `requested`, or with 0 enough
+/// for [`PAIR_WORKGROUP_TARGET`], from 1 to [`MAX_PAIR_SPLITS`].
+fn pair_splits(requested: u32, blocks: u32) -> u32 {
+    let chosen = if requested == 0 {
+        PAIR_WORKGROUP_TARGET.div_ceil(blocks.max(1))
+    } else {
+        requested
+    };
+    chosen.clamp(1, MAX_PAIR_SPLITS)
+}
+
 pub(crate) struct TileEngine {
     pub sizing: TileSizing,
     pub packing_counts: [u32; 6],
@@ -582,6 +614,7 @@ pub(crate) struct TileEngine {
     pub acc: wgpu::Buffer,
     _terms: wgpu::Buffer,
     pub pair_grad: wgpu::Buffer,
+    _part_grad: wgpu::Buffer,
     pipelines: Vec<wgpu::ComputePipeline>,
     bind_groups: Vec<wgpu::BindGroup>,
     cutoff: f32,
@@ -591,6 +624,8 @@ pub(crate) struct TileEngine {
     /// Shortens the displacement that triggers a rebuild; a barostat that
     /// changes the box between rebuilds takes its allowance from the skin.
     pub skin_margin: f32,
+    /// Workgroups that share one block's tiles in the pair kernel.
+    pub pair_splits: u32,
     ewald: Option<EwaldPairPolynomials>,
     /// Excluded-pair corrections: all, those outside rigid waters, offset.
     corrections: [u32; 3],
@@ -625,6 +660,7 @@ impl TileEngine {
             + 16 * packing.terms.len().max(1) as u64
             + 12 * STAGES
             + UNIFORM_BYTES
+            + 16 * sizing.part_grad_elements()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -677,6 +713,12 @@ impl TileEngine {
             usage: storage,
             mapped_at_creation: false,
         });
+        let part_grad = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pbc tiles split pair gradients"),
+            size: 16 * sizing.part_grad_elements(),
+            usage: storage,
+            mapped_at_creation: false,
+        });
         let atoms = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("pbc tiles atoms"),
             contents: bytemuck::cast_slice(&packing.atoms),
@@ -726,7 +768,8 @@ impl TileEngine {
                 11 => args.as_entire_binding(),
                 12 => pair_grad.as_entire_binding(),
                 13 => work.as_entire_binding(),
-                _ => unreachable!("pbc_tiles.wgsl declares bindings 0..=13"),
+                14 => part_grad.as_entire_binding(),
+                _ => unreachable!("pbc_tiles.wgsl declares bindings 0..=14"),
             }
         };
         let mut pipelines = Vec::with_capacity(TileKernel::ALL.len());
@@ -785,6 +828,7 @@ impl TileEngine {
             acc,
             _terms: terms,
             pair_grad,
+            _part_grad: part_grad,
             pipelines,
             bind_groups,
             cutoff: electro[1],
@@ -792,6 +836,7 @@ impl TileEngine {
             crf: electro[3],
             list_radius,
             skin_margin: 0.0,
+            pair_splits: sizing.pair_splits,
             ewald,
             corrections: [
                 packing.corrections,
@@ -823,7 +868,9 @@ impl TileEngine {
         match kernel {
             TileKernel::CheckRebuild | TileKernel::Finalize => self.sizing.n.div_ceil(128).max(1),
             TileKernel::PrepareArgs => 1,
-            TileKernel::PairForces | TileKernel::PairEnergy => self.sizing.blocks,
+            TileKernel::PairForces | TileKernel::PairEnergy => {
+                self.sizing.blocks * self.pair_splits
+            }
             TileKernel::BondedDynamicsForces | TileKernel::BondedDynamicsEnergy => {
                 self.terms(false).div_ceil(64).max(1)
             }
@@ -889,7 +936,7 @@ impl TileEngine {
             half_skin.to_bits(),
             grid[0],
             grid[1],
-            0,
+            self.pair_splits,
             s.buckets,
             l.order,
             l.bucket_of,
@@ -977,14 +1024,22 @@ mod tests {
 
     #[test]
     fn sizing_fits_dense_water_and_tiny_boxes() {
-        let water = TileSizing::new(12_132, [49.4, 49.4, 49.4], 10.5).unwrap();
+        let water = TileSizing::new(12_132, [49.4, 49.4, 49.4], 10.5, 0).unwrap();
         assert_eq!(water.blocks, 380);
         assert!(water.stride >= 80, "stride {}", water.stride);
         assert_eq!(water.capacity, water.stride * water.blocks);
         assert!(water.buckets >= 16 * 16 * 16);
-        let tiny = TileSizing::new(5, [20.0, 20.0, 20.0], 6.0).unwrap();
+        // 1024 workgroups at least: three per block.
+        assert_eq!(water.pair_splits, 3);
+        assert_eq!(water.part_grad_elements(), 32 * 3 * 380);
+        let one = TileSizing::new(12_132, [49.4, 49.4, 49.4], 10.5, 1).unwrap();
+        assert_eq!(one.pair_splits, 1);
+        let many = TileSizing::new(12_132, [49.4, 49.4, 49.4], 10.5, 99).unwrap();
+        assert_eq!(many.pair_splits, 8);
+        let tiny = TileSizing::new(5, [20.0, 20.0, 20.0], 6.0, 0).unwrap();
         assert_eq!(tiny.blocks, 1);
         assert!(tiny.capacity >= 2);
+        assert_eq!(tiny.pair_splits, 8);
     }
 
     #[test]

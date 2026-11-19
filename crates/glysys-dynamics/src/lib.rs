@@ -302,9 +302,9 @@ pub struct SimulationProtocol {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pme_order: Option<usize>,
     /// PME mesh points per axis (GROMACS `fourier-nx`, `-ny`, `-nz`); takes
-    /// the place of the grid spacing. The GPU engine transforms in radix 2
-    /// and rounds each axis up to a power of two, so a power-of-two mesh is
-    /// the one both engines evaluate identically.
+    /// the place of the grid spacing. Both engines transform sizes with no
+    /// prime factor above 7; the GPU engine takes 8 to 256 points per axis
+    /// and rounds any other size up to the next one it takes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pme_grid: Option<[usize; 3]>,
     /// Hydrogen mass repartitioning for this run (GROMACS

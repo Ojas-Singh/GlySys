@@ -118,6 +118,8 @@ glysys-md run --input prepared --output replica-01 --backend cpu --threads 8 \
 
 Each dynamics file becomes one stage of the protocol (`pcoupl = no` is a
 constant-volume stage); a minimisation file sets the minimisation budget.
+`--replicas N` runs N copies with consecutive seeds in one process, each in
+its own `replica-NNN` directory, on one GPU device.
 `--trajectory dcd` writes `trajectory.dcd`, `trajectory.pdb` and `frames.jsonl`
 (energies, temperature, pressure, density and box per frame) instead of JSON
 text frames, and `--trajectory-atoms solute` keeps the solute only and writes
@@ -133,8 +135,9 @@ On the GPU the same recipe runs resident on the device (PME mesh, coupling,
 constraints and the box), and follows the CPU integrator step for step on the
 same mesh: pressure, box and thermostat variables agree to 4-6 digits over 200
 steps, and the density of the four test boxes over 2 ns is within 0.001 g/mL
-of GROMACS'. The device mesh takes the next power of two above the requested
-points per axis.
+of GROMACS'. Both engines use the mesh the protocol asks for (any size whose
+prime factors are 2, 3, 5 and 7, the sizes GROMACS and OpenMM choose from), so
+a GPU run and a CPU run evaluate the same mesh.
 
 Throughput of one simulation of a 7,700 to 8,900-atom glycan box with the GOTW
 recipe (2 fs, October 2026; GROMACS 2025.4 on the same nodes):
@@ -147,11 +150,23 @@ recipe (2 fs, October 2026; GROMACS 2025.4 on the same nodes):
 
 GlySys on a GPU is ten times its own CPU speed per simulation and about half
 of GROMACS on the same card. The tiled pair kernel evaluates every pair from
-both blocks and lists about five times the atoms that lie inside the cutoff,
-the pair list is rebuilt whenever an atom has moved half the skin (every six
-steps here, where GROMACS rebuilds every 80 with a buffer), and the radix-2
-mesh is 64 points per axis where GROMACS uses 36 x 44 x 36. On CPU clusters
-GlySys is not yet a replacement for GROMACS. The Slurm adapter is in
+both blocks and lists about five times the atoms that lie inside the cutoff;
+evaluating each pair once was tried and was slower on a GB10, where adding up
+the second atom's force cost more than the halved arithmetic saved. The kernel
+now spreads the tiles of a small system's blocks over several workgroups,
+6-14% less pair-kernel time at 7,700 to 16,000 atoms (device time on a GB10,
+November 2026; the step of the 7,714-atom box fell from 217 to 207 µs). The
+pair list is rebuilt whenever an atom has moved half the skin (every six steps
+here, where GROMACS rebuilds every 80 with a buffer and pruning that tolerate
+rare missed pairs); skins from 1.25 to 2 Å cost the same. The device mesh is
+now the protocol's (35 x 45 x 35 for this box rather than 64 x 64 x 64): 38%
+less PME time at 95,000 atoms, but 3% more for this box and 23% more at 24,000
+atoms, where each of the seven mesh kernels is bound by its latency and stage
+count rather than its points. About 19 kernel launches per step take a quarter
+of the step at this size, and several simulations in one process share the
+device queue and run one after another, so many small boxes per GPU would need
+replicas batched into each kernel. On CPU clusters GlySys is not yet a
+replacement for GROMACS. The Slurm adapter is in
 `GlycoShape-Cookbook/API/GOTW_Scripts`.
 
 The output bundle contains:

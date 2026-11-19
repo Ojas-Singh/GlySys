@@ -935,6 +935,13 @@ fn resident_settle_nve_tracks_cpu_step() {
         assert_eq!(batched.dynamics_status().await.unwrap(), None);
         let a = gpu.read_dynamics_checkpoint(box_xyz).await.unwrap();
         let b = batched.read_dynamics_checkpoint(box_xyz).await.unwrap();
+        // Not bit for bit: the last step of a batch runs the pipelines that
+        // also sum energies, which round the forces differently, and the
+        // single steps above were each followed by a static evaluation of
+        // every term. Six steps apart the two runs differed by 9.5e-7 A/ps
+        // on the GB10, and by 1.2e-6 with a pair list (since withdrawn) that
+        // summed the forces in another order; a wrong constraint order or a
+        // stale force is orders of magnitude more.
         for (a, b) in a
             .coordinates
             .iter()
@@ -946,7 +953,7 @@ fn resident_settle_nve_tracks_cpu_step() {
                     .abs()
                     .max((a.y - b.y).abs())
                     .max((a.z - b.z).abs())
-                    < 1e-6,
+                    < 4e-6,
                 "batch size changed deterministic NVE"
             );
         }
@@ -1663,7 +1670,6 @@ fn nonbonded_kernels_agree_on_a_protein_with_disulfide_bonds() {
         let cutoff = 9.0;
         let skin = 1.5;
         let coordinates = minimized_coords(&system);
-        let packing = PbcPacking::new(&system, cutoff, skin).unwrap();
         let backend = NonbondedElectrostatics::ReactionField {
             cutoff_angstrom: cutoff,
             solvent_dielectric: 78.5,
@@ -1673,27 +1679,48 @@ fn nonbonded_kernels_agree_on_a_protein_with_disulfide_bonds() {
         let cell = [box_vec[0] as f32, box_vec[1] as f32, box_vec[2] as f32];
         let context = GpuContext::new(GpuContextOptions::default()).await.unwrap();
         let mut results = Vec::new();
-        for kernel in [PbcKernel::Tiles, PbcKernel::Csr, PbcKernel::FixedRows] {
+        // The tiled kernel with the automatic number of workgroups per block,
+        // with one and with five, against the other two kernels.
+        let tiled = |splits: u32| {
+            let mut packing = PbcPacking::new(&system, cutoff, skin).unwrap();
+            packing.pair_list_splits = splits;
+            (PbcKernel::Tiles, packing, format!("tiles splits {splits}"))
+        };
+        for (kernel, packing, label) in [
+            tiled(0),
+            tiled(1),
+            tiled(5),
+            (
+                PbcKernel::Csr,
+                PbcPacking::new(&system, cutoff, skin).unwrap(),
+                "Csr".to_string(),
+            ),
+            (
+                PbcKernel::FixedRows,
+                PbcPacking::new(&system, cutoff, skin).unwrap(),
+                "FixedRows".to_string(),
+            ),
+        ] {
             let gpu =
                 ResidentPbc::with_context_kernel(&context, &packing, &backend, max_pairs, kernel)
                     .await
                     .unwrap();
             gpu.set_coordinates(&coordinates, cell, true);
             let result = gpu.energy_and_forces(true).await.unwrap();
-            assert!(!result.neighbor_overflow, "{kernel:?}");
-            results.push((kernel, result));
+            assert!(!result.neighbor_overflow, "{label}");
+            results.push((label, result));
         }
         let (_, tiles) = &results[0];
         let tile_forces = tiles.gradients.as_ref().unwrap();
         for (kernel, other) in &results[1..] {
             assert!(
                 (tiles.lj - other.lj).abs() < 0.05,
-                "Lennard-Jones energy: tiles {} against {kernel:?} {}",
+                "Lennard-Jones energy: tiles {} against {kernel} {}",
                 tiles.lj,
                 other.lj
             );
-            assert!((tiles.rf - other.rf).abs() < 0.05, "{kernel:?}");
-            assert_eq!(tiles.evaluated_pairs, other.evaluated_pairs, "{kernel:?}");
+            assert!((tiles.rf - other.rf).abs() < 0.05, "{kernel}");
+            assert_eq!(tiles.evaluated_pairs, other.evaluated_pairs, "{kernel}");
             let worst = tile_forces
                 .iter()
                 .zip(other.gradients.as_ref().unwrap())
@@ -1701,7 +1728,7 @@ fn nonbonded_kernels_agree_on_a_protein_with_disulfide_bonds() {
                 .fold(0f32, f32::max);
             assert!(
                 worst < 0.05,
-                "largest force difference against {kernel:?}: {worst}"
+                "largest force difference against {kernel}: {worst}"
             );
         }
         // and the sulfurs feel no Lennard-Jones wall
