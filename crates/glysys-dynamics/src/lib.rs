@@ -1531,9 +1531,57 @@ impl<'a> CpuSimulation<'a> {
             frames,
         })
     }
-    pub fn frame(&self) -> TrajectoryFrame {
-        frame_from_state(&self.state, &self.masses)
+    /// Kinetic energy behind the reported temperature, kcal/mol: for a state
+    /// a BAOAB step produced, that of the velocities of the middle of the
+    /// step (see [`middle_kinetic_energy`]), otherwise that of the stored
+    /// velocities.
+    pub fn reported_kinetic_energy(&self) -> f64 {
+        middle_kinetic_energy(&self.state, &self.masses)
+            .unwrap_or_else(|| frame_from_state(&self.state, &self.masses).kinetic_energy)
     }
+    pub fn frame(&self) -> TrajectoryFrame {
+        let mut frame = frame_from_state(&self.state, &self.masses);
+        if let Some(kinetic) = middle_kinetic_energy(&self.state, &self.masses) {
+            frame.temperature_k *= kinetic / frame.kinetic_energy.max(f64::MIN_POSITIVE);
+            frame.kinetic_energy = kinetic;
+        }
+        frame
+    }
+}
+
+/// Kinetic energy of the velocities of the middle of the implicit-solvent
+/// BAOAB step that produced `state`, kcal/mol: its closing half kick undone,
+/// `v + Δt/2 · ∇U/m`. The stored velocities follow that kick; for a harmonic
+/// mode of angular frequency ω their mean kinetic energy is low by the factor
+/// 1 - (ω Δt/2)², while the mid-step velocities, after the thermostat,
+/// sample the target temperature, as the explicit engine reports them
+/// (`ExplicitSimulation::reported_kinetic_energy`). `None` for a state
+/// another integrator, an NVE stage or the initial draw produced. The
+/// implicit BAOAB step is unconstrained, so no projection is needed.
+pub fn middle_kinetic_energy(state: &SimulationState, masses: &[f64]) -> Option<f64> {
+    let step = state.step;
+    if step == 0
+        || state.velocity_convention != VelocityConvention::LegacyFullStep
+        || state.protocol.solvent != SolventModel::Implicit
+        || state.protocol.constraints != ConstraintModel::None
+        || state.protocol.stage_info(step - 1).2 == Ensemble::Nve
+        || state.gradient.len() != masses.len()
+        || state.velocities.len() != masses.len()
+    {
+        return None;
+    }
+    let half_dt = 0.5 * state.protocol.timestep_fs * 0.001;
+    Some(
+        masses
+            .iter()
+            .zip(&state.velocities)
+            .zip(&state.gradient)
+            .map(|((mass, velocity), gradient)| {
+                let middle = add(*velocity, scale(*gradient, half_dt * ACCEL / mass));
+                mass * norm2(middle) / (2. * ACCEL)
+            })
+            .sum(),
+    )
 }
 pub fn frame_from_state(state: &SimulationState, masses: &[f64]) -> TrajectoryFrame {
     let kinetic_energy = masses
@@ -2016,6 +2064,41 @@ mod tests {
         // get split at the periodic boundary.
         assert!((frame.coordinates[1].x - 0.9).abs() < 1e-12);
         assert!((frame.coordinates[1].y - 9.9).abs() < 1e-12);
+    }
+
+    #[test]
+    fn implicit_baoab_reports_the_temperature_of_the_middle_of_its_step() {
+        // One atom in a stiff harmonic well, omega dt / 2 = 0.3: BAOAB's
+        // stored (end-of-step) velocities read 1 - 0.3^2 = 0.91 of the bath
+        // temperature, the velocities of the middle of the step the bath's.
+        let mass = 12.;
+        let omega: f64 = 600.; // 1/ps; dt = 1 fs
+        let stiffness = omega * omega * mass / ACCEL;
+        let mut s = toy();
+        s.protocol.solvent = SolventModel::Implicit;
+        s.protocol.timestep_fs = 1.;
+        s.protocol.friction_per_ps = 10.;
+        s.protocol.production_steps = 500_000;
+        let origin = s.coordinates[0];
+        let gradient = |p: &[Vec3]| scale(add(p[0], scale(origin, -1.)), stiffness);
+        s.gradient = vec![gradient(&s.coordinates)];
+        let (mut stored, mut middle, mut samples) = (0., 0., 0.);
+        for i in 0..400_000 {
+            step_with(&mut s, &[mass], |p| {
+                let g = gradient(p);
+                Ok((0.5 * norm2(g) / stiffness, vec![g]))
+            })
+            .unwrap();
+            if i >= 10_000 {
+                stored += mass * norm2(s.velocities[0]) / (3. * ACCEL * KB);
+                middle += 2. * middle_kinetic_energy(&s, &[mass]).unwrap() / (3. * KB);
+                samples += 1.;
+            }
+        }
+        let (stored, middle) = (stored / samples, middle / samples);
+        eprintln!("stored velocities {stored:.1} K, middle of the step {middle:.1} K");
+        assert!((middle - 300.).abs() < 12., "middle {middle} K");
+        assert!((stored / middle - 0.91).abs() < 0.01, "{stored} / {middle}");
     }
 
     #[test]

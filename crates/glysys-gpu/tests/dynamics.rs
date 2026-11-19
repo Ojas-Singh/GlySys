@@ -512,6 +512,98 @@ fn resident_lf_middle_projects_implicit_xh_constraints_at_two_femtoseconds() {
     });
 }
 
+/// The tiled implicit force pass flags a sum beyond its fixed-point range
+/// (2^31 kcal/mol/A) instead of saturating or wrapping it silently, as the
+/// explicit tile engine does: two atoms 0.05 A apart push the Lennard-Jones
+/// force far beyond it, and the batch must name the range.
+#[test]
+fn resident_lf_middle_flags_forces_beyond_the_fixed_point_range() {
+    pollster::block_on(async {
+        let system = SystemBuilder::new(BuildOptions {
+            add_water: false,
+            add_ions: false,
+            ..Default::default()
+        })
+        .unwrap()
+        .prepare_pdb_str(include_str!("../../../tests/fixtures/dipeptide.pdb"))
+        .unwrap();
+        let protocol = SimulationProtocol {
+            minimization_iterations: 30,
+            equilibration_steps: 0,
+            production_steps: 8,
+            save_every: 2,
+            seed: 31,
+            solvent: glysys_dynamics::SolventModel::Implicit,
+            constraints: glysys_dynamics::ConstraintModel::HBonds,
+            thermostat: glysys_dynamics::Thermostat::Langevin,
+            langevin_discretization: glysys_dynamics::LangevinDiscretization::LfMiddle,
+            timestep_fs: 2.0,
+            ..Default::default()
+        };
+        let cpu = CpuSimulation::new(&system, protocol).unwrap();
+        let start = cpu.state.clone();
+        let rng = start.resident_rng.as_ref().unwrap().words.clone();
+        let context = glysys_gpu::GpuContext::new(glysys_gpu::GpuContextOptions::default())
+            .await
+            .unwrap();
+        // the first and the last heavy atom: no bond, angle or torsion between
+        let heavy: Vec<usize> = (0..system.atom_count())
+            .filter(|&i| system.atoms()[i].element() > 1)
+            .collect();
+        let (moved, target) = (heavy[0], *heavy.last().unwrap());
+        let mut clashing = start.coordinates.clone();
+        let shift = glysys::Vec3 {
+            x: start.coordinates[target].x + 0.05 - start.coordinates[moved].x,
+            y: start.coordinates[target].y - start.coordinates[moved].y,
+            z: start.coordinates[target].z - start.coordinates[moved].z,
+        };
+        // the heavy atom and its hydrogens, rigidly, so the X-H constraints hold
+        for (i, atom) in system.atoms().iter().enumerate() {
+            let bonded_hydrogen = atom.element() == 1
+                && system.bonds().iter().any(|bond| {
+                    let [a, b] = bond.atoms();
+                    (a == i && b == moved) || (b == i && a == moved)
+                });
+            if i == moved || bonded_hydrogen {
+                clashing[i] = glysys::Vec3 {
+                    x: clashing[i].x + shift.x,
+                    y: clashing[i].y + shift.y,
+                    z: clashing[i].z + shift.z,
+                };
+            }
+        }
+        for (tag, coordinates, beyond) in [
+            ("as minimized", start.coordinates.clone(), false),
+            ("two atoms 0.05 A apart", clashing, true),
+        ] {
+            let mut gpu = glysys_gpu::dynamics::ResidentDynamics::with_context(&system, &context)
+                .await
+                .unwrap();
+            gpu.initialize_resident(&coordinates, &start.velocities, &rng)
+                .await
+                .unwrap();
+            let result = gpu
+                .advance_resident_lf_middle(
+                    &coordinates,
+                    &start.velocities,
+                    &rng,
+                    1,
+                    0.002,
+                    300.0,
+                    1.0,
+                )
+                .await;
+            match (beyond, result) {
+                (false, result) => assert!(result.is_ok(), "{tag}: {:?}", result.err()),
+                (true, Ok(_)) => panic!("{tag}: the batch was accepted"),
+                (true, Err(error)) => {
+                    assert!(error.to_string().contains("fixed-point"), "{tag}: {error}")
+                }
+            }
+        }
+    });
+}
+
 /// The tiled LF-middle force pass must reproduce the f64 reference forces
 /// and every energy component at the coordinates it returns.
 #[test]

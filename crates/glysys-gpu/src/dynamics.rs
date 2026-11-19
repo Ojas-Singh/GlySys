@@ -1,5 +1,16 @@
 //! Resident implicit-solvent dynamics share force-field coordinates/gradients.
 use crate::implicit_tiles::ImplicitTiles;
+
+/// The error of an LF-middle batch whose status word is set: bit 0 by the
+/// constraint projections or a step longer than 1 A, bit 1 by a fixed-point
+/// sum of the tiled force pass beyond its range.
+fn lf_middle_status_error(status: u32) -> Error {
+    Error::Execution(if status & 2 != 0 {
+        "an energy or force beyond the range of the GPU's fixed-point sums (2^31 kcal/mol or kcal/mol/A): atoms overlap; restore checkpoint".into()
+    } else {
+        "LF-middle constraint projection did not converge; restore checkpoint".into()
+    })
+}
 use crate::{
     context::{AllocationReservation, GpuContext},
     device::{Config, Error, ResidentEvaluator},
@@ -500,7 +511,12 @@ impl ResidentDynamics {
             for (kernel, _) in crate::implicit_tiles::KERNELS {
                 context.record_pipeline(format!("implicit_tiles.{kernel}"));
             }
-            ImplicitTiles::new(&energy, n as u32, topology.view().terms.len() as u32)
+            ImplicitTiles::new(
+                &energy,
+                &status,
+                n as u32,
+                topology.view().terms.len() as u32,
+            )
         });
         Ok(Self {
             energy,
@@ -1002,10 +1018,7 @@ impl ResidentDynamics {
                 self.staging.unmap();
                 let invalid = u32::from_le_bytes(bytes[16..20].try_into().unwrap());
                 if invalid != 0 {
-                    return Err(Error::Execution(
-                        "LF-middle constraint projection did not converge; restore checkpoint"
-                            .into(),
-                    ));
+                    return Err(lf_middle_status_error(invalid));
                 }
                 let values: &[f32] = bytemuck::cast_slice(&bytes[..16]);
                 if values.iter().any(|value| !value.is_finite()) {
@@ -1061,9 +1074,7 @@ impl ResidentDynamics {
             self.staging.unmap();
             let invalid = u32::from_le_bytes(bytes[n * 48 + 48..n * 48 + 52].try_into().unwrap());
             if invalid != 0 {
-                return Err(Error::Execution(
-                    "LF-middle constraint projection did not converge; restore checkpoint".into(),
-                ));
+                return Err(lf_middle_status_error(invalid));
             }
             let floats = bytemuck::cast_slice::<u8, f32>(&bytes[..n * 48 + 48]);
             if floats.iter().any(|x| !x.is_finite()) {
