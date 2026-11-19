@@ -791,7 +791,10 @@ impl SystemBuilder {
 
         let (component_count, component_by_residue) =
             molecular_components(kept.len(), &bonds, &atoms);
-        order_molecular_components(&mut atoms, &mut residues, &mut bonds, &component_by_residue);
+        let atom_remap =
+            order_molecular_components(&mut atoms, &mut residues, &mut bonds, &component_by_residue);
+        // The small molecules' terms were assigned with the old atom indices.
+        explicit.remap(&atom_remap);
         let (bonds, angles, dihedrals, exclusions) =
             enumerate_parameters(&atoms, &bonds, &self.parameters, &explicit)?;
         let atom_count = atoms.len();
@@ -2371,13 +2374,14 @@ fn molecular_components(
 /// terminal-cap residues with the carbohydrate chain, so normalize the
 /// internal ordering after connectivity has been resolved. All atom-indexed
 /// data is remapped together; coordinates and molecular connectivity remain
-/// unchanged.
+/// unchanged. Returns the new index of every old atom index, for data kept
+/// elsewhere (the small molecules' explicit terms).
 fn order_molecular_components(
     atoms: &mut Vec<Atom>,
     residues: &mut Vec<Residue>,
     bonds: &mut Vec<[usize; 2]>,
     component_by_residue: &[usize],
-) {
+) -> Vec<usize> {
     let mut residue_order = (0..residues.len()).collect::<Vec<_>>();
     residue_order.sort_by_key(|&residue| (component_by_residue[residue], residue));
 
@@ -2418,6 +2422,7 @@ fn order_molecular_components(
     bonds.dedup();
     *atoms = grouped_atoms;
     *residues = grouped_residues;
+    atom_remap
 }
 
 type Enumerated = (Vec<Bond>, Vec<Angle>, Vec<Dihedral>, Vec<BTreeSet<usize>>);
