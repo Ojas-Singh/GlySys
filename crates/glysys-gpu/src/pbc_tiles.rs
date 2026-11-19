@@ -24,8 +24,8 @@ pub(crate) const RESORT_STEPS: u32 = 64;
 pub(crate) const STAGES: u64 = 4;
 const BLOCK: u32 = 32;
 const WIDE: u32 = 32_768;
-/// Bytes of `TileConfig`: twelve vec4 and the two Ewald polynomials.
-const UNIFORM_BYTES: u64 = 320;
+/// Bytes of `TileConfig`: thirteen vec4 and the two Ewald polynomials.
+const UNIFORM_BYTES: u64 = 336;
 
 /// Entry points with the global bindings each one statically uses. Automatic
 /// pipeline layouts are derived from the shader, so a bind group must supply
@@ -44,10 +44,10 @@ pub(crate) const KERNELS: [(&str, &[u32]); 17] = [
     ("tile_build", &[0, 3, 5, 6]),
     ("far_exclusions", &[0, 3, 5, 6]),
     ("finish_rebuild", &[0, 2, 5]),
-    ("nb_tiles", &[0, 1, 2, 3, 6, 7, 12, 13]),
-    ("nb_half", &[0, 1, 2, 3, 6, 7, 12, 13]),
+    ("nb_tiles", &[0, 1, 2, 3, 6, 7, 12, 13, 14]),
+    ("nb_half", &[0, 1, 2, 3, 6, 7, 12, 13, 14]),
     ("bonded_terms", &[0, 1, 2, 3, 7, 9, 10]),
-    ("finalize_forces", &[0, 2, 7, 8, 12]),
+    ("finalize_forces", &[0, 2, 6, 7, 8, 12, 13, 14]),
 ];
 
 /// Pipelines in creation order. Variants of one entry point differ only in
@@ -157,7 +157,7 @@ impl TileKernel {
     /// Kernels that build or read the half pair list differently from the
     /// full one.
     fn has_list_kind(self) -> bool {
-        matches!(self, Self::TileBuild | Self::Finalize)
+        matches!(self, Self::BlockBounds | Self::TileBuild | Self::Finalize)
     }
 
     /// Indirect argument slot for list-rebuild stages, written on the device
@@ -470,11 +470,21 @@ pub(crate) struct WorkLayout {
     pub tile_masks: u32,
     pub reference: u32,
     pub counters: u32,
+    /// Half list: tile slots recorded per atom, and the slots.
+    pub slot_counts: u32,
+    pub slots: u32,
     pub words: u64,
 }
 
 impl WorkLayout {
-    fn new(n: u32, blocks: u32, buckets: u32, scan_groups: u32, capacity: u32) -> Option<Self> {
+    fn new(
+        n: u32,
+        blocks: u32,
+        buckets: u32,
+        scan_groups: u32,
+        capacity: u32,
+        slots_per_atom: u32,
+    ) -> Option<Self> {
         let mut cursor = 0u64;
         let mut take = |words: u64| -> Option<u32> {
             let at = u32::try_from(cursor).ok()?;
@@ -491,6 +501,8 @@ impl WorkLayout {
         let tile_masks = take(u64::from(capacity) * u64::from(BLOCK))?;
         let reference = take(3 * u64::from(n))?;
         let counters = take(4)?;
+        let slot_counts = take(u64::from(n))?;
+        let slots = take(u64::from(n) * u64::from(slots_per_atom))?;
         u32::try_from(cursor).ok()?;
         Some(Self {
             order,
@@ -503,6 +515,8 @@ impl WorkLayout {
             tile_masks,
             reference,
             counters,
+            slot_counts,
+            slots,
             words: cursor,
         })
     }
@@ -519,11 +533,15 @@ pub(crate) struct TileSizing {
     /// Tiles reserved per block (the diagonal tile included).
     pub stride: u32,
     pub capacity: u32,
+    /// Half list: tile slots one atom may hold (0 for the full list).
+    pub slots_per_atom: u32,
+    /// Workgroups sharing one block's tiles in the half-list pair kernel.
+    pub pair_splits: u32,
     pub layout: WorkLayout,
 }
 
 impl TileSizing {
-    pub fn new(n: u32, box_xyz: [f64; 3], list_radius: f64) -> Result<Self, Error> {
+    pub fn new(n: u32, box_xyz: [f64; 3], list_radius: f64, list: PairList) -> Result<Self, Error> {
         let blocks = n.div_ceil(BLOCK).max(1);
         let longest = box_xyz.iter().copied().fold(0.0f64, f64::max);
         let bits =
@@ -549,8 +567,12 @@ impl TileSizing {
             .ok()
             .filter(|tiles| *tiles <= u32::MAX / (2 * BLOCK))
             .ok_or(Error::Capacity)?;
-        let layout =
-            WorkLayout::new(n, blocks, buckets, scan_groups, capacity).ok_or(Error::Capacity)?;
+        // A half list holds an atom once for every lower block whose box it
+        // is near, and once in its own diagonal tile: about half as many
+        // times as a block has tiles, which this bounds with room to spare.
+        let slots_per_atom = if list.half { stride } else { 0 };
+        let layout = WorkLayout::new(n, blocks, buckets, scan_groups, capacity, slots_per_atom)
+            .ok_or(Error::Capacity)?;
         Ok(Self {
             n,
             blocks,
@@ -559,6 +581,8 @@ impl TileSizing {
             scan_groups,
             stride,
             capacity,
+            slots_per_atom,
+            pair_splits: list.splits(blocks),
             layout,
         })
     }
@@ -573,9 +597,20 @@ impl TileSizing {
     }
 
     /// Fixed-point words: bonded gradients (6 per atom), nine energies (2
-    /// each), then the half list's pair gradients (6 per atom).
+    /// each).
     pub fn accumulator_words(&self) -> u64 {
-        6 * u64::from(self.n) + 2 * 9 + 6 * u64::from(self.n)
+        6 * u64::from(self.n) + 2 * 9
+    }
+
+    /// Elements of `slot_grad`: one per tile slot, then one per block atom
+    /// and workgroup sharing its block; a placeholder for the full list.
+    pub fn slot_grad_elements(&self) -> u64 {
+        let tile_slots = if self.slots_per_atom == 0 {
+            0
+        } else {
+            u64::from(self.capacity)
+        };
+        (32 * (tile_slots + u64::from(self.blocks) * u64::from(self.pair_splits))).max(1)
     }
 }
 
@@ -609,9 +644,6 @@ const MAX_PAIR_SPLITS: u32 = 8;
 
 impl PairList {
     pub fn splits(self, blocks: u32) -> u32 {
-        if !self.half {
-            return 1;
-        }
         let automatic = PAIR_WORKGROUP_TARGET.div_ceil(blocks.max(1));
         let chosen = if self.splits == 0 {
             automatic
@@ -633,6 +665,7 @@ pub(crate) struct TileEngine {
     pub acc: wgpu::Buffer,
     _terms: wgpu::Buffer,
     pub pair_grad: wgpu::Buffer,
+    _slot_grad: wgpu::Buffer,
     pipelines: Vec<wgpu::ComputePipeline>,
     bind_groups: Vec<wgpu::BindGroup>,
     cutoff: f32,
@@ -680,6 +713,7 @@ impl TileEngine {
             + 16 * packing.terms.len().max(1) as u64
             + 12 * STAGES
             + UNIFORM_BYTES
+            + 16 * sizing.slot_grad_elements()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -694,7 +728,6 @@ impl TileEngine {
         list_radius: f32,
         status_word: u32,
         rebuild_word: u32,
-        list: PairList,
     ) -> Self {
         use wgpu::util::DeviceExt;
         let storage = wgpu::BufferUsages::STORAGE;
@@ -730,6 +763,12 @@ impl TileEngine {
         let pair_grad = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("pbc tiles pair gradients"),
             size: 16 * u64::from(sizing.n),
+            usage: storage,
+            mapped_at_creation: false,
+        });
+        let slot_grad = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pbc tiles slot gradients"),
+            size: 16 * sizing.slot_grad_elements(),
             usage: storage,
             mapped_at_creation: false,
         });
@@ -782,7 +821,8 @@ impl TileEngine {
                 11 => args.as_entire_binding(),
                 12 => pair_grad.as_entire_binding(),
                 13 => work.as_entire_binding(),
-                _ => unreachable!("pbc_tiles.wgsl declares bindings 0..=13"),
+                14 => slot_grad.as_entire_binding(),
+                _ => unreachable!("pbc_tiles.wgsl declares bindings 0..=14"),
             }
         };
         let mut pipelines = Vec::with_capacity(TileKernel::ALL.len());
@@ -792,7 +832,7 @@ impl TileEngine {
             if ewald.is_some() && kernel.has_electrostatics() {
                 constants.push(("PME", 1.0));
             }
-            if list.half && kernel.has_list_kind() {
+            if sizing.slots_per_atom > 0 && kernel.has_list_kind() {
                 constants.push(("HALF_LIST", 1.0));
             }
             let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -844,6 +884,7 @@ impl TileEngine {
             acc,
             _terms: terms,
             pair_grad,
+            _slot_grad: slot_grad,
             pipelines,
             bind_groups,
             cutoff: electro[1],
@@ -851,8 +892,8 @@ impl TileEngine {
             crf: electro[3],
             list_radius,
             skin_margin: 0.0,
-            half_list: list.half,
-            pair_splits: list.splits(sizing.blocks),
+            half_list: sizing.slots_per_atom > 0,
+            pair_splits: sizing.pair_splits,
             ewald,
             corrections: [
                 packing.corrections,
@@ -894,10 +935,10 @@ impl TileEngine {
         match kernel {
             TileKernel::CheckRebuild | TileKernel::Finalize => self.sizing.n.div_ceil(128).max(1),
             TileKernel::PrepareArgs => 1,
-            TileKernel::PairForces | TileKernel::PairEnergy => self.sizing.blocks,
-            TileKernel::PairHalfForces | TileKernel::PairHalfEnergy => {
-                self.sizing.blocks * self.pair_splits
-            }
+            TileKernel::PairForces
+            | TileKernel::PairEnergy
+            | TileKernel::PairHalfForces
+            | TileKernel::PairHalfEnergy => self.sizing.blocks * self.pair_splits,
             TileKernel::BondedDynamicsForces | TileKernel::BondedDynamicsEnergy => {
                 self.terms(false).div_ceil(64).max(1)
             }
@@ -998,9 +1039,18 @@ impl TileEngine {
             words[45] = self.corrections[1];
             words[46] = self.corrections[2];
             for (slot, value) in ewald.force.iter().chain(&ewald.energy).enumerate() {
-                words[48 + slot] = value.to_bits();
+                words[52 + slot] = value.to_bits();
             }
         }
+        // Half list: slot records and the block-atom parts of `slot_grad`.
+        words[48] = l.slot_counts;
+        words[49] = l.slots;
+        words[50] = s.slots_per_atom;
+        words[51] = if s.slots_per_atom == 0 {
+            0
+        } else {
+            32 * s.capacity
+        };
         queue.write_buffer(&self.uniform, 0, bytemuck::cast_slice(&words));
         if resort {
             self.resort_pending
@@ -1051,14 +1101,39 @@ mod tests {
 
     #[test]
     fn sizing_fits_dense_water_and_tiny_boxes() {
-        let water = TileSizing::new(12_132, [49.4, 49.4, 49.4], 10.5).unwrap();
+        let half = PairList {
+            half: true,
+            splits: 0,
+        };
+        let water = TileSizing::new(12_132, [49.4, 49.4, 49.4], 10.5, half).unwrap();
         assert_eq!(water.blocks, 380);
         assert!(water.stride >= 80, "stride {}", water.stride);
         assert_eq!(water.capacity, water.stride * water.blocks);
         assert!(water.buckets >= 16 * 16 * 16);
-        let tiny = TileSizing::new(5, [20.0, 20.0, 20.0], 6.0).unwrap();
+        // 1024 workgroups at least: three per block.
+        assert_eq!(water.pair_splits, 3);
+        assert_eq!(water.slots_per_atom, water.stride);
+        assert_eq!(
+            water.slot_grad_elements(),
+            32 * u64::from(water.capacity + 3 * water.blocks)
+        );
+        let full = TileSizing::new(
+            12_132,
+            [49.4, 49.4, 49.4],
+            10.5,
+            PairList {
+                half: false,
+                splits: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!((full.pair_splits, full.slots_per_atom), (3, 0));
+        assert_eq!(full.slot_grad_elements(), 32 * 3 * 380);
+        assert!(full.layout.words < water.layout.words);
+        let tiny = TileSizing::new(5, [20.0, 20.0, 20.0], 6.0, half).unwrap();
         assert_eq!(tiny.blocks, 1);
         assert!(tiny.capacity >= 2);
+        assert_eq!(tiny.pair_splits, 8);
     }
 
     #[test]

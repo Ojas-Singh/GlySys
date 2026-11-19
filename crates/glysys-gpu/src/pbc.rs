@@ -96,11 +96,13 @@ pub struct PbcPacking {
     /// Size the tile lists for this many times the present density. A
     /// barostat that compresses the box needs the room.
     pub tile_density_headroom: f64,
-    /// Evaluate every pair from both of its blocks (the full tile list)
-    /// instead of once (the half list, the default). For comparisons.
-    pub full_pair_list: bool,
-    /// Workgroups per block of the half-list pair kernel; 0 chooses from the
-    /// system size. For tuning.
+    /// Evaluate each pair once (the half tile list) instead of from both of
+    /// its blocks (the full list, the default). The half list halves the pair
+    /// work but adds the tile atoms' gradients up in a separate pass; on the
+    /// GB10 that costs more than it saves for 7,700 to 24,000 atoms.
+    pub half_pair_list: bool,
+    /// Workgroups that share one block's tiles in the pair kernel; 0 chooses
+    /// from the system size. For tuning.
     pub pair_list_splits: u32,
 }
 
@@ -374,7 +376,7 @@ impl PbcPacking {
             cutoff,
             box_angstrom: b,
             tile_density_headroom: 1.0,
-            full_pair_list: false,
+            half_pair_list: false,
             pair_list_splits: 0,
         })
     }
@@ -578,6 +580,8 @@ pub struct ResidentPbc {
     rigid_terms_skipped: std::sync::atomic::AtomicBool,
     box_xyz: std::sync::Mutex<[f32; 3]>,
     gpu_stage_timings_ms: std::sync::Mutex<BTreeMap<String, f64>>,
+    /// Device time of each stage in each profiled step, microseconds.
+    gpu_stage_samples_us: std::sync::Mutex<BTreeMap<String, Vec<f64>>>,
     dt_ps: f32,
     params: Vec<[f32; 4]>,
     srange_image: Vec<u32>,
@@ -846,8 +850,15 @@ impl ResidentPbc {
             let tile_packing =
                 TilePacking::new(packing, ewald.map(|ewald| ewald.alpha_per_angstrom))?;
             let shrink = packing.tile_density_headroom.max(1.0).cbrt();
-            let sizing =
-                TileSizing::new(n, packing.box_angstrom.map(|b| b / shrink), packing.limit)?;
+            let sizing = TileSizing::new(
+                n,
+                packing.box_angstrom.map(|b| b / shrink),
+                packing.limit,
+                crate::pbc_tiles::PairList {
+                    half: packing.half_pair_list,
+                    splits: packing.pair_list_splits,
+                },
+            )?;
             if n > 4_000_000 {
                 return Err(Error::Capacity);
             }
@@ -1177,10 +1188,6 @@ impl ResidentPbc {
                 packing.limit as f32,
                 status_word,
                 status_word + 1,
-                crate::pbc_tiles::PairList {
-                    half: !packing.full_pair_list,
-                    splits: packing.pair_list_splits,
-                },
             )
         });
         let mesh = match (&tiles, mesh_sizing, ewald) {
@@ -1255,6 +1262,7 @@ impl ResidentPbc {
             rigid_terms_skipped: std::sync::atomic::AtomicBool::new(false),
             box_xyz: std::sync::Mutex::new(packing.box_angstrom.map(|v| v as f32)),
             gpu_stage_timings_ms: std::sync::Mutex::new(BTreeMap::new()),
+            gpu_stage_samples_us: std::sync::Mutex::new(BTreeMap::new()),
             dt_ps: f64::NAN as f32,
             params: packing.params.clone(),
             srange_image,
@@ -1824,6 +1832,17 @@ impl ResidentPbc {
             .unwrap_or_default()
     }
 
+    /// Device time of every stage in every profiled step since the last
+    /// call, in microseconds (one value per step; a stage absent from a
+    /// step counts zero). On a shared adapter another process's work lands
+    /// in a few steps, so the median over steps is the robust figure.
+    pub fn take_gpu_stage_samples_us(&self) -> BTreeMap<String, Vec<f64>> {
+        self.gpu_stage_samples_us
+            .lock()
+            .map(|mut samples| std::mem::take(&mut *samples))
+            .unwrap_or_default()
+    }
+
     /// Submit a dynamics advance in bounded packets. Up to two packets are in
     /// flight so command encoding overlaps device execution; only the final
     /// step of the advance publishes energies for the observers.
@@ -1915,6 +1934,7 @@ impl ResidentPbc {
                 label: Some("GlySys profiled explicit dynamics"),
             });
         let mut stages = Vec::with_capacity(jobs);
+        let mut step_of_stage = Vec::with_capacity(jobs);
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("GlySys profiled PBC dynamics"),
@@ -1922,11 +1942,12 @@ impl ResidentPbc {
             });
             pass.write_timestamp(&query_set, 0);
             let mut query_index = 1u32;
-            for expanded in plans {
+            for (step, expanded) in plans.iter().enumerate() {
                 for &(pipeline, groups) in expanded {
                     self.encode_job(&mut pass, pipeline, groups);
                     pass.write_timestamp(&query_set, query_index);
                     stages.push((self.stage_name(pipeline), query_index - 1, query_index));
+                    step_of_stage.push(step);
                     query_index += 1;
                 }
             }
@@ -1953,13 +1974,22 @@ impl ResidentPbc {
             .gpu_timestamp_period_ns()
             .ok_or_else(|| Error::Execution("GPU timestamp period is unavailable".into()))?;
         let mut elapsed_ms = BTreeMap::<String, f64>::new();
-        for (stage, begin, end) in stages {
+        let mut per_step = BTreeMap::<String, Vec<f64>>::new();
+        for ((stage, begin, end), step) in stages.into_iter().zip(step_of_stage) {
             let duration_ns =
                 values[end as usize].wrapping_sub(values[begin as usize]) as f64 * period_ns;
             *elapsed_ms.entry(stage.to_owned()).or_default() += duration_ns / 1_000_000.0;
+            per_step
+                .entry(stage.to_owned())
+                .or_insert_with(|| vec![0.0; plans.len()])[step] += duration_ns / 1000.0;
         }
         drop(mapped);
         readback.unmap();
+        if let Ok(mut samples) = self.gpu_stage_samples_us.lock() {
+            for (stage, values) in per_step {
+                samples.entry(stage).or_default().extend(values);
+            }
+        }
         let mut accumulated = self
             .gpu_stage_timings_ms
             .lock()
@@ -2339,6 +2369,22 @@ impl ResidentPbc {
     }
 
     /// Build cells, evaluate nonbonded energy/forces, reduce totals.
+    /// Evaluate the forces of the resident coordinates `count` times without
+    /// moving them, in the packets dynamics uses: a timing aid, for the
+    /// device-stage profile of the force kernels alone. The list is rebuilt
+    /// only if the coordinates were uploaded since the last evaluation.
+    pub async fn repeat_force_evaluations(&self, count: usize) -> Result<(), Error> {
+        let n = workgroups(self.n);
+        crate::push_error_scope(&self.device, wgpu::ErrorFilter::Validation);
+        let result = self
+            .dispatch_dynamics_bounded(&[(0, n), (2, self.eval_dispatch_groups()), (4, n)], count)
+            .await;
+        if let Some(e) = crate::pop_error_scope(&self.device).await {
+            return Err(Error::Execution(e.to_string()));
+        }
+        result
+    }
+
     pub async fn energy_and_forces(&self, gradients: bool) -> Result<EnergyResult, Error> {
         // The resident dynamics loop keeps gradients enabled, but score-only
         // callers must be able to omit the gradient/adjoint work without

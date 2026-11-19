@@ -1435,7 +1435,6 @@ fn nonbonded_kernels_agree_on_a_protein_with_disulfide_bonds() {
         let cutoff = 9.0;
         let skin = 1.5;
         let coordinates = minimized_coords(&system);
-        let packing = PbcPacking::new(&system, cutoff, skin).unwrap();
         let backend = NonbondedElectrostatics::ReactionField {
             cutoff_angstrom: cutoff,
             solvent_dielectric: 78.5,
@@ -1445,27 +1444,55 @@ fn nonbonded_kernels_agree_on_a_protein_with_disulfide_bonds() {
         let cell = [box_vec[0] as f32, box_vec[1] as f32, box_vec[2] as f32];
         let context = GpuContext::new(GpuContextOptions::default()).await.unwrap();
         let mut results = Vec::new();
-        for kernel in [PbcKernel::Tiles, PbcKernel::Csr, PbcKernel::FixedRows] {
+        // The tiled kernel with the full and the half pair list, each with
+        // one and with several workgroups per block, against the other two.
+        let tiled = |half: bool, splits: u32| {
+            let mut packing = PbcPacking::new(&system, cutoff, skin).unwrap();
+            packing.half_pair_list = half;
+            packing.pair_list_splits = splits;
+            (
+                PbcKernel::Tiles,
+                packing,
+                format!("tiles half {half} splits {splits}"),
+            )
+        };
+        for (kernel, packing, label) in [
+            tiled(false, 0),
+            tiled(false, 1),
+            tiled(false, 5),
+            tiled(true, 1),
+            tiled(true, 4),
+            (
+                PbcKernel::Csr,
+                PbcPacking::new(&system, cutoff, skin).unwrap(),
+                "Csr".to_string(),
+            ),
+            (
+                PbcKernel::FixedRows,
+                PbcPacking::new(&system, cutoff, skin).unwrap(),
+                "FixedRows".to_string(),
+            ),
+        ] {
             let gpu =
                 ResidentPbc::with_context_kernel(&context, &packing, &backend, max_pairs, kernel)
                     .await
                     .unwrap();
             gpu.set_coordinates(&coordinates, cell, true);
             let result = gpu.energy_and_forces(true).await.unwrap();
-            assert!(!result.neighbor_overflow, "{kernel:?}");
-            results.push((kernel, result));
+            assert!(!result.neighbor_overflow, "{label}");
+            results.push((label, result));
         }
         let (_, tiles) = &results[0];
         let tile_forces = tiles.gradients.as_ref().unwrap();
         for (kernel, other) in &results[1..] {
             assert!(
                 (tiles.lj - other.lj).abs() < 0.05,
-                "Lennard-Jones energy: tiles {} against {kernel:?} {}",
+                "Lennard-Jones energy: tiles {} against {kernel} {}",
                 tiles.lj,
                 other.lj
             );
-            assert!((tiles.rf - other.rf).abs() < 0.05, "{kernel:?}");
-            assert_eq!(tiles.evaluated_pairs, other.evaluated_pairs, "{kernel:?}");
+            assert!((tiles.rf - other.rf).abs() < 0.05, "{kernel}");
+            assert_eq!(tiles.evaluated_pairs, other.evaluated_pairs, "{kernel}");
             let worst = tile_forces
                 .iter()
                 .zip(other.gradients.as_ref().unwrap())
@@ -1473,7 +1500,7 @@ fn nonbonded_kernels_agree_on_a_protein_with_disulfide_bonds() {
                 .fold(0f32, f32::max);
             assert!(
                 worst < 0.05,
-                "largest force difference against {kernel:?}: {worst}"
+                "largest force difference against {kernel}: {worst}"
             );
         }
         // and the sulfurs feel no Lennard-Jones wall

@@ -11,11 +11,12 @@
 //! Two list kinds. The half list (`HALF_LIST`, `nb_half`, the default) lists
 //! for block I only the atoms of blocks J > I, and in the diagonal tile only
 //! the pairs whose second atom comes later in the block, so every pair is
-//! evaluated once: the forces on the tile atoms are summed over the block
-//! atoms in workgroup memory and added to fixed-point accumulators with
-//! integer atomics. The full list (`nb_tiles`) lists every other block's atoms
-//! and evaluates each pair from both of its blocks, so a block writes its own
-//! pair gradients without atomics, for twice the pair work.
+//! evaluated once: the gradient of a tile atom is summed over the block atoms
+//! in workgroup memory and stored for its tile slot, and the finalize pass
+//! adds up the slots an atom occupies, which the rebuild records per atom.
+//! The full list (`nb_tiles`) lists every other block's atoms and evaluates
+//! each pair from both of its blocks, so a block writes its own pair
+//! gradients directly, for twice the pair work.
 //!
 //! Electrostatics are reaction field or, with `PME`, the direct-space part of
 //! particle-mesh Ewald: regular pairs use `qq erfc(alpha r)/r` and every
@@ -47,6 +48,7 @@ struct TileConfig {
   offsets: vec4<u32>,   // `terms` offsets: bonds, angles, torsions; exceptions offset in `atoms`
   ewald: vec4<f32>,     // 2 / cutoff^2, Ewald coefficient, spare, spare
   ewald_terms: vec4<u32>, // excluded-pair corrections: all, without rigid water; `terms` offset; spare
+  half: vec4<u32>,      // half list: `work` offsets of slot counts and slots per atom; slots per atom; `slot_grad` offset of block-atom parts
   // Degree-15 polynomials in u = 2 r^2 / cutoff^2 - 1 (monomial coefficients,
   // fitted on the host): alpha^3 P_F and alpha P_V of the Ewald pair term.
   ewald_force: array<vec4<f32>, 4>,
@@ -79,6 +81,10 @@ struct Special { other: u32, scee: f32, scnb: f32, spare: u32 }
 // The same `work` buffer viewed without atomics for kernels that only read
 // it. Atomic loads of shared words would serialize across workgroups.
 @group(0) @binding(13) var<storage, read> work_ro: array<u32>;
+// Half list: the gradient of the atom in each tile slot (index 32 tile +
+// slot), then the block atoms' gradients from the second and later of the
+// workgroups that share a block's tiles (index (S block + w) 32 + lane).
+@group(0) @binding(14) var<storage, read_write> slot_grad: array<vec4<f32>>;
 
 override COMPUTE_ENERGY: bool = false;
 override INCLUDE_CONSTRAINED: bool = true;
@@ -176,44 +182,22 @@ fn add_gradient(atom: u32, g: vec3<f32>) {
 // 4 intermolecular pair virial, 5 bonds, 6 angles, 7 proper, 8 improper.
 fn energy_word(slot: u32) -> u32 { return 6u * n_atoms() + 2u * slot; }
 
-// Pair gradients that the half list adds to an atom from a workgroup other
-// than the one that stores its `pair_grad`: two signed 32-bit words per
-// component, a coarse one with scale 2^8 and the remainder with scale 2^30.
-// Each addition is a plain atomicAdd whose result is not used (no carry to
-// propagate), and integer addition is associative, so the sums do not depend
-// on scheduling. The remainder is below 2^21 in magnitude, so a word holds
-// 1024 additions; an atom takes one per tile it is listed in. Components of
-// 2^22 kcal/mol/A or more are refused as non-finite.
-const JACC_COARSE: f32 = 256.0;
-const JACC_FINE: f32 = 1073741824.0;
+// Half list: the tile slots that hold an atom. The rebuild appends each slot
+// with an atomic counter, so their order is not fixed; the finalize pass sums
+// them in fixed point, whose sum does not depend on the order: a coarse word
+// with scale 2^8 and the remainder with scale 2^30 per component (below 2^21
+// each, so a word holds the slots of any atom). Gradients of 2^22 kcal/mol/A
+// or more are refused as non-finite.
+fn slot_count_idx(atom: u32) -> u32 { return tc.half.x + atom; }
+fn slot_idx(atom: u32, k: u32) -> u32 { return tc.half.y + tc.half.z * atom + k; }
 
-fn jacc_word(atom: u32) -> u32 { return 6u * n_atoms() + 18u + 6u * atom; }
-
-fn jacc_add(atom: u32, g: vec3<f32>) {
-  if (!all(abs(g) < vec3<f32>(4194304.0))) {
-    atomicStore(&aux[tc.work3.z], STATUS_NONFINITE);
-    return;
+fn record_slot(atom: u32, slot: u32) {
+  let k = atomicAdd(&work[slot_count_idx(atom)], 1u);
+  if (k < tc.half.z) {
+    atomicStore(&work[slot_idx(atom, k)], slot);
+  } else {
+    atomicStore(&work[counter_idx(1u)], 1u);
   }
-  let coarse = round(g * JACC_COARSE);
-  // Exact: `coarse / 256` is within 1/512 of `g`, and the scalings are powers
-  // of two.
-  let fine = vec3<i32>(round((g - coarse / JACC_COARSE) * JACC_FINE));
-  let c = vec3<i32>(coarse);
-  let word = jacc_word(atom);
-  if (c.x != 0) { atomicAdd(&acc[word], bitcast<u32>(c.x)); }
-  if (fine.x != 0) { atomicAdd(&acc[word + 1u], bitcast<u32>(fine.x)); }
-  if (c.y != 0) { atomicAdd(&acc[word + 2u], bitcast<u32>(c.y)); }
-  if (fine.y != 0) { atomicAdd(&acc[word + 3u], bitcast<u32>(fine.y)); }
-  if (c.z != 0) { atomicAdd(&acc[word + 4u], bitcast<u32>(c.z)); }
-  if (fine.z != 0) { atomicAdd(&acc[word + 5u], bitcast<u32>(fine.z)); }
-}
-
-fn jacc_component(word: u32) -> f32 {
-  let coarse = f32(bitcast<i32>(atomicLoad(&acc[word])));
-  let fine = f32(bitcast<i32>(atomicLoad(&acc[word + 1u])));
-  atomicStore(&acc[word], 0u);
-  atomicStore(&acc[word + 1u], 0u);
-  return coarse / JACC_COARSE + fine / JACC_FINE;
 }
 
 // ---------------------------------------------------------------------------
@@ -456,6 +440,7 @@ fn block_bounds(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocati
     atomicStore(&work[k + 2u], bits.z);
     cached = vec4<f32>(p, bitcast<f32>(atom));
     blocks[rank_idx(atom)] = vec4<f32>(bitcast<f32>(32u * block + lid), 0.0, 0.0, 0.0);
+    if (HALF_LIST) { atomicStore(&work[slot_count_idx(atom)], 0u); }
   }
   // Sorted copy of the rebuild positions (w = atom index bits, all-ones for
   // padding) so tile building reads candidate blocks contiguously and
@@ -648,6 +633,7 @@ fn tile_build(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation
       let tile = start + 1u + index / 32u;
       let slot = index % 32u;
       atomicStore(&work[tile_atom_idx(tile, slot)], partner);
+      if (HALF_LIST) { record_slot(partner, 32u * tile + slot); }
       clear_window_exclusions(partner, tile, slot);
     }
     total += added;
@@ -667,7 +653,10 @@ fn tile_build(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation
     atomicStore(&work[tile_atom_idx(start + 1u + slot / 32u, slot % 32u)], U32MAX);
   }
   // Diagonal tile: the block's own atoms, without i == j or exclusions.
-  if (lid < 32u) { atomicStore(&work[tile_atom_idx(start, lid)], tb_block_atom[lid]); }
+  if (lid < 32u) {
+    atomicStore(&work[tile_atom_idx(start, lid)], tb_block_atom[lid]);
+    if (HALF_LIST && tb_block_atom[lid] != U32MAX) { record_slot(tb_block_atom[lid], 32u * start + lid); }
+  }
   let row = lane;
   let row_atom = tb_block_atom[row];
   for (var t = half; t < tiles; t += 2u) {
@@ -741,7 +730,13 @@ var<workgroup> pair_red2: array<vec4<f32>, 128>;
 
 @compute @workgroup_size(128)
 fn nb_tiles(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
-  let block = wide_index(group);
+  // `tc.grid.z` workgroups may share a block's tiles (tile t goes to
+  // workgroup t mod the count): the first stores the block atoms' gradients
+  // in `pair_grad`, the others for their lanes in `slot_grad`.
+  let splits = max(tc.grid.z, 1u);
+  let index = wide_index(group);
+  let block = index / splits;
+  let split = index - block * splits;
   if (block >= n_blocks()) { return; }
   if (lid == 0u) {
     tile_range = vec2<u32>(work_ro[tc.work2.y + 2u * block], work_ro[tc.work2.y + 2u * block + 1u]);
@@ -774,9 +769,11 @@ fn nb_tiles(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_i
   var virial = 0.0;
   var pair_virial = 0.0;
   var evaluated = 0.0;
-  let rounds = (range.y + 3u) / 4u;
+  let stride = 4u * splits;
+  var rounds = 0u;
+  if (range.y > split) { rounds = (range.y - split + stride - 1u) / stride; }
   for (var round = 0u; round < rounds; round++) {
-    let t = 4u * round + quarter;
+    let t = split + splits * (4u * round + quarter);
     var mask = 0u;
     var jp = vec4<f32>(0.0);
     var jq = vec4<f32>(0.0);
@@ -840,7 +837,11 @@ fn nb_tiles(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_i
     let total = ((pair_red[lane] + pair_red[lane + 32u]) + pair_red[lane + 64u]) + pair_red[lane + 96u];
     if (valid) {
       if (!all(abs(total.xyz) < vec3<f32>(1e18))) { atomicStore(&aux[tc.work3.z], STATUS_NONFINITE); }
-      pair_grad[atom] = vec4<f32>(total.xyz, 0.0);
+      if (split == 0u) {
+        pair_grad[atom] = vec4<f32>(total.xyz, 0.0);
+      } else {
+        slot_grad[tc.half.w + 32u * (splits * block + split) + lane] = vec4<f32>(total.xyz, 0.0);
+      }
     }
     if (COMPUTE_ENERGY) {
       pair_red[lane] = vec4<f32>(0.0, 0.0, 0.0, total.w);
@@ -876,10 +877,11 @@ fn nb_tiles(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_i
 // magnitude of each pair in workgroup memory; then every lane holds a tile
 // atom and walks the 32 block atoms, summing the tile atom's gradient from
 // the stored magnitudes and the same separation vectors, so the two sides of
-// a pair are equal and opposite to the last bit. Tile atoms' gradients go to
-// the fixed-point accumulators (`jacc_add`); a block atom's gradient is
-// stored in `pair_grad` by the first workgroup of its block and added to the
-// accumulators by the others.
+// a pair are equal and opposite to the last bit. A tile atom's gradient is
+// stored for its tile slot; a block atom's gradient is stored in `pair_grad`
+// by the first workgroup of its block and for its lane by each of the
+// others. Every store writes an element no other invocation writes, and the
+// finalize pass adds the parts up.
 
 var<workgroup> half_pos: array<vec4<f32>, 64>;
 var<workgroup> half_par: array<vec4<f32>, 64>;
@@ -1000,8 +1002,9 @@ fn nb_half(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_in
       if (per_pair) { d = min_image(d); }
       gj -= half_force[forces + 33u * r + lane] * d;
     }
-    let tile_atom = half_atom[lid];
-    if (tile_atom != U32MAX && any(gj != vec3<f32>(0.0))) { jacc_add(tile_atom, gj); }
+    if (half_atom[lid] != U32MAX && t < range.y) {
+      slot_grad[32u * (range.x + t) + lane] = vec4<f32>(gj, 0.0);
+    }
     workgroupBarrier();
   }
   // The block atoms' gradients, the two halves in a fixed order. Every lane
@@ -1015,8 +1018,8 @@ fn nb_half(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_in
       if (!all(abs(total.xyz) < vec3<f32>(1e18))) { atomicStore(&aux[tc.work3.z], STATUS_NONFINITE); }
       if (split == 0u) {
         pair_grad[atom] = vec4<f32>(total.xyz, 0.0);
-      } else if (any(total.xyz != vec3<f32>(0.0))) {
-        jacc_add(atom, total.xyz);
+      } else {
+        slot_grad[tc.half.w + 32u * (splits * block + split) + lane] = vec4<f32>(total.xyz, 0.0);
       }
     }
   }
@@ -1204,9 +1207,33 @@ fn finalize_forces(@builtin(global_invocation_id) id: vec3<u32>) {
   if (i >= n) { return; }
   var g = pair_grad[i].xyz
     + vec3<f32>(acc_read(6u * i), acc_read(6u * i + 2u), acc_read(6u * i + 4u));
+  // The block-atom parts of the other workgroups of the atom's block, in
+  // workgroup order.
+  let splits = max(tc.grid.z, 1u);
+  if (splits > 1u) {
+    let rank = rank_of(i);
+    for (var w = 1u; w < splits; w++) {
+      g += slot_grad[tc.half.w + 32u * (splits * (rank / 32u) + w) + rank % 32u].xyz;
+    }
+  }
   if (HALF_LIST) {
-    let word = jacc_word(i);
-    g += vec3<f32>(jacc_component(word), jacc_component(word + 2u), jacc_component(word + 4u));
+    // The tile slots that hold the atom, in fixed point (see `record_slot`).
+    var coarse = vec3<i32>(0);
+    var fine = vec3<i32>(0);
+    let slots = min(work_ro[slot_count_idx(i)], tc.half.z);
+    for (var k = 0u; k < slots; k++) {
+      let v = slot_grad[work_ro[slot_idx(i, k)]].xyz;
+      if (!all(abs(v) < vec3<f32>(4194304.0))) {
+        atomicStore(&aux[tc.work3.z], STATUS_NONFINITE);
+        continue;
+      }
+      let c = round(v * 256.0);
+      // Exact: `c / 256` is within 1/512 of `v`, and the scalings are powers
+      // of two.
+      coarse += vec3<i32>(c);
+      fine += vec3<i32>(round((v - c / 256.0) * 1073741824.0));
+    }
+    g += vec3<f32>(coarse) / 256.0 + vec3<f32>(fine) / 1073741824.0;
   }
   acc_clear(6u * i);
   acc_clear(6u * i + 2u);
