@@ -48,15 +48,31 @@ glysys-md resolve-mdp --mdp production.mdp --protocol-out resolved.protocol.json
 glysys-md verify-gromacs --input prepared
 ```
 
+The box is rectangular, `--padding` wider than the solute on every side, and
+filled with Amber's equilibrated TIP3P box (216 waters in 18.77 Å) tiled from
+one corner. Every distance is taken by the minimum image, across the faces of
+the box. A water is left out where its oxygen comes within 2.4 Å of a solute
+atom or one of its hydrogens within 1.6 Å. The tiling repeats every 18.77 Å,
+not every box length, so at each pair of opposite faces it meets its own
+periodic image out of register: of the waters that clash there (oxygens closer
+than 2.5 Å, a hydrogen closer than 1.6 Å to an atom of another water), the
+one in the most clashes is removed until none is left, and the seams are
+refilled with waters from shifted copies of the template that clash with
+nothing, up to the number of waters the tiling put clear of the solute, so
+the water starts at the template's density (0.976 g/mL), give or take the
+waters cut at the faces.
+
 `--salt` is the NaCl concentration of the bath the box stands for. The ion
 counts follow SLTCAP (Schmit et al., J. Chem. Theory Comput. 2018, 14, 1823):
 with N0 the ion pairs the water of the box holds at that concentration
-(55.34 mol/L of water) and Q the charge of the solute, the box gets
+(55.34 mol/L of water, counted from the waters left once the ions have taken
+the place of some) and Q the charge of the solute, the box gets
 sqrt(N0² + Q²/4) − Q/2 sodium and sqrt(N0² + Q²/4) + Q/2 chloride ions. A
 neutral solute gets N0 pairs, and `--salt 0` leaves only the neutralizing
 counter-ions. The ions replace waters chosen in a pseudo-random order set by
-`--seed`, at least 5 Å from the solute and from each other, so they start
-spread through the solvent.
+`--seed`, at least 5 Å from the solute and from each other by the minimum
+image, so they start spread through the solvent. The seed moves the ions only;
+the water is the same for every seed.
 
 `--cacl2` and `--mgcl2` add CaCl2 and MgCl2 (mol/L) on top of the NaCl: each
 Ca2+ or Mg2+ (Li/Merz 12-6 compromise set for TIP3P) comes with two Cl-, the
