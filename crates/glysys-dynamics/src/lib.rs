@@ -394,8 +394,7 @@ impl SimulationProtocol {
     /// integrator and time step, so set the time step first.
     pub fn set_mass_repartitioning(&mut self, factor: f64, water: Option<bool>) {
         self.mass_repartition_factor = Some(factor);
-        self.mass_repartition_water =
-            water.unwrap_or_else(|| self.repartitions_water_by_default());
+        self.mass_repartition_water = water.unwrap_or_else(|| self.repartitions_water_by_default());
     }
 
     /// Return the execution stages without mutating the compatibility fields.

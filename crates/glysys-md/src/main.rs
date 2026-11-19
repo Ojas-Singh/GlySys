@@ -1155,10 +1155,7 @@ fn run_replicas(
                 scope.spawn(move || -> Result<()> {
                     let session =
                         pollster::block_on(ExecutionSession::new_simulation_with_context(
-                            system,
-                            protocol,
-                            options,
-                            context,
+                            system, protocol, options, context,
                         ))
                         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
                     // The masses the replica integrates (after any hydrogen
