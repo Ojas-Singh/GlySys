@@ -906,3 +906,294 @@ fn pdb_atom_field(name: &str) -> String {
         format!(" {name:<3}")
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pdb;
+
+    /// 4QKG cut to chain A 72-100, NAG A 302 and five waters, as the wwPDB
+    /// PDB-format file and mmCIF file of the entry give it.
+    const PDB: &str = include_str!("../tests/fixtures/mmcif/4qkg_cut.pdb");
+    const CIF: &str = include_str!("../tests/fixtures/mmcif/4qkg_cut.cif");
+
+    type AtomRow = (
+        String,
+        String,
+        i32,
+        Option<char>,
+        String,
+        String,
+        [i64; 3],
+        i64,
+        i64,
+    );
+
+    fn atom_rows(raw: &RawModel) -> Vec<(bool, AtomRow)> {
+        raw.residues
+            .iter()
+            .flat_map(|residue| {
+                residue.atoms.iter().map(|atom| {
+                    (
+                        residue.ter_after,
+                        (
+                            residue.reference.chain.clone(),
+                            residue.reference.name.clone(),
+                            residue.reference.number,
+                            residue.reference.insertion_code,
+                            atom.name.clone(),
+                            atom.element.clone(),
+                            [atom.position.x, atom.position.y, atom.position.z]
+                                .map(|value| (value * 1000.0).round() as i64),
+                            (atom.occupancy * 100.0).round() as i64,
+                            (atom.b_factor * 100.0).round() as i64,
+                        ),
+                    )
+                })
+            })
+            .collect()
+    }
+
+    /// Bonds between residues, by residue and atom name.
+    fn inter_residue_bonds(raw: &RawModel) -> Vec<((String, i32, String), (String, i32, String))> {
+        let by_serial = raw
+            .residues
+            .iter()
+            .flat_map(|residue| {
+                residue.atoms.iter().map(|atom| {
+                    (
+                        atom.serial,
+                        (
+                            residue.reference.chain.clone(),
+                            residue.reference.number,
+                            atom.name.clone(),
+                        ),
+                    )
+                })
+            })
+            .collect::<HashMap<_, _>>();
+        let mut bonds = raw
+            .conect
+            .iter()
+            .filter_map(|(a, b)| Some((by_serial.get(a)?.clone(), by_serial.get(b)?.clone())))
+            .filter(|(a, b)| (&a.0, a.1) != (&b.0, b.1))
+            .map(|(a, b)| if a <= b { (a, b) } else { (b, a) })
+            .collect::<Vec<_>>();
+        bonds.sort();
+        bonds
+    }
+
+    #[test]
+    fn mmcif_reads_as_the_pdb_file_of_the_same_entry() {
+        let pdb = pdb::read_model(PDB, 1, None, MmcifIdentifiers::Auth).unwrap();
+        let cif = pdb::read_model(CIF, 1, None, MmcifIdentifiers::Auth).unwrap();
+        assert_eq!(atom_rows(&pdb).len(), 260);
+        assert_eq!(atom_rows(&pdb), atom_rows(&cif));
+        assert_eq!(pdb.seqres, cif.seqres);
+        assert_eq!(pdb.seqres["A"].len(), 135);
+        assert_eq!(pdb.unobserved, cif.unobserved);
+        assert_eq!(pdb.unobserved.len(), 27);
+        assert_eq!(pdb.ssbonds, cif.ssbonds);
+        assert_eq!(pdb.modres, cif.modres);
+        let link = |raw: &RawModel| {
+            raw.links
+                .iter()
+                .map(|link| {
+                    (
+                        link.first.clone(),
+                        link.first_atom.clone(),
+                        link.second.clone(),
+                        link.second_atom.clone(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(link(&pdb), link(&cif));
+        assert_eq!(inter_residue_bonds(&pdb), inter_residue_bonds(&cif));
+        assert_eq!(pdb.cell, cif.cell);
+        assert_eq!(
+            pdb.cell.as_ref().unwrap().space_group,
+            "P 32 2 1",
+            "CRYST1 space group"
+        );
+        assert_eq!(
+            pdb.warnings, cif.warnings,
+            "the same alternate locations are chosen"
+        );
+        // The disulfide and the glycosidic bond keep their types.
+        let kinds = cif
+            .connections
+            .iter()
+            .map(|connection| connection.kind.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(kinds, [ConnectionKind::Disulfide, ConnectionKind::Covalent]);
+    }
+
+    /// Long chain identifiers, five-digit residue numbers, an insertion code,
+    /// alternate locations, two models and every kind of connection.
+    const SYNTHETIC: &str = "data_TEST
+_cell.length_a 50.000
+_cell.length_b 60.000
+_cell.length_c 70.000
+_cell.angle_alpha 90.00
+_cell.angle_beta 90.00
+_cell.angle_gamma 90.00
+_symmetry.space_group_name_H-M 'P 1'
+loop_
+_entity.id
+_entity.type
+1 polymer
+2 non-polymer
+3 water
+loop_
+_atom_site.group_PDB
+_atom_site.id
+_atom_site.type_symbol
+_atom_site.label_atom_id
+_atom_site.label_alt_id
+_atom_site.label_comp_id
+_atom_site.label_asym_id
+_atom_site.label_entity_id
+_atom_site.label_seq_id
+_atom_site.pdbx_PDB_ins_code
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+_atom_site.occupancy
+_atom_site.B_iso_or_equiv
+_atom_site.pdbx_formal_charge
+_atom_site.auth_seq_id
+_atom_site.auth_comp_id
+_atom_site.auth_asym_id
+_atom_site.auth_atom_id
+_atom_site.pdbx_PDB_model_num
+ATOM 1 N N . ASP A 1 1 ? 0.000 0.000 0.000 1.00 10.00 ? 10001 ASP AAA N 1
+ATOM 2 C CA . ASP A 1 1 ? 1.458 0.000 0.000 1.00 10.00 ? 10001 ASP AAA CA 1
+ATOM 3 O OD1 A ASP A 1 1 ? 2.000 1.000 0.000 0.40 10.00 ? 10001 ASP AAA OD1 1
+ATOM 4 O OD1 B ASP A 1 1 ? 2.100 1.100 0.000 0.60 10.00 ? 10001 ASP AAA OD1 1
+ATOM 5 N N . GLY A 1 2 B 3.000 0.000 0.000 1.00 10.00 ? 10001 GLY AAA N 1
+HETATM 6 CA CA . CA B 2 . ? 4.000 1.000 0.000 1.00 10.00 2 501 CA AAA CA 1
+HETATM 7 O O . HOH C 3 . ? 6.000 0.000 0.000 1.00 10.00 ? 601 HOH AAA O 1
+ATOM 8 N N . ASP A 1 1 ? 0.500 0.000 0.000 1.00 10.00 ? 10001 ASP AAA N 2
+ATOM 9 C CA . ASP A 1 1 ? 1.958 0.000 0.000 1.00 10.00 ? 10001 ASP AAA CA 2
+loop_
+_struct_conn.id
+_struct_conn.conn_type_id
+_struct_conn.ptnr1_label_asym_id
+_struct_conn.ptnr1_label_comp_id
+_struct_conn.ptnr1_label_seq_id
+_struct_conn.ptnr1_label_atom_id
+_struct_conn.pdbx_ptnr1_label_alt_id
+_struct_conn.pdbx_ptnr1_PDB_ins_code
+_struct_conn.ptnr1_symmetry
+_struct_conn.ptnr2_label_asym_id
+_struct_conn.ptnr2_label_comp_id
+_struct_conn.ptnr2_label_seq_id
+_struct_conn.ptnr2_label_atom_id
+_struct_conn.pdbx_ptnr2_label_alt_id
+_struct_conn.pdbx_ptnr2_PDB_ins_code
+_struct_conn.ptnr1_auth_asym_id
+_struct_conn.ptnr1_auth_seq_id
+_struct_conn.ptnr2_auth_asym_id
+_struct_conn.ptnr2_auth_seq_id
+_struct_conn.ptnr2_symmetry
+_struct_conn.pdbx_dist_value
+metalc1 metalc A ASP 1 OD1 A ? 1_555 B CA . CA ? ? AAA 10001 AAA 501 1_555 2.40
+hydrog1 hydrog A GLY 2 N ? B 1_555 C HOH . O ? ? AAA 10001 AAA 601 1_555 3.00
+covale1 covale A ASP 1 CA ? ? 1_555 A GLY 2 N ? B AAA 10001 AAA 10001 1_555 1.55
+";
+
+    #[test]
+    fn long_identifiers_alternate_locations_models_and_typed_connections() {
+        let raw = pdb::read_model(SYNTHETIC, 1, None, MmcifIdentifiers::Auth).unwrap();
+        let residues = raw
+            .residues
+            .iter()
+            .map(|residue| {
+                (
+                    residue.reference.chain.as_str(),
+                    residue.reference.name.as_str(),
+                    residue.reference.number,
+                    residue.reference.insertion_code,
+                    residue.atoms.len(),
+                    residue.ter_after,
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            residues,
+            [
+                ("AAA", "ASP", 10001, None, 3, false),
+                ("AAA", "GLY", 10001, Some('B'), 1, true),
+                ("AAA", "CA", 501, None, 1, false),
+                ("AAA", "HOH", 601, None, 1, false),
+            ]
+        );
+        // `A` is preferred over a more occupied `B`, as for PDB input.
+        let od1 = &raw.residues[0].atoms[2];
+        assert_eq!((od1.name.as_str(), od1.position.x), ("OD1", 2.0));
+        assert_eq!(raw.residues[2].atoms[0].element, "CA");
+        // Metal coordination and hydrogen bonds are typed and never links.
+        let kinds = raw
+            .connections
+            .iter()
+            .map(|connection| connection.kind.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            kinds,
+            [
+                ConnectionKind::MetalCoordination,
+                ConnectionKind::HydrogenBond,
+                ConnectionKind::Covalent
+            ]
+        );
+        assert_eq!(raw.links.len(), 1);
+        assert_eq!(raw.links[0].second.insertion_code, Some('B'));
+        assert_eq!(raw.conect.len(), 1, "only the covalent connection bonds");
+        assert_eq!(raw.connections[0].first_altloc, Some('A'));
+        assert_eq!(raw.cell.as_ref().unwrap().lengths, [50.0, 60.0, 70.0]);
+
+        let second = pdb::read_model(SYNTHETIC, 2, None, MmcifIdentifiers::Auth).unwrap();
+        assert_eq!(second.residues.len(), 1);
+        assert_eq!(second.residues[0].atoms[0].position.x, 0.5);
+        assert!(matches!(
+            pdb::read_model(SYNTHETIC, 3, None, MmcifIdentifiers::Auth),
+            Err(BuildError::ModelNotFound(3))
+        ));
+
+        let label = pdb::read_model(SYNTHETIC, 1, Some('B'), MmcifIdentifiers::Label).unwrap();
+        let residues = label
+            .residues
+            .iter()
+            .map(|residue| {
+                (
+                    residue.reference.chain.as_str(),
+                    residue.reference.number,
+                    residue.reference.insertion_code,
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            residues,
+            [
+                ("A", 1, None),
+                ("A", 2, None),
+                ("B", 501, None),
+                ("C", 601, None)
+            ]
+        );
+        assert_eq!(label.residues[0].atoms[2].position.x, 2.1, "altloc B");
+        assert_eq!(label.links[0].second.chain, "A");
+    }
+
+    #[test]
+    fn glycan_view_of_mmcif_names_sites_as_the_input() {
+        let (_, view) = read_model_and_view(CIF, 1, None, MmcifIdentifiers::Auth).unwrap();
+        let glycans = view.glycan_reports().unwrap();
+        assert_eq!(glycans.len(), 1);
+        assert_eq!(glycans[0].attachment_site.as_deref(), Some("A/ASN/95"));
+        let pdb = crate::pdb::parse(PDB, &crate::BuildOptions::default()).unwrap();
+        assert_eq!(pdb.glycans[0].attachment_site, glycans[0].attachment_site);
+        assert_eq!(pdb.glycans[0].wurcs, glycans[0].wurcs);
+    }
+}
