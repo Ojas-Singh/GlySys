@@ -133,7 +133,7 @@ pub(crate) fn repartitioned_masses(
     partners.sort_unstable();
     partners.dedup();
     for &partner in &partners {
-        if !(masses[partner] >= target) {
+        if masses[partner] < target || masses[partner].is_nan() {
             return Err(BuildError::InvalidOption(format!(
                 "mass repartitioning factor {factor} leaves {} with {:.3} Da, less than its hydrogens' {target:.3} Da; use a smaller factor",
                 describe(system, partner),
