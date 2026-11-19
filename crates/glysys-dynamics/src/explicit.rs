@@ -2162,12 +2162,15 @@ impl<'a> ExplicitSimulation<'a> {
 
     /// Check external geometry without evaluating forces or projecting the
     /// sampled frame. Production and opt-in reference checks share these
-    /// existing f32 constraint residual bounds.
+    /// existing f32 constraint residual bounds. `scale` is the scaling the
+    /// coordinates received after their constraints were solved (see
+    /// [`Self::barostat_scale`]); the distances are judged with it undone.
     fn validate_external_state(
         &self,
         coordinates: &[Vec3],
         velocities: &[Vec3],
         step: usize,
+        scale: [f64; 3],
     ) -> Result<()> {
         let total_steps = self.state.protocol.total_steps();
         if coordinates.len() != self.masses.len()
@@ -2179,7 +2182,7 @@ impl<'a> ExplicitSimulation<'a> {
             return Err(invalid("invalid external dynamics state"));
         }
         if let Some(settle) = &self.settle {
-            let position_error = settle.max_violation(coordinates);
+            let position_error = settle.max_violation_scaled(coordinates, scale);
             let velocity_error = settle.max_velocity_violation(coordinates, velocities);
             if !position_error.is_finite()
                 || !velocity_error.is_finite()
@@ -2196,6 +2199,46 @@ impl<'a> ExplicitSimulation<'a> {
         Ok(())
     }
 
+    /// Scaling of the coordinates of a leap-frog state at `step`, in the box
+    /// `box_angstrom` with the coupling variables `coupling`, after the
+    /// constraints of the step that produced it. A barostat step of an NPT
+    /// stage scales the box and the coordinates by `1 + dt_p b'/b` along
+    /// each axis once the constraints are solved, as GROMACS does (see
+    /// [`Self::leapfrog_step_in`]), so until the next step's constraints
+    /// every rigid distance is off by that factor. The factor is recovered
+    /// from the new box and the box velocity the step used: the old box is
+    /// `b - dt_p b'`. Every other state has scale 1.
+    fn barostat_scale(
+        &self,
+        step: usize,
+        box_angstrom: [f64; 3],
+        coupling: &CouplingState,
+    ) -> Result<[f64; 3]> {
+        let Some(plan) = &self.coupling_plan else {
+            return Ok([1.; 3]);
+        };
+        if step == 0
+            || !plan.has_pressure_coupling
+            || self.state.protocol.stage_info(step - 1).2 != Ensemble::Npt
+            || !CouplingPlan::acts_on(step - 1, plan.pressure_interval)
+        {
+            return Ok([1.; 3]);
+        }
+        let dt_p = plan.pressure_interval as f64 * self.state.protocol.timestep_fs * 0.001;
+        let mut scale = [1.; 3];
+        for (axis, factor) in scale.iter_mut().enumerate() {
+            let old = box_angstrom[axis] - dt_p * coupling.box_velocity[axis];
+            *factor = box_angstrom[axis] / old;
+            // the integrators refuse a step that changes the box by more
+            if !(old > 0. && (*factor - 1.).abs() <= 0.1) {
+                return Err(invalid(
+                    "external leap-frog box does not follow from its box velocity",
+                ));
+            }
+        }
+        Ok(scale)
+    }
+
     /// Install backend-evaluated forces and energy without running a CPU
     /// reference force calculation. Geometry checks never modify the frame.
     pub fn install_evaluated_state(
@@ -2207,7 +2250,7 @@ impl<'a> ExplicitSimulation<'a> {
         gradient: Vec<Vec3>,
         virial: f64,
     ) -> Result<()> {
-        self.validate_external_state(&coordinates, &velocities, step)?;
+        self.validate_external_state(&coordinates, &velocities, step, [1.; 3])?;
         if !virial.is_finite() {
             return Err(invalid("nonfinite external virial"));
         }
@@ -2231,7 +2274,7 @@ impl<'a> ExplicitSimulation<'a> {
         velocities: Vec<Vec3>,
         step: usize,
     ) -> Result<()> {
-        self.validate_external_state(&coordinates, &velocities, step)?;
+        self.validate_external_state(&coordinates, &velocities, step, [1.; 3])?;
         let box_vec = self.box_vectors()?;
         self.refresh_pairs_in(&coordinates, &box_vec)?;
         let energy = self.electrostatics.reference(
@@ -2292,7 +2335,8 @@ impl<'a> ExplicitSimulation<'a> {
         {
             return Err(invalid("invalid external leap-frog state"));
         }
-        self.validate_external_state(&coordinates, &velocities, step)?;
+        let scale = self.barostat_scale(step, box_angstrom, &coupling)?;
+        self.validate_external_state(&coordinates, &velocities, step, scale)?;
         self.commit(coordinates, velocities, energy, gradient, virial)?;
         self.state.box_angstrom = box_angstrom;
         self.state.step = step;
@@ -3291,6 +3335,76 @@ mod tests {
             (finite_difference - from_virial).abs() < 2e-3 * from_virial.abs().max(1e-3),
             "-dU/dV {finite_difference} against virial/3V {from_virial}"
         );
+    }
+
+    #[test]
+    fn leapfrog_state_right_after_a_fast_barostat_step_is_accepted() {
+        // A strong pressure difference compresses the box by tenths of a
+        // percent per coupling step, as a freshly solvated box does. The
+        // barostat scales the coordinates after the constraints, so a state
+        // taken on such a step has its rigid distances scaled with the box.
+        let system = solvated_dipeptide();
+        let mut protocol = leapfrog_npt_protocol(200);
+        protocol.pressure_bar = 2000.0;
+        protocol.pressure_tau_ps = Some(0.5);
+        let mut sim = ExplicitSimulation::new(&system, protocol).unwrap();
+        let interval = sim.coupling_plan().unwrap().pressure_interval;
+        while sim.state.step < 40 || !CouplingPlan::acts_on(sim.state.step - 1, interval) {
+            sim.step().unwrap();
+        }
+        let state = sim.state.clone();
+        let coupling = state.coupling.clone().unwrap();
+        let settle = sim.settle.as_ref().unwrap();
+        let scaled = settle.max_violation(&state.coordinates);
+        assert!(
+            scaled > 5e-4,
+            "rigid distances off by {scaled:e} A: the box did not move fast enough"
+        );
+        let install =
+            |sim: &mut ExplicitSimulation, coordinates: &[Vec3], coupling: &CouplingState| {
+                sim.install_leapfrog_state(
+                    coordinates.to_vec(),
+                    state.velocities.clone(),
+                    state.step,
+                    state.potential_energy,
+                    state.gradient.clone(),
+                    state.virial_kcal_mol,
+                    state.box_angstrom,
+                    coupling.clone(),
+                )
+            };
+        install(&mut sim, &state.coordinates, &coupling).unwrap();
+
+        // Still refused: a water off its geometry in the unscaled box, and
+        // a box velocity that does not explain the scaling.
+        let mut broken = state.coordinates.clone();
+        broken[sim.waters[0][1]].x += 2e-3;
+        assert!(install(&mut sim, &broken, &coupling).is_err());
+        let mut still = coupling.clone();
+        still.box_velocity = [0.; 3];
+        assert!(install(&mut sim, &state.coordinates, &still).is_err());
+
+        // One step later the constraints hold in the box itself.
+        sim.step().unwrap();
+        assert!(
+            sim.settle
+                .as_ref()
+                .unwrap()
+                .max_violation(&sim.state.coordinates)
+                < 1e-6
+        );
+        let next = sim.state.clone();
+        sim.install_leapfrog_state(
+            next.coordinates,
+            next.velocities,
+            next.step,
+            next.potential_energy,
+            next.gradient,
+            next.virial_kcal_mol,
+            next.box_angstrom,
+            next.coupling.unwrap(),
+        )
+        .unwrap();
     }
 
     #[test]
