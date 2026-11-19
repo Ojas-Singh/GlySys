@@ -1,0 +1,89 @@
+name: Python
+
+# The `glysys` Python package (crates/glysys-python, built by maturin from the
+# root pyproject.toml). The tests run on Linux; the wheel jobs build one abi3
+# wheel (CPython 3.9+) per platform and keep it as a workflow artifact.
+# Nothing is published to PyPI from here.
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.97"
+          components: rustfmt, clippy
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Format and lint the bindings crate (outside the Cargo workspace)
+        working-directory: crates/glysys-python
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+      - run: python -m venv .venv
+      - run: .venv/bin/pip install maturin numpy pytest "openmm==8.5.*"
+      - run: .venv/bin/maturin develop --release
+        env:
+          VIRTUAL_ENV: ${{ github.workspace }}/.venv
+      # The GPU test skips itself when wgpu finds no adapter (no Vulkan driver
+      # is installed on this runner).
+      - run: .venv/bin/pytest python/tests
+
+  wheels:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64
+            manylinux: "2_28"
+          - os: ubuntu-24.04-arm
+            target: aarch64
+            manylinux: "2_28"
+          - os: macos-14
+            target: aarch64
+          - os: windows-latest
+            target: x64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          manylinux: ${{ matrix.manylinux || 'auto' }}
+          rust-toolchain: "1.97"
+          args: --release --out dist
+      - name: Import the wheel and prepare the example glycan
+        shell: bash
+        run: |
+          python -m pip install numpy
+          python -m pip install --no-index --find-links dist glysys
+          cd "$RUNNER_TEMP"
+          python -c "import glysys, sys; s = glysys.prepare(sys.argv[1], water=False); print(glysys.__version__, s)" \
+            "$GITHUB_WORKSPACE/example/gotw-a9e1ab91.pdb"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-${{ matrix.os }}-${{ matrix.target }}
+          path: dist/*.whl
+
+  sdist:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: sdist
+          args: --out dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sdist
+          path: dist/*.tar.gz
