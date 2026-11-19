@@ -1,0 +1,45 @@
+[build-system]
+requires = ["maturin>=1.7,<2"]
+build-backend = "maturin"
+
+[project]
+name = "glysys"
+description = "Amber/GLYCAM preparation and native molecular dynamics of glycans and glycoproteins"
+readme = "docs/python.md"
+requires-python = ">=3.9"
+license = { text = "AGPL-3.0-only" }
+authors = [{ name = "GlySys contributors" }]
+keywords = ["glycan", "glycoprotein", "amber", "glycam", "molecular dynamics", "openmm", "gromacs"]
+classifiers = [
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Topic :: Scientific/Engineering :: Chemistry",
+    "License :: OSI Approved :: GNU Affero General Public License v3",
+]
+dependencies = ["numpy>=1.21"]
+dynamic = ["version"]
+
+[project.optional-dependencies]
+openmm = ["openmm>=8.1"]
+test = ["pytest>=7"]
+
+[project.urls]
+Repository = "https://github.com/Ojas-Singh/GlySys"
+
+[tool.maturin]
+manifest-path = "crates/glysys-python/Cargo.toml"
+module-name = "glysys._native"
+python-source = "python"
+features = ["extension-module"]
+# The bindings compile glysys-md's `.mdp` resolver (`#[path]` module), which
+# is not part of a crate the sdist would otherwise include.
+include = [{ path = "crates/glysys-md/src/gromacs.rs", format = "sdist" }]
+
+[tool.pytest.ini_options]
+testpaths = ["python/tests"]
+markers = [
+    "gpu: needs a native GPU adapter (skipped when none exists)",
+    "network: downloads from the RCSB",
+    "openmm: compares with OpenMM",
+]
