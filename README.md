@@ -331,6 +331,25 @@ Not covered: ligands containing metals (heme and other organometallics),
 ligands covalently bonded to the protein, and ligands whose deposited
 coordinates are incomplete; these are reported per residue.
 
+## Python
+
+The `glysys` Python package (`crates/glysys-python`, PyO3) exposes repair,
+inspection, preparation, energies and the native MD engine with numpy arrays,
+and hands systems to OpenMM:
+
+```python
+import glysys
+
+system = glysys.prepare(glysys.fix("1GYA"), salt=0.15)
+print(system.energy(components=True))          # kcal/mol, reaction field
+sim = glysys.Simulation(system, backend="auto", threads=8)
+trajectory = sim.run(ps=10)                    # trajectory.coordinates: (frames, atoms, 3)
+handoff = system.to_openmm()                   # openmm System, Topology, positions
+```
+
+Build it from a checkout with `maturin develop --release` (wheels are not
+published yet). See [`docs/python.md`](docs/python.md).
+
 ## Rust API
 
 ```rust,no_run

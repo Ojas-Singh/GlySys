@@ -68,6 +68,18 @@ Output changes:
 - Removed: the reducing-O1 splitter that moved any atom named O1 (a ketose's
   C1 hydroxyl) into `ROH`.
 
+### Python package
+
+- New `glysys` Python package (`crates/glysys-python`, PyO3 and maturin, one
+  abi3 wheel for CPython 3.9+; outside the Cargo workspace, so `cargo test
+  --workspace` needs no Python): `fix`, `inspect`, `prepare`, `load`,
+  `fetch`; `System` with numpy arrays, bundle and Amber/GROMACS files,
+  `energy`/`gradient` through `glysys-energy` and `to_openmm()`;
+  `Simulation` around the `glysys-md` engine (CPU/GPU, protocols, GOTW
+  `.mdp` recipes, numpy frames, v3 checkpoints) and `devices()`. Errors are
+  Python exceptions with the residue at fault; long calls release the GIL.
+  See `docs/python.md`.
+
 ## 0.1.2 - 2026-10-15
 
 Everything since 0.1.1 (2026-09-24). The main additions are a
