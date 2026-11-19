@@ -116,11 +116,27 @@ pub(crate) fn parameterize(
         })?;
         present[definition] = Some(residue_atom);
     }
+    // A hydrogen whose heavy atom is an absent leaving atom leaves with it,
+    // whatever the definition flags it (PLM's H on its leaving O1, DAF's HO1).
+    let absent_leaving = component
+        .atoms
+        .iter()
+        .zip(&present)
+        .filter(|(atom, slot)| slot.is_none() && atom.leaving && atom.element != "H")
+        .map(|(atom, _)| atom.name.as_str())
+        .collect::<std::collections::HashSet<_>>();
+    let leaves_with_parent = |atom: &crate::fix::ComponentAtom| {
+        atom.element == "H"
+            && component.bonds.iter().any(|bond| {
+                (bond.first == atom.name && absent_leaving.contains(bond.second.as_str()))
+                    || (bond.second == atom.name && absent_leaving.contains(bond.first.as_str()))
+            })
+    };
     let missing = component
         .atoms
         .iter()
         .zip(&present)
-        .filter(|(atom, slot)| slot.is_none() && !atom.leaving)
+        .filter(|(atom, slot)| slot.is_none() && !atom.leaving && !leaves_with_parent(atom))
         .map(|(atom, _)| atom.name.clone())
         .collect::<Vec<_>>();
     if !missing.is_empty() {

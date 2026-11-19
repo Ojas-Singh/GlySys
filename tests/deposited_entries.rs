@@ -504,3 +504,45 @@ fn conect_records_inside_a_residue_are_not_bonds() {
     assert_eq!(prepared.bonds().len(), 13);
     assert!(!has_bond_between(&prepared, "A/GOL1160/O2", "A/GOL1160/H2"));
 }
+
+/// D18: a hydrogen on a leaving atom leaves with it, whatever the definition
+/// flags it (PLM's H on its leaving O1, 3AYM; DAF's HO1, 1BG9): preparation
+/// asked for it after the repair had rightly left it out ("1 hydrogens are
+/// missing (H); repair the structure first").  Here an acetyl deposited
+/// without its leaving OXT: the error is now the chemistry (a radical).
+#[test]
+fn a_hydrogen_on_an_absent_leaving_atom_is_not_required() {
+    let cif = ACETATE_CIF
+        .replace("data_ACT", "data_ACL")
+        .replace("_chem_comp.id ACT", "_chem_comp.id ACL")
+        .replace(
+            "_chem_comp_atom.charge\n",
+            "_chem_comp_atom.charge\n_chem_comp_atom.pdbx_leaving_atom_flag\n",
+        )
+        .replace("C C 0 ", "C C 0 N ")
+        .replace("O O 0 ", "O O 0 N ")
+        .replace("OXT O -1 ", "OXT O 0 Y ")
+        .replace("CH3 C 0 ", "CH3 C 0 N ")
+        .replace("H1 H 0 ", "H1 H 0 N ")
+        .replace("H2 H 0 ", "H2 H 0 N ")
+        .replace("H3 H 0 ", "H3 H 0 N ")
+        .replace("CH3 H3 SING\n", "CH3 H3 SING\nOXT HXT SING\n")
+        .replace(
+            "H3 H 0 N 0.425 -1.865 -0.887\n",
+            "H3 H 0 N 0.425 -1.865 -0.887\nHXT H 0 N 0.152 1.903 0.002\n",
+        );
+    let mut library = ComponentLibrary::new();
+    library.add_cif(&cif).unwrap();
+    assert!(library.get("ACL").unwrap().atom("OXT").unwrap().leaving);
+    let pdb = "\
+HETATM    1  C   ACL A   1       0.000   0.000   0.000  1.00  0.00           C
+HETATM    2  O   ACL A   1       1.230   0.000   0.000  1.00  0.00           O
+HETATM    3  CH3 ACL A   1      -0.750  -1.300   0.000  1.00  0.00           C
+END
+";
+    let error = builder(library, true)
+        .prepare_pdb_str(pdb)
+        .unwrap_err()
+        .to_string();
+    assert!(!error.contains("hydrogens are missing"), "{error}");
+}
