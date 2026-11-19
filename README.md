@@ -38,11 +38,13 @@ glysysbuilder prepare input.pdb -o prepared --padding 12 --salt 0.15 --seed 7
 glysysbuilder prepare input.pdb -o prepared --protonation A:42=HID
 glysysbuilder prepare input.pdb -o dry --no-water
 glysysbuilder prepare input.pdb -o water-only --no-ions
+glysysbuilder prepare input.pdb -o prepared --hmr       # 3.024 Da hydrogens, for a 4 fs step
 
 # Native MD on a prepared snapshot
 glysys-md benchmark --input prepared --backend auto --threads 48 --steps 1000
 glysys-md run --input prepared --output replica-01 --backend cpu --threads 48
 glysys-md resume --input prepared --output replica-01 --backend cpu --threads 48
+glysys-md run --input prepared --output replica-02 --hmr --timestep-fs 4   # repartition at run time
 glysys-md devices
 glysys-md resolve-mdp --mdp production.mdp --protocol-out resolved.protocol.json
 glysys-md verify-gromacs --input prepared
@@ -147,6 +149,108 @@ another thermostat) are refused rather than mapped.
 `.gro` coordinates/box and `.top` atom order, interactions, exclusions,
 1–4 pairs, and SETTLE declarations with the lossless snapshot before a native
 run. It does not attempt to reconstruct chemistry from a text topology.
+
+## Hydrogen mass repartitioning and 4 fs steps
+
+`prepare --hmr` gives every hydrogen three times the hydrogen mass of the
+force fields (3.024 Da) and takes the difference from the heavy atom it is
+bonded to, as ParmEd's `HMassRepartition` and OpenMM's `hydrogenMass` do: the
+mass of every molecule, and the density, are unchanged, and the bonds to
+hydrogen, constrained, no longer limit the time step to 2 fs. `--hmr FACTOR`
+sets another multiple of 1.008 Da (config key `mass_repartition_factor`);
+a heavy atom that would end up lighter than its hydrogens is refused, as
+GROMACS refuses it (a methyl carbon keeps 5.96 Da at factor 3). Water is left
+alone; `--hmr-water` (`mass_repartition_water`) repartitions it too, which is
+what GROMACS' `mass-repartition-factor` does. The masses are written to the
+MASS section of `system.prmtop`, the `[ atoms ]` of `system.top` and the
+snapshot, and `manifest.json` records the options and a `mass_repartition`
+entry (factor, hydrogen mass, hydrogens, lightest heavy atom). Without
+`--hmr` every output is byte for byte what it was.
+
+A box prepared without it can be run with repartitioned masses:
+`glysys-md run --hmr --timestep-fs 4`, `massRepartitionFactor` (and
+`massRepartitionWater`) in a protocol, or `mass-repartition-factor` in a
+GROMACS parameter file, which `resolve-mdp` maps with water included, as
+GROMACS applies it. The session applies the protocol's repartitioning to
+its system before it builds an integrator, on the CPU and the GPU and again
+when it resumes from the checkpoint, so constraints, kinetic energy, the
+checkpoint and the dry solute files of `--trajectory-atoms solute` all carry
+the masses of the run; the integrators refuse a system whose masses differ
+from the protocol's. The masses depend on the factor alone: repartitioning a
+repartitioned box again changes nothing, and factor 1 restores the standard
+masses.
+
+An explicit-solvent protocol may now ask for up to 4 fs. The engine takes it
+for a box whose bonds to hydrogen are constrained (`constraints = settle`)
+and whose hydrogens outside rigid water all carry at least 3.024 Da, and
+refuses it otherwise; implicit solvent stays at 2 fs. Nothing else is tied to
+2 fs: the pair lists are rebuilt when an atom has moved half the skin, the
+Nose–Hoover and Parrinello–Rahman intervals follow from the coupling times
+and the step (12 steps for τ = 1 ps at 4 fs), and the Monte Carlo barostat
+tries a volume every `barostatInterval` steps, as OpenMM's does.
+
+Measured in November 2026 on a shared DGX Spark (GB10 GPU, 20 Arm cores, other
+users' jobs running), with the G16774YZ N-glycan of the GOTW example (18
+residues, four GLYCAM-Web conformers in boxes of 16,216 to 18,149 atoms),
+1CRN in 12,140 atoms and the dipeptide in 2,238 atoms:
+
+- Masses. ParmEd 4.3.1's `HMassRepartition 3.024` (and with `dowater`) on
+  the prmtop prepared without `--hmr` gives the masses GlySys writes with
+  `--hmr` (and `--hmr --hmr-water`) to the prmtop, the GROMACS topology and
+  the snapshot, to 0 Da, for the glycan box (224 hydrogens; 10,730 with
+  water) and 1CRN (315; 7,967); so does OpenMM 8.6.1's
+  `hydrogenMass = 3.024 amu` with rigid water. Only the MASS section of the
+  prmtop changes, and the total mass does not.
+- GOTW recipe on the GPU (four conformers, 50 ps NVT and 200 ps NPT, then
+  1 ns NPT): 300.06 K and 1.0081 g/mL at 2 fs, 299.97 K and 1.0092 g/mL at
+  4 fs with `--hmr`. Every conformer is denser at 4 fs, by 0.0009 to
+  0.0014 g/mL, and its potential energy is 50 to 55 kcal/mol lower. The
+  leap-frog Nose–Hoover thermostat holds the kinetic energy of half-step
+  velocities at the target, and at 4 fs that energy overstates the
+  librations of water whose hydrogens keep 1.008 Da: at constant volume the
+  water translates at 298.1 K and rotates at 301.8 K (2 fs: 299.6 K and
+  300.3 K). With the water repartitioned too, as GROMACS does, the two are
+  299.5 K and 300.5 K and a 515 ps NPT run has the 2 fs density
+  (1.0087 g/mL on the conformer whose 2 fs density is 1.0087). `glysys-md`
+  prints a note for a leap-frog run above 2 fs with 1.008 Da water
+  hydrogens. OpenMM's LangevinMiddle integrator with its Monte Carlo
+  barostat on the same box gives 1.0084 g/mL at 2 fs and 1.0089 g/mL at
+  4 fs with its own repartitioning.
+- The glycan's 29 glycosidic torsions over the four 1 ns runs of each step:
+  Jensen–Shannon divergence between 2 fs and 4 fs 0.024 on average (largest
+  0.124), against 0.078 and 0.085 between two halves of the runs of one
+  step; one torsion differs by more than both halves do. One of the eight
+  runs (4 fs) left the chair of one GlcNAc in its first picosecond and
+  stayed out for the run; in that picosecond the Nose–Hoover start from the
+  minimised box overshoots to 556-563 K (at 0.45 ps, in nine restarts of
+  that box at 2 and 4 fs, one of which, at 2 fs with repartitioned
+  masses, left a chair for 1 ps).
+- LF-middle Langevin (1CRN, GPU, reaction field, 200 ps NVT): 300.5 K and
+  301.1 K, potential energy -36,579.5 and -36,577.0 kcal/mol (block errors
+  11 and 12). BAOAB with the Monte Carlo barostat (dipeptide, CPU, 200 ps
+  NPT): 0.9993 and 0.9992 g/mL. BAOAB reports the kinetic temperature of its
+  full-step velocities, 296.5 K at 2 fs and 292.5 K at 4 fs, and its
+  configuration is colder than LF-middle's at either step (glycan box,
+  constant volume, 30 to 54 ps: water translation 297.2 K at 2 fs and
+  295.9 K at 4 fs, against 299.7 K with LF-middle); LF-middle and the
+  leap-frog recipe are the integrators for 4 fs.
+- Energy in NVE, after NVT and NPT equilibration (drift of potential plus
+  kinetic energy from a linear fit, per ns and degree of freedom): GOTW
+  leap-frog on the glycan box on the GPU -0.21 kT at 2 fs (500 ps) and
+  -0.11 kT at 4 fs (368 ps); on the dipeptide on the CPU -1.54 and
+  -0.81 kT (200 ps); velocity Verlet with reaction field on the dipeptide
+  on the CPU -1.00 and -1.39 kT. Every run loses energy at 2 fs already;
+  at 4 fs the leap-frog runs lose half as much per nanosecond (half as many
+  steps) and velocity Verlet 39% more.
+- Throughput, with the 2 fs and 4 fs windows alternated while the machine
+  carried a load average of 87-114 and the GPU was 88-95% busy with other
+  jobs before each window (`glysys-md benchmark`, medians of three GPU and
+  two CPU windows): GOTW recipe on the glycan box (16,273 atoms) 71.8 and
+  137.4 ns/day on the GPU, 4.8 and 9.2 ns/day on 8 CPU threads; 1CRN with
+  LF-middle and reaction field 130.2 and 232.8 ns/day on the GPU, 6.8 and
+  12.0 ns/day on 8 threads. On the GPU the pair list is rebuilt every 3.7
+  steps at 4 fs and every 6.6 to 7.0 steps at 2 fs; a skin of 1 to 3 Å
+  (every 2.3 to 8.7 steps) kept the 4 fs rate within 124 to 143 ns/day.
 
 ## 1CRN dynamics qualification
 
