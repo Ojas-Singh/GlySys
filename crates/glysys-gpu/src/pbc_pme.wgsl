@@ -19,12 +19,15 @@
 //! leaves the mesh zero for the next evaluation without a clear dispatch.
 //!
 //! The mesh is real, so only the half spectrum kx <= Kx/2 is kept, and the x
-//! transforms carry two real lines (z and z + 1) as the real and imaginary
-//! part of one complex line. A workgroup owns a few neighbouring lines: it
-//! copies them to workgroup memory, runs the Stockham autosort stages there
-//! (radix 4 and 2; grid sizes are powers of two up to 256) and writes them
+//! transforms carry two real mesh rows (a row is the x line at one y and z;
+//! rows 2j and 2j + 1 in the order y Kz + z) as the real and imaginary part
+//! of one complex line; with an odd number of rows the last one is paired
+//! with zeros. A workgroup owns a few neighbouring lines: it copies them to
+//! workgroup memory, runs the Stockham autosort stages there and writes them
 //! back, so no two workgroups touch the same element and the transforms run
-//! in place.
+//! in place. A mesh axis may have any length from 8 to 256 points whose prime
+//! factors are 2, 3, 5 and 7 (the sizes GROMACS and OpenMM choose from); the
+//! stages are radix 4, 2, 3, 5 and 7, and each axis has its own twiddle table.
 //!
 //! What a transform costs is mostly how its loads and stores of the meshes
 //! are laid out, not its arithmetic (measured on an NVIDIA GB10): the lanes
@@ -44,24 +47,24 @@
 struct PmeConfig {
   grid: vec4<u32>, // Kx, Ky, Kz, atoms
   box_: vec4<f32>, // Lx, Ly, Lz in A (byte offset 16), Ewald alpha in 1/A
-  bits: vec4<u32>, // log2 of Kx, Ky, Kz; spare
+  rows: vec4<u32>, // mesh rows Ky Kz, complex x lines (rows + 1) / 2; spare
 }
 
 @group(0) @binding(0) var<uniform> pc: PmeConfig;
-// sys[2i] = (charge, sigma, epsilon, mass); sys[2i+1] = position, centred on
-// the box and not wrapped.
+// sys[2i] = (charge, sigma, epsilon, mass); sys[2i+1] = position minus half
+// the box, not wrapped.
 @group(0) @binding(1) var<storage, read> sys: array<vec4<f32>>;
 // Charge mesh, index (y * Kz + z) * Kx + x, fixed point with scale 2^26.
 @group(0) @binding(2) var<storage, read_write> charge_mesh: array<atomic<u32>>;
-// The same buffer without atomics and four words (consecutive x) to the
-// element, for the transform that reads and clears words that it alone owns.
-@group(0) @binding(3) var<storage, read_write> charge_quads: array<vec4<u32>>;
+// The same buffer without atomics, for the transform that reads and clears
+// words that it alone owns.
+@group(0) @binding(3) var<storage, read_write> charge_words: array<u32>;
 // Half spectrum, index (kx * Ky + y) * Kz + z with kx <= Kx/2. The y and z
 // indices are positions or frequencies depending on the stage.
 @group(0) @binding(4) var<storage, read_write> spectrum: array<vec2<f32>>;
 // Mesh potential in kcal/mol/e, indexed like the charge mesh.
 @group(0) @binding(5) var<storage, read_write> potential: array<f32>;
-// twiddle[j] = exp(-2 pi i j / 256).
+// exp(-2 pi i j / K) for j < K of the x axis, then of y, then of z.
 @group(0) @binding(6) var<storage, read> twiddle: array<vec2<f32>>;
 // 1/|b(m)|^2 of the order-4 spline for x, then y, then z.
 @group(0) @binding(7) var<storage, read> moduli: array<f32>;
@@ -79,7 +82,7 @@ const WIDE: u32 = 32768u;
 const MESH_SCALE: f32 = 67108864.0;           // 2^26
 const MESH_UNIT: f32 = 1.4901161193847656e-8; // 2^-26
 // Elements of one of the two buffers of `line`: the mesh lines a workgroup
-// holds have this many points together. At least the longest line (256).
+// holds have at most this many points together. At least the longest line.
 const LINE: u32 = 256u;
 
 fn n_atoms() -> u32 { return pc.grid.w; }
@@ -130,7 +133,11 @@ struct Spline {
 
 fn spline(p: vec3<f32>) -> Spline {
   let points = vec3<f32>(pc.grid.xyz);
-  let scaled = p / pc.box_.xyz;
+  // `p` is the position minus half the box; the mesh is laid from the
+  // origin of the unshifted frame, as on the CPU and in GROMACS. (Half a box
+  // is a whole number of mesh cells only on an even mesh, and the spline's
+  // interpolation error depends on where the atoms sit between mesh points.)
+  let scaled = p / pc.box_.xyz + vec3<f32>(0.5);
   var u = (scaled - floor(scaled)) * points;
   // A fraction that rounds to one is mesh point zero.
   u = select(vec3<f32>(0.0), u, u < points);
@@ -161,6 +168,9 @@ fn usable(q: f32, p: vec3<f32>) -> bool {
   return q != 0.0 && all(abs(p) < vec3<f32>(1e20));
 }
 
+// Mesh index `cell + j` (cell < K, j < 4 <= K) brought back into the mesh.
+fn wrap(v: u32, points: u32) -> u32 { return select(v, v - points, v >= points); }
+
 // Spread and gather give an atom four lanes, one per mesh point along x. A
 // lane then has 16 mesh words to touch instead of 64, one after the other,
 // and the four lanes of an atom touch four neighbouring words together.
@@ -174,15 +184,14 @@ fn spread(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_ind
   if (!usable(q, p)) { return; }
   let s = spline(p);
   let grid = pc.grid.xyz;
-  let mask = grid - vec3<u32>(1u);
   let jx = lid & 3u;
-  let x = (s.cell.x + jx) & mask.x;
+  let x = wrap(s.cell.x + jx, grid.x);
   let wx = q * MESH_SCALE * s.tx[jx];
   for (var jy = 0u; jy < 4u; jy++) {
-    let y = (s.cell.y + jy) & mask.y;
+    let y = wrap(s.cell.y + jy, grid.y);
     let wxy = wx * s.ty[jy];
     for (var jz = 0u; jz < 4u; jz++) {
-      let z = (s.cell.z + jz) & mask.z;
+      let z = wrap(s.cell.z + jz, grid.z);
       let value = i32(round(wxy * s.tz[jz]));
       atomicAdd(&charge_mesh[(y * grid.z + z) * grid.x + x], bitcast<u32>(value));
     }
@@ -196,32 +205,34 @@ fn spread(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_ind
 // elements l K ... l K + K - 1).
 //
 // The transform is the decimation-in-frequency Stockham autosort one. At a
-// stage with stride s (a power of two, 1 at the first stage) a line is s
-// interleaved sequences of length n = N / s, and a radix-r stage turns each
-// into r sequences of length m = n / r: with w = exp(-+2 pi i / n),
+// stage with stride s (the product of the radices of the earlier stages, 1
+// at the first) a line is s interleaved sequences of length n = N / s, and a
+// radix-r stage turns each into r sequences of length m = n / r: with
+// w = exp(-+2 pi i / n),
 //
 //   y[q + s (r p + c)] = w^(c p) sum_k x[q + s (p + k m)] exp(-+2 pi i c k / r)
 //
 // for q < s, p < m and c, k < r. The r inputs of such a butterfly are the
 // elements h, h + N/r, ... of the line (h = q + s p), and its r outputs are
-// elements no other butterfly writes. Lane `lid` computes the butterflies
-// lid, lid + 64, ... whole, so a stage has no ordering among the lanes and
-// the barrier after it is the only synchronisation. The stages are radix 4,
-// after one radix-2 stage when log2 N is odd.
+// elements no other butterfly writes; w^(c p) is entry c p s < N of the
+// axis' twiddle table. Lane `lid` computes the butterflies lid, lid + 64, ...
+// whole, so a stage has no ordering among the lanes and the barrier after it
+// is the only synchronisation. Every factor 4 of N gets a radix-4 stage, a
+// remaining 2 a radix-2 one, then come the odd factors.
 
 var<workgroup> line: array<vec2<f32>, 2u * LINE>;
-// The twiddles of the workgroup's transform, exp(-2 pi i j / N) for j < N/2,
+// The twiddles of the workgroup's transform, exp(-2 pi i j / N) for j < N,
 // next to the line they multiply rather than in the storage table.
-var<workgroup> turns: array<vec2<f32>, 128>;
+var<workgroup> turns: array<vec2<f32>, LINE>;
 
-// Copy the twiddles of a `1 << bits`-point transform. Every lane calls it
-// before the barrier that follows the copy of the lines.
-fn load_turns(lid: u32, bits: u32) {
-  for (var j = lid; j < (1u << bits) / 2u; j += 64u) { turns[j] = twiddle[j << (8u - bits)]; }
+// Copy the twiddles of an axis (`offset` in the table, `points` long). Every
+// lane calls it before the barrier that follows the copy of the lines.
+fn load_turns(lid: u32, offset: u32, points: u32) {
+  for (var j = lid; j < points; j += 64u) { turns[j] = twiddle[offset + j]; }
 }
 
 // Lines of `points` elements held by one workgroup, of `available` in the
-// direction the workgroups are counted along. A power of two.
+// direction the workgroups are counted along.
 fn lines_per_group(points: u32, available: u32) -> u32 {
   return min(LINE / points, available);
 }
@@ -232,125 +243,226 @@ fn rotate(d: vec2<f32>, w: vec2<f32>, direction: f32) -> vec2<f32> {
   return vec2<f32>(d.x * w.x - direction * d.y * w.y, direction * d.x * w.y + d.y * w.x);
 }
 
-// Radix-2 stage with stride `1 << ls` of the `1 << bits`-point transform of
-// `count` elements (whole lines).
-fn stage2(lid: u32, bits: u32, count: u32, ls: u32, src: u32, dst: u32, direction: f32) {
-  let half = (1u << bits) >> 1u;
-  let stride = 1u << ls;
+// -+i times `d`: the factor exp(-+i pi / 2) of the forward (inverse) transform.
+fn minus_i(d: vec2<f32>, direction: f32) -> vec2<f32> {
+  return direction * vec2<f32>(d.y, -d.x);
+}
+
+// Where butterfly `b` of a radix-`r` stage with stride `s` reads (its first
+// input; the others follow every N/r elements), where it writes (its first
+// output; the others follow every s elements), and its twiddle step p s.
+fn butterfly(b: u32, points: u32, r: u32, s: u32, src: u32, dst: u32) -> vec3<u32> {
+  let per_line = points / r;
+  let l = b / per_line;
+  let h = b - l * per_line;
+  let q = h % s;
+  let turn = h - q;
+  let first = l * points;
+  return vec3<u32>(src + first + h, dst + first + r * turn + q, turn);
+}
+
+fn stage2(lid: u32, points: u32, count: u32, s: u32, src: u32, dst: u32, direction: f32) {
+  let span = points / 2u;
   for (var b = lid; b < count / 2u; b += 64u) {
-    let h = b & (half - 1u);
-    let first = 2u * (b - h);
-    let q = h & (stride - 1u);
-    let x0 = line[src + first + h];
-    let x1 = line[src + first + h + half];
-    // Outputs q + s (2 p + c); the twiddle index is p s = h - q.
-    let out = dst + first + 2u * h - q;
-    line[out] = x0 + x1;
-    line[out + stride] = rotate(x0 - x1, turns[h - q], direction);
+    let f = butterfly(b, points, 2u, s, src, dst);
+    let x0 = line[f.x];
+    let x1 = line[f.x + span];
+    line[f.y] = x0 + x1;
+    line[f.y + s] = rotate(x0 - x1, turns[f.z], direction);
   }
 }
 
-// Radix-4 stage with stride `1 << ls`.
-fn stage4(lid: u32, bits: u32, count: u32, ls: u32, src: u32, dst: u32, direction: f32) {
-  let quarter = (1u << bits) >> 2u;
-  let stride = 1u << ls;
+fn stage3(lid: u32, points: u32, count: u32, s: u32, src: u32, dst: u32, direction: f32) {
+  let span = points / 3u;
+  for (var b = lid; b < count / 3u; b += 64u) {
+    let f = butterfly(b, points, 3u, s, src, dst);
+    let x0 = line[f.x];
+    let x1 = line[f.x + span];
+    let x2 = line[f.x + 2u * span];
+    let t1 = x1 + x2;
+    let t2 = x0 - 0.5 * t1;
+    let t3 = 0.8660254037844387 * minus_i(x1 - x2, direction);
+    line[f.y] = x0 + t1;
+    line[f.y + s] = rotate(t2 + t3, turns[f.z], direction);
+    line[f.y + 2u * s] = rotate(t2 - t3, turns[2u * f.z], direction);
+  }
+}
+
+fn stage4(lid: u32, points: u32, count: u32, s: u32, src: u32, dst: u32, direction: f32) {
+  let span = points / 4u;
   for (var b = lid; b < count / 4u; b += 64u) {
-    let h = b & (quarter - 1u);
-    let first = 4u * (b - h);
-    let q = h & (stride - 1u);
-    let turn = h - q;
-    let at = src + first + h;
-    let x0 = line[at];
-    let x1 = line[at + quarter];
-    let x2 = line[at + 2u * quarter];
-    let x3 = line[at + 3u * quarter];
+    let f = butterfly(b, points, 4u, s, src, dst);
+    let x0 = line[f.x];
+    let x1 = line[f.x + span];
+    let x2 = line[f.x + 2u * span];
+    let x3 = line[f.x + 3u * span];
     let s02 = x0 + x2;
     let d02 = x0 - x2;
     let s13 = x1 + x3;
-    let d13 = x1 - x3;
-    // -+i (x1 - x3)
-    let j13 = direction * vec2<f32>(d13.y, -d13.x);
-    // Outputs q + s (4 p + c); the twiddle indices are c p s = c (h - q),
-    // and the table's second half is minus its first.
-    let out = dst + first + 4u * h - 3u * q;
-    let wrapped = 3u * turn >= 2u * quarter;
-    let w3 = turns[3u * turn - select(0u, 2u * quarter, wrapped)];
-    line[out] = s02 + s13;
-    line[out + stride] = rotate(d02 + j13, turns[turn], direction);
-    line[out + 2u * stride] = rotate(s02 - s13, turns[2u * turn], direction);
-    line[out + 3u * stride] = rotate(d02 - j13, select(w3, -w3, wrapped), direction);
+    let j13 = minus_i(x1 - x3, direction);
+    line[f.y] = s02 + s13;
+    line[f.y + s] = rotate(d02 + j13, turns[f.z], direction);
+    line[f.y + 2u * s] = rotate(s02 - s13, turns[2u * f.z], direction);
+    line[f.y + 3u * s] = rotate(d02 - j13, turns[3u * f.z], direction);
   }
 }
 
-// The stages that resolve bits `first..last` of the transform, on the buffer
-// at `start`; returns where the result is. `direction` is 1 for the forward
-// transform and -1 for the (unnormalised) inverse. Must be called by every
-// lane: the barriers need uniform control flow, which the loop bounds
+fn stage5(lid: u32, points: u32, count: u32, s: u32, src: u32, dst: u32, direction: f32) {
+  let c1 = 0.30901699437494745;
+  let c2 = -0.8090169943749473;
+  let s1 = 0.9510565162951535;
+  let s2 = 0.5877852522924732;
+  let span = points / 5u;
+  for (var b = lid; b < count / 5u; b += 64u) {
+    let f = butterfly(b, points, 5u, s, src, dst);
+    let x0 = line[f.x];
+    let x1 = line[f.x + span];
+    let x2 = line[f.x + 2u * span];
+    let x3 = line[f.x + 3u * span];
+    let x4 = line[f.x + 4u * span];
+    let a1 = x1 + x4;
+    let b1 = x1 - x4;
+    let a2 = x2 + x3;
+    let b2 = x2 - x3;
+    let t1 = x0 + c1 * a1 + c2 * a2;
+    let t2 = x0 + c2 * a1 + c1 * a2;
+    let u1 = minus_i(s1 * b1 + s2 * b2, direction);
+    let u2 = minus_i(s2 * b1 - s1 * b2, direction);
+    line[f.y] = x0 + a1 + a2;
+    line[f.y + s] = rotate(t1 + u1, turns[f.z], direction);
+    line[f.y + 2u * s] = rotate(t2 + u2, turns[2u * f.z], direction);
+    line[f.y + 3u * s] = rotate(t2 - u2, turns[3u * f.z], direction);
+    line[f.y + 4u * s] = rotate(t1 - u1, turns[4u * f.z], direction);
+  }
+}
+
+fn stage7(lid: u32, points: u32, count: u32, s: u32, src: u32, dst: u32, direction: f32) {
+  let c1 = 0.6234898018587336;
+  let c2 = -0.22252093395631434;
+  let c3 = -0.900968867902419;
+  let s1 = 0.7818314824680298;
+  let s2 = 0.9749279121818236;
+  let s3 = 0.43388373911755823;
+  let span = points / 7u;
+  for (var b = lid; b < count / 7u; b += 64u) {
+    let f = butterfly(b, points, 7u, s, src, dst);
+    let x0 = line[f.x];
+    let x1 = line[f.x + span];
+    let x2 = line[f.x + 2u * span];
+    let x3 = line[f.x + 3u * span];
+    let x4 = line[f.x + 4u * span];
+    let x5 = line[f.x + 5u * span];
+    let x6 = line[f.x + 6u * span];
+    let a1 = x1 + x6;
+    let b1 = x1 - x6;
+    let a2 = x2 + x5;
+    let b2 = x2 - x5;
+    let a3 = x3 + x4;
+    let b3 = x3 - x4;
+    let t1 = x0 + c1 * a1 + c2 * a2 + c3 * a3;
+    let t2 = x0 + c2 * a1 + c3 * a2 + c1 * a3;
+    let t3 = x0 + c3 * a1 + c1 * a2 + c2 * a3;
+    let u1 = minus_i(s1 * b1 + s2 * b2 + s3 * b3, direction);
+    let u2 = minus_i(s2 * b1 - s3 * b2 - s1 * b3, direction);
+    let u3 = minus_i(s3 * b1 - s1 * b2 + s2 * b3, direction);
+    line[f.y] = x0 + a1 + a2 + a3;
+    line[f.y + s] = rotate(t1 + u1, turns[f.z], direction);
+    line[f.y + 2u * s] = rotate(t2 + u2, turns[2u * f.z], direction);
+    line[f.y + 3u * s] = rotate(t3 + u3, turns[3u * f.z], direction);
+    line[f.y + 4u * s] = rotate(t3 - u3, turns[4u * f.z], direction);
+    line[f.y + 5u * s] = rotate(t2 - u2, turns[5u * f.z], direction);
+    line[f.y + 6u * s] = rotate(t1 - u1, turns[6u * f.z], direction);
+  }
+}
+
+// The radix of the stage that has `n` points of each sequence left.
+fn radix(n: u32) -> u32 {
+  if (n % 4u == 0u) { return 4u; }
+  if (n % 2u == 0u) { return 2u; }
+  if (n % 3u == 0u) { return 3u; }
+  if (n % 5u == 0u) { return 5u; }
+  return 7u;
+}
+
+// The whole transform of `count` elements (whole lines of `points`) on the
+// buffer at `start`; returns where the result is. `direction` is 1 for the
+// forward transform and -1 for the (unnormalised) inverse. Must be called by
+// every lane: the barriers need uniform control flow, which the loop bounds
 // (uniform values) keep.
-fn fft_stages(lid: u32, bits: u32, count: u32, first: u32, last: u32, start: u32,
-              direction: f32) -> u32 {
+fn fft_stages(lid: u32, points: u32, count: u32, start: u32, direction: f32) -> u32 {
   var src = start;
-  var ls = first;
-  while (ls < last) {
-    // An odd number of bits to go: one radix-2 stage makes it even.
-    if (((bits - ls) & 1u) != 0u) {
-      stage2(lid, bits, count, ls, src, LINE - src, direction);
-      ls += 1u;
-    } else {
-      stage4(lid, bits, count, ls, src, LINE - src, direction);
-      ls += 2u;
+  var s = 1u;
+  loop {
+    if (s >= points) { break; }
+    let r = radix(points / s);
+    let dst = LINE - src;
+    switch (r) {
+      case 4u: { stage4(lid, points, count, s, src, dst, direction); }
+      case 2u: { stage2(lid, points, count, s, src, dst, direction); }
+      case 3u: { stage3(lid, points, count, s, src, dst, direction); }
+      case 5u: { stage5(lid, points, count, s, src, dst, direction); }
+      default: { stage7(lid, points, count, s, src, dst, direction); }
     }
     workgroupBarrier();
-    src = LINE - src;
+    src = dst;
+    s *= r;
   }
   return src;
 }
 
-// x forward. Mesh lines z and z + 1 are transformed as one complex line
-// c = a + i b; with C its transform, the transforms of the two real lines
-// are A[k] = (C[k] + conj(C[-k])) / 2 and B[k] = (C[k] - conj(C[-k])) / 2i.
-// Only k <= Kx/2 is stored. The workgroup (z group, y) holds the complex
-// lines of consecutive z pairs: a contiguous block of the charge mesh.
+// x forward. Rows 2j and 2j + 1 are transformed as one complex line
+// c = a + i b; with C its transform, the transforms of the two real rows are
+// A[k] = (C[k] + conj(C[-k])) / 2 and B[k] = (C[k] - conj(C[-k])) / 2i. Only
+// k <= Kx/2 is stored. The workgroup holds the complex lines of consecutive
+// row pairs: a contiguous block of the charge mesh.
 @compute @workgroup_size(64)
 fn fft_x_forward(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
   let points = pc.grid.x;
-  let bits = pc.bits.x;
-  let lines = lines_per_group(points, pc.grid.z / 2u);
+  let rows = pc.rows.x;
+  let lines = lines_per_group(points, pc.rows.y);
+  let row0 = 2u * lines * wide_index(group);
+  if (row0 >= rows) { return; }
   let count = lines * points;
-  let z0 = 2u * lines * group.x;
-  let row0 = group.y * pc.grid.z + z0;
-  // Four consecutive x per lane and step: one element of each of the two
-  // real lines, read and cleared whole.
-  let quads = points / 4u;
-  for (var u = lid; u < count / 4u; u += 64u) {
-    let at = (row0 + 2u * (u >> (bits - 2u))) * quads + (u & (quads - 1u));
-    let re = MESH_UNIT * vec4<f32>(bitcast<vec4<i32>>(charge_quads[at]));
-    let im = MESH_UNIT * vec4<f32>(bitcast<vec4<i32>>(charge_quads[at + quads]));
-    charge_quads[at] = vec4<u32>(0u);
-    charge_quads[at + quads] = vec4<u32>(0u);
-    line[4u * u] = vec2<f32>(re.x, im.x);
-    line[4u * u + 1u] = vec2<f32>(re.y, im.y);
-    line[4u * u + 2u] = vec2<f32>(re.z, im.z);
-    line[4u * u + 3u] = vec2<f32>(re.w, im.w);
+  // One element of each of the two rows per lane and step, lanes along x;
+  // a row past the last one (the partner of an odd last row, or a line the
+  // workgroup does not need) reads as zero.
+  for (var e = lid; e < count; e += 64u) {
+    let l = e / points;
+    let x = e - l * points;
+    let ra = row0 + 2u * l;
+    var value = vec2<f32>(0.0);
+    if (ra < rows) {
+      let at = ra * points + x;
+      value.x = MESH_UNIT * f32(bitcast<i32>(charge_words[at]));
+      charge_words[at] = 0u;
+      if (ra + 1u < rows) {
+        value.y = MESH_UNIT * f32(bitcast<i32>(charge_words[at + points]));
+        charge_words[at + points] = 0u;
+      }
+    }
+    line[e] = value;
   }
-  load_turns(lid, bits);
+  load_turns(lid, 0u, points);
   workgroupBarrier();
-  let done = fft_stages(lid, bits, count, 0u, bits, 0u, 1.0);
-  // One real line per lane and step: lanes take neighbouring z, which are
-  // neighbours in the half spectrum.
+  let done = fft_stages(lid, points, count, 0u, 1.0);
+  // One real row per lane and step: lanes take neighbouring rows, which are
+  // neighbours (consecutive z) in the half spectrum.
   let reals = 2u * lines;
-  let real_bits = countTrailingZeros(reals);
   let outputs = (points / 2u + 1u) * reals;
   for (var i = lid; i < outputs; i += 64u) {
-    let zr = i & (reals - 1u);
-    let k = i >> real_bits;
+    let k = i / reals;
+    let zr = i - k * reals;
+    let row = row0 + zr;
+    if (row >= rows) { continue; }
     let first = done + (zr >> 1u) * points;
     let direct = line[first + k];
-    let other = line[first + ((points - k) & (points - 1u))];
+    let other = line[first + select(points - k, 0u, k == 0u)];
     let mirror = vec2<f32>(other.x, -other.y);
     let odd = direct - mirror;
     let value = select(direct + mirror, vec2<f32>(odd.y, -odd.x), (zr & 1u) != 0u);
-    spectrum[(k * pc.grid.y + group.y) * pc.grid.z + z0 + zr] = 0.5 * value;
+    let y = row / pc.grid.z;
+    let z = row - y * pc.grid.z;
+    spectrum[(k * pc.grid.y + y) * pc.grid.z + z] = 0.5 * value;
   }
 }
 
@@ -359,111 +471,88 @@ fn fft_x_forward(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocat
 @compute @workgroup_size(64)
 fn fft_y(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
   let points = pc.grid.y;
-  let bits = pc.bits.y;
   let stride = pc.grid.z;
   let lines = lines_per_group(points, stride);
-  let line_bits = countTrailingZeros(lines);
+  let z0 = lines * group.x;
+  let valid = min(lines, stride - z0);
   let count = lines * points;
-  let base = group.y * points * stride + lines * group.x;
+  let base = group.y * points * stride + z0;
   for (var i = lid; i < count; i += 64u) {
-    let l = i & (lines - 1u);
-    let y = i >> line_bits;
-    line[l * points + y] = spectrum[base + y * stride + l];
+    let y = i / lines;
+    let l = i - y * lines;
+    var value = vec2<f32>(0.0);
+    if (l < valid) { value = spectrum[base + y * stride + l]; }
+    line[l * points + y] = value;
   }
-  load_turns(lid, bits);
+  load_turns(lid, pc.grid.x, points);
   workgroupBarrier();
-  let done = fft_stages(lid, bits, count, 0u, bits, 0u, select(1.0, -1.0, INVERSE));
+  let done = fft_stages(lid, points, count, 0u, select(1.0, -1.0, INVERSE));
   for (var i = lid; i < count; i += 64u) {
-    let l = i & (lines - 1u);
-    let y = i >> line_bits;
-    spectrum[base + y * stride + l] = line[done + l * points + y];
+    let y = i / lines;
+    let l = i - y * lines;
+    if (l < valid) { spectrum[base + y * stride + l] = line[done + l * points + y]; }
   }
 }
 
-// Frequency of mesh index `k`: indices in the upper half are negative.
+// Frequency of mesh index `k`: indices above K/2 are negative.
 fn frequency(k: u32, points: u32) -> f32 {
   return select(f32(k), f32(k) - f32(points), 2u * k > points);
 }
 
 var<workgroup> sums: array<vec2<f32>, 64>;
 
-// One mode of the line with squared frequency `m2_xy` in x and y: `value`
-// times the influence function
-//   G(m) = C exp(-pi^2 m^2 / alpha^2) / (pi V m^2 |b(m)|^2),  m = k / L,
-// of which `scale` holds the factors that do not depend on kz. With
-// COMPUTE_ENERGY the mode's energy `weight` G |S|^2 and its virial
-// e (1 - 2 pi^2 m^2 / alpha^2) are added to `total`.
-fn convolve_mode(value: vec2<f32>, k: u32, m2_xy: f32, scale: f32, weight: f32,
-                 total: ptr<function, vec2<f32>>) -> vec2<f32> {
-  let factor = PI * PI / (pc.box_.w * pc.box_.w);
-  let mz = frequency(k, pc.grid.z) / pc.box_.z;
-  let m2 = m2_xy + mz * mz;
-  var g = 0.0;
-  // The m = 0 term is the uniform background, not part of this sum.
-  if (m2 > 0.0) {
-    g = scale * moduli[pc.grid.x + pc.grid.y + k] * exp(-factor * m2) / m2;
-  }
-  if (COMPUTE_ENERGY) {
-    let energy = weight * g * dot(value, value);
-    *total += vec2<f32>(energy, energy * (1.0 - 2.0 * factor * m2));
-  }
-  return g * value;
-}
-
 // z forward, influence function, z inverse: the workgroup (ky group, kx)
 // holds the lines of consecutive ky, a contiguous block of the half
-// spectrum. The influence function multiplies the outputs of the last
-// forward stage, a radix-4 one whose twiddles are all 1. With COMPUTE_ENERGY
-// the energy 1/2 sum G |S|^2 and the virial of these lines are returned by
-// lane 0; a line with 0 < kx < Kx/2 stands for its mirror image too.
+// spectrum. Between the transforms every mode is multiplied by
+//   G(m) = C exp(-pi^2 m^2 / alpha^2) / (pi V m^2 |b(m)|^2),  m = k / L.
+// With COMPUTE_ENERGY the energy 1/2 sum G |S|^2 and the virial
+// e (1 - 2 pi^2 m^2 / alpha^2) of these lines are returned by lane 0; a line
+// with 0 < kx < Kx/2 stands for its mirror image too.
 fn convolve_z(group: vec3<u32>, lid: u32) -> vec2<f32> {
   let points = pc.grid.z;
-  let bits = pc.bits.z;
-  let quarter = points >> 2u;
   let lines = lines_per_group(points, pc.grid.y);
   let count = lines * points;
   let first_ky = lines * group.x;
+  let valid = min(lines, pc.grid.y - first_ky) * points;
   let base = (group.y * pc.grid.y + first_ky) * points;
-  for (var e = lid; e < count; e += 64u) { line[e] = spectrum[base + e]; }
-  load_turns(lid, bits);
+  for (var e = lid; e < count; e += 64u) {
+    var value = vec2<f32>(0.0);
+    if (e < valid) { value = spectrum[base + e]; }
+    line[e] = value;
+  }
+  load_turns(lid, pc.grid.x + pc.grid.y, points);
   workgroupBarrier();
-  let done = fft_stages(lid, bits, count, 0u, bits - 2u, 0u, 1.0);
-  let scaled = LINE - done;
+  let done = fft_stages(lid, points, count, 0u, 1.0);
 
   let lengths = pc.box_.xyz;
+  let factor = PI * PI / (pc.box_.w * pc.box_.w);
   let mx = f32(group.y) / lengths.x;
   let prefactor = COULOMB / (PI * lengths.x * lengths.y * lengths.z) * moduli[group.y];
   let weight = select(1.0, 0.5, group.y == 0u || 2u * group.y == pc.grid.x);
   var total = vec2<f32>(0.0);
-  for (var b = lid; b < count / 4u; b += 64u) {
-    let h = b & (quarter - 1u);
-    let first = 4u * (b - h);
-    let ky = first_ky + (first >> bits);
+  for (var e = lid; e < valid; e += 64u) {
+    let l = e / points;
+    let kz = e - l * points;
+    let ky = first_ky + l;
     let my = frequency(ky, pc.grid.y) / lengths.y;
-    let m2_xy = mx * mx + my * my;
-    let scale = prefactor * moduli[pc.grid.x + ky];
-    let at = done + first + h;
-    let x0 = line[at];
-    let x1 = line[at + quarter];
-    let x2 = line[at + 2u * quarter];
-    let x3 = line[at + 3u * quarter];
-    let s02 = x0 + x2;
-    let d02 = x0 - x2;
-    let s13 = x1 + x3;
-    let d13 = x1 - x3;
-    let j13 = vec2<f32>(d13.y, -d13.x);
-    let out = scaled + first + h;
-    line[out] = convolve_mode(s02 + s13, h, m2_xy, scale, weight, &total);
-    line[out + quarter] =
-      convolve_mode(d02 + j13, h + quarter, m2_xy, scale, weight, &total);
-    line[out + 2u * quarter] =
-      convolve_mode(s02 - s13, h + 2u * quarter, m2_xy, scale, weight, &total);
-    line[out + 3u * quarter] =
-      convolve_mode(d02 - j13, h + 3u * quarter, m2_xy, scale, weight, &total);
+    let mz = frequency(kz, points) / lengths.z;
+    let m2 = mx * mx + my * my + mz * mz;
+    let value = line[done + e];
+    var g = 0.0;
+    // The m = 0 term is the uniform background, not part of this sum.
+    if (m2 > 0.0) {
+      g = prefactor * moduli[pc.grid.x + ky] * moduli[pc.grid.x + pc.grid.y + kz]
+        * exp(-factor * m2) / m2;
+    }
+    if (COMPUTE_ENERGY) {
+      let energy = weight * g * dot(value, value);
+      total += vec2<f32>(energy, energy * (1.0 - 2.0 * factor * m2));
+    }
+    line[done + e] = g * value;
   }
   workgroupBarrier();
-  let back = fft_stages(lid, bits, count, 0u, bits, scaled, -1.0);
-  for (var e = lid; e < count; e += 64u) { spectrum[base + e] = line[back + e]; }
+  let back = fft_stages(lid, points, count, done, -1.0);
+  for (var e = lid; e < valid; e += 64u) { spectrum[base + e] = line[back + e]; }
 
   if (COMPUTE_ENERGY) {
     sums[lid] = total;
@@ -495,41 +584,53 @@ fn fft_z_energy(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocati
   }
 }
 
-// x inverse. The workgroup (z group, y) rebuilds the complex lines A + i B
-// of the real lines z and z + 1 from their half spectra (the mirror half is
-// conj(A) + i conj(B)), transforms them and stores the real part as line z
-// and the imaginary part as line z + 1 of the potential.
+// x inverse. The workgroup rebuilds the complex lines A + i B of the real
+// rows 2j and 2j + 1 from their half spectra (the mirror half is
+// conj(A) + i conj(B)), transforms them and stores the real part as row 2j
+// and the imaginary part as row 2j + 1 of the potential.
 @compute @workgroup_size(64)
 fn fft_x_inverse(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
   let points = pc.grid.x;
-  let bits = pc.bits.x;
-  let half = points >> 1u;
-  let lines = lines_per_group(points, pc.grid.z / 2u);
-  let line_bits = countTrailingZeros(lines);
+  let rows = pc.rows.x;
+  let lines = lines_per_group(points, pc.rows.y);
+  let row0 = 2u * lines * wide_index(group);
+  if (row0 >= rows) { return; }
   let count = lines * points;
-  let z0 = 2u * lines * group.x;
-  let row0 = group.y * pc.grid.z + z0;
-  // One complex line per lane and step: lanes take neighbouring z pairs.
-  let inputs = (half + 1u) * lines;
+  // One complex line per lane and step: lanes take neighbouring row pairs.
+  let inputs = (points / 2u + 1u) * lines;
   for (var i = lid; i < inputs; i += 64u) {
-    let l = i & (lines - 1u);
-    let k = i >> line_bits;
-    let at = (k * pc.grid.y + group.y) * pc.grid.z + z0 + 2u * l;
-    let a = spectrum[at];
-    let b = spectrum[at + 1u];
+    let k = i / lines;
+    let l = i - k * lines;
+    let ra = row0 + 2u * l;
+    var a = vec2<f32>(0.0);
+    var b = vec2<f32>(0.0);
+    if (ra < rows) {
+      let y = ra / pc.grid.z;
+      let z = ra - y * pc.grid.z;
+      a = spectrum[(k * pc.grid.y + y) * pc.grid.z + z];
+      if (ra + 1u < rows) {
+        // z + 1, or z = 0 of the next y: the next row either way.
+        let y1 = (ra + 1u) / pc.grid.z;
+        let z1 = ra + 1u - y1 * pc.grid.z;
+        b = spectrum[(k * pc.grid.y + y1) * pc.grid.z + z1];
+      }
+    }
     line[l * points + k] = vec2<f32>(a.x - b.y, a.y + b.x);
-    if (k != 0u && k != half) {
+    if (k != 0u && 2u * k != points) {
       line[l * points + points - k] = vec2<f32>(a.x + b.y, b.x - a.y);
     }
   }
-  load_turns(lid, bits);
+  load_turns(lid, 0u, points);
   workgroupBarrier();
-  let done = fft_stages(lid, bits, count, 0u, bits, 0u, -1.0);
+  let done = fft_stages(lid, points, count, 0u, -1.0);
   for (var e = lid; e < count; e += 64u) {
+    let l = e / points;
+    let x = e - l * points;
+    let ra = row0 + 2u * l;
+    if (ra >= rows) { continue; }
     let value = line[done + e];
-    let at = (row0 + 2u * (e >> bits)) * points + (e & (points - 1u));
-    potential[at] = value.x;
-    potential[at + points] = value.y;
+    potential[ra * points + x] = value.x;
+    if (ra + 1u < rows) { potential[(ra + 1u) * points + x] = value.y; }
   }
 }
 
@@ -554,18 +655,17 @@ fn gather(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_ind
       valid = true;
       let s = spline(p);
       let grid = pc.grid.xyz;
-      let mask = grid - vec3<u32>(1u);
       let jx = lid & 3u;
-      let x = (s.cell.x + jx) & mask.x;
+      let x = wrap(s.cell.x + jx, grid.x);
       // Sums over the lane's 16 points with the weights of y and z: plain,
       // differentiated along y, differentiated along z.
       var sum = vec3<f32>(0.0);
       for (var jy = 0u; jy < 4u; jy++) {
-        let y = (s.cell.y + jy) & mask.y;
+        let y = wrap(s.cell.y + jy, grid.y);
         var value = 0.0;
         var slope = 0.0;
         for (var jz = 0u; jz < 4u; jz++) {
-          let z = (s.cell.z + jz) & mask.z;
+          let z = wrap(s.cell.z + jz, grid.z);
           let phi = potential[(y * grid.z + z) * grid.x + x];
           value += s.tz[jz] * phi;
           slope += s.dz[jz] * phi;

@@ -850,17 +850,18 @@ impl ResidentPbc {
         let tile_bytes = tile_plan.as_ref().map_or(0, |(tile_packing, sizing)| {
             TileEngine::allocation_bytes(sizing, tile_packing)
         });
-        // The device transforms in radix 2: every axis takes the next power
-        // of two above the requested mesh, so the mesh is never coarser.
+        // The device transforms meshes whose sizes have no prime factor
+        // above 7, as the CPU engine does: the requested mesh is used as it
+        // is, and an axis it cannot take gets the next size up, so the mesh
+        // is never coarser.
         let mesh_sizing = pme
             .map(|(_, grid)| {
                 let mut points = [0u32; 3];
                 for (device, requested) in points.iter_mut().zip(grid) {
                     *device = u32::try_from(requested)
                         .ok()
-                        .and_then(u32::checked_next_power_of_two)
-                        .ok_or(Error::Capacity)?
-                        .max(16);
+                        .and_then(crate::pbc_pme::device_points)
+                        .ok_or(Error::Capacity)?;
                 }
                 PmeSizing::with_grid(n, points)
             })
