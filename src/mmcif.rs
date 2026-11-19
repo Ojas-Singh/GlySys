@@ -555,12 +555,17 @@ impl<'b, 'a> Entry<'b, 'a> {
                     .map(str::to_string)
             })
             .unwrap_or_default();
+        let lengths = [
+            number("length_a")?,
+            number("length_b")?,
+            number("length_c")?,
+        ];
+        // The 1 Å placeholder of NMR and electron-microscopy entries.
+        if lengths == [1.0; 3] {
+            return None;
+        }
         Some(UnitCell {
-            lengths: [
-                number("length_a")?,
-                number("length_b")?,
-                number("length_c")?,
-            ],
+            lengths,
             angles: [
                 number("angle_alpha")?,
                 number("angle_beta")?,

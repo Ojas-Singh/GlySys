@@ -416,9 +416,18 @@ fn symmetry_pair(line: &str, first: usize, second: usize) -> Option<(String, Str
     (!first.is_empty() || !second.is_empty()).then(|| (first.to_string(), second.to_string()))
 }
 
-/// CRYST1: a, b, c, alpha, beta, gamma, space group, Z.
+/// CRYST1: a, b, c, alpha, beta, gamma, space group, Z. The 1 Å cubic
+/// cell PDB files of NMR and electron-microscopy structures carry
+/// (`CRYST1    1.000    1.000    1.000  90.00  90.00  90.00 P 1`) is no
+/// unit cell (their mmCIF files have no `_cell`), so it is not kept.
 fn parse_cryst1(line: &str) -> Option<UnitCell> {
     let number = |start, end| field(line, start, end).trim().parse::<f64>().ok();
+    if [number(6, 15), number(15, 24), number(24, 33)]
+        .iter()
+        .all(|length| *length == Some(1.0))
+    {
+        return None;
+    }
     Some(UnitCell {
         lengths: [number(6, 15)?, number(15, 24)?, number(24, 33)?],
         angles: [number(33, 40)?, number(40, 47)?, number(47, 54)?],
