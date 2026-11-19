@@ -195,14 +195,18 @@ struct CommonArgs {
     seed: Option<u64>,
     /// Hydrogen mass repartitioning for this run: every hydrogen carries
     /// FACTOR x 1.008 Da, taken from its heavy atom (default 3: 3.024 Da,
-    /// which allows a 4 fs time step), on a box prepared without it. Water is
-    /// left alone unless --hmr-water is given. A resume keeps the
-    /// checkpoint's masses.
+    /// which allows a 4 fs time step), on a box prepared without it. The
+    /// water is repartitioned too for the leap-frog Nose-Hoover integrator
+    /// above 2 fs (GROMACS' rule) and left alone otherwise (ParmEd's rule,
+    /// as `prepare --hmr`); --hmr-water decides it explicitly. A resume keeps
+    /// the checkpoint's masses.
     #[arg(long, value_name = "FACTOR", num_args = 0..=1, default_missing_value = "3")]
     hmr: Option<f64>,
-    /// Repartition the water hydrogens too (as GROMACS' mass-repartition-factor).
-    #[arg(long, requires = "hmr")]
-    hmr_water: bool,
+    /// Repartition the water hydrogens too (true), or leave them at 1.008 Da
+    /// (false), whatever the integrator. Without it the integrator and time
+    /// step decide (see --hmr).
+    #[arg(long, requires = "hmr", value_name = "BOOL", num_args = 0..=1, default_missing_value = "true")]
+    hmr_water: Option<bool>,
     /// Time step in fs, replacing the protocol's (for example 4 with --hmr).
     #[arg(long)]
     timestep_fs: Option<f64>,
@@ -519,12 +523,12 @@ fn apply_cli_overrides(
     if let Some(seed) = common.seed {
         protocol.seed = seed;
     }
-    if let Some(factor) = common.hmr {
-        protocol.mass_repartition_factor = Some(factor);
-        protocol.mass_repartition_water = common.hmr_water;
-    }
     if let Some(timestep_fs) = common.timestep_fs {
         protocol.timestep_fs = timestep_fs;
+    }
+    // after the time step: the water rule depends on it
+    if let Some(factor) = common.hmr {
+        protocol.set_mass_repartitioning(factor, common.hmr_water);
     }
     protocol
         .validate()
@@ -549,7 +553,7 @@ fn note_light_water(system: &ParameterizedSystem, protocol: &SimulationProtocol)
         });
     if light {
         eprintln!(
-            "note: leap-frog Nose-Hoover at {} fs with 1.008 Da water hydrogens runs water translation cold and the box dense; repartition the water too (--hmr-water, or mass-repartition-factor in the .mdp, as GROMACS does)",
+            "note: leap-frog Nose-Hoover at {} fs with 1.008 Da water hydrogens runs water translation cold and the box dense; repartition the water too (--hmr does for this integrator unless --hmr-water false; or mass-repartition-factor in the .mdp, as GROMACS does)",
             protocol.timestep_fs
         );
     }
@@ -1695,6 +1699,98 @@ fn benchmark_replicas(
     }
     println!("{}", String::from_utf8(json).expect("JSON is UTF-8"));
     Ok(())
+}
+
+#[cfg(test)]
+mod hmr_cli_tests {
+    use super::*;
+    use glysys_dynamics::{
+        ConstraintModel, ElectrostaticsModel, Ensemble, PressureCoupling, Thermostat,
+        ThermostatGroup,
+    };
+
+    fn common(extra: &[&str]) -> CommonArgs {
+        let mut args = vec!["glysys-md", "run", "--input", "in", "--output", "out"];
+        args.extend_from_slice(extra);
+        let Command::Run(run) = Cli::try_parse_from(args).unwrap().command else {
+            panic!("parsed as another command");
+        };
+        run.common
+    }
+
+    fn langevin() -> SimulationProtocol {
+        SimulationProtocol {
+            solvent: glysys_dynamics::SolventModel::Explicit,
+            constraints: ConstraintModel::Settle,
+            thermostat: Thermostat::Langevin,
+            cutoff_angstrom: Some(9.0),
+            rf_dielectric: Some(78.5),
+            ..Default::default()
+        }
+    }
+
+    /// The GOTW recipe's integrator: leap-frog with Nose-Hoover and
+    /// Parrinello-Rahman.
+    fn leapfrog() -> SimulationProtocol {
+        let group = |name: &str| ThermostatGroup {
+            name: name.into(),
+            tau_ps: 1.0,
+            reference_temperature_k: 300.0,
+        };
+        SimulationProtocol {
+            thermostat: Thermostat::NoseHoover,
+            electrostatics: ElectrostaticsModel::Pme,
+            equilibration_ensemble: Ensemble::Nvt,
+            production_ensemble: Ensemble::Npt,
+            pressure_coupling: PressureCoupling::ParrinelloRahman,
+            pressure_tau_ps: Some(5.0),
+            pressure_compressibility_bar_inverse: vec![4.5e-5],
+            thermostat_groups: vec![group("WAT"), group("System_&_!WAT")],
+            com_mode: Some("linear".into()),
+            com_groups: vec!["WAT".into(), "System_&_!WAT".into()],
+            dispersion_correction: true,
+            rf_dielectric: None,
+            ..langevin()
+        }
+    }
+
+    /// `--hmr` follows GROMACS' rule (water too) for the leap-frog
+    /// integrator above 2 fs and ParmEd's otherwise; `--hmr-water` decides
+    /// it either way.
+    #[test]
+    fn run_time_repartitioning_takes_the_water_for_leapfrog_above_2_fs() {
+        let resolved = |protocol: SimulationProtocol, extra: &[&str]| {
+            let protocol = apply_cli_overrides(protocol, &common(extra)).unwrap();
+            (
+                protocol.mass_repartition_factor,
+                protocol.mass_repartition_water,
+            )
+        };
+        let four = ["--hmr", "--timestep-fs", "4"];
+        assert_eq!(resolved(leapfrog(), &four), (Some(3.0), true));
+        assert_eq!(resolved(leapfrog(), &["--hmr"]), (Some(3.0), false));
+        assert_eq!(resolved(langevin(), &four), (Some(3.0), false));
+        let mut lf_middle = langevin();
+        lf_middle.langevin_discretization = glysys_dynamics::LangevinDiscretization::LfMiddle;
+        assert_eq!(resolved(lf_middle, &four), (Some(3.0), false));
+        // the explicit choice wins, in both directions
+        let mut off = four.to_vec();
+        off.extend(["--hmr-water", "false"]);
+        assert_eq!(resolved(leapfrog(), &off), (Some(3.0), false));
+        assert_eq!(
+            resolved(langevin(), &["--hmr", "--timestep-fs", "4", "--hmr-water"]),
+            (Some(3.0), true)
+        );
+        assert_eq!(
+            resolved(leapfrog(), &["--hmr", "2.5", "--timestep-fs", "4"]),
+            (Some(2.5), true)
+        );
+        // without --hmr nothing is repartitioned, and --hmr-water needs it
+        assert_eq!(resolved(leapfrog(), &["--timestep-fs", "2"]), (None, false));
+        let mut args = vec!["glysys-md", "run", "--input", "in", "--output", "out"];
+        args.extend(["--hmr-water"]);
+        assert!(Cli::try_parse_from(args).is_err());
+    }
 }
 
 #[cfg(test)]

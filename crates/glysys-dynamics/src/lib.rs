@@ -373,6 +373,31 @@ impl SimulationProtocol {
         self.solvent == SolventModel::Explicit && self.thermostat == Thermostat::NoseHoover
     }
 
+    /// Whether hydrogen mass repartitioning asked for at run time takes the
+    /// water too when the caller does not say: GROMACS' rule (water too) for
+    /// the leap-frog Nose-Hoover integrator above 2 fs, ParmEd's (water left
+    /// alone) otherwise. That integrator holds the kinetic energy of
+    /// half-step velocities at the target, and at 4 fs that energy overstates
+    /// the librations of water whose hydrogens keep 1.008 Da: on a glycan box
+    /// such water translated 1.5 K cold and the box was 0.1% denser than at
+    /// 2 fs, and repartitioning the water removed both. Preparation
+    /// (`prepare --hmr`) keeps ParmEd's rule, which the Langevin integrators
+    /// and other engines expect of an Amber file.
+    pub fn repartitions_water_by_default(&self) -> bool {
+        self.uses_leapfrog() && self.timestep_fs > 2.0 * (1. + 1e-9)
+    }
+
+    /// Ask for hydrogen mass repartitioning at run time (`glysys-md run
+    /// --hmr`): every hydrogen carries `factor` x 1.008 Da. `water` says
+    /// whether the water hydrogens are repartitioned too; `None` follows
+    /// [`Self::repartitions_water_by_default`] for this protocol's
+    /// integrator and time step, so set the time step first.
+    pub fn set_mass_repartitioning(&mut self, factor: f64, water: Option<bool>) {
+        self.mass_repartition_factor = Some(factor);
+        self.mass_repartition_water =
+            water.unwrap_or_else(|| self.repartitions_water_by_default());
+    }
+
     /// Return the execution stages without mutating the compatibility fields.
     pub fn execution_stages(&self) -> Vec<SimulationStage> {
         self.stages.clone().unwrap_or_else(|| {
