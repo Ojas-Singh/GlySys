@@ -89,6 +89,12 @@ Output changes:
   fixed-point sums (2^31 kcal/mol) instead of returning a clamped or wrapped
   value; GPU-scored minimisation of a freshly solvated box ended at
   1e11-1e14 kcal/mol because of it.
+- GPU readbacks wait for the submitted work before copying: on the GB10 a
+  snapshot copied right behind a BAOAB batch of a 7,743-atom box now and
+  then held velocities off their constraints (every water), and the run
+  stopped.
+- `glysys-md` observables report the temperature its frames report
+  (`ExecutionSession::reported_kinetic_energy`).
 
 ## 0.1.2 - 2026-10-15
 
