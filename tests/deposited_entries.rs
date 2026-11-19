@@ -490,3 +490,17 @@ fn a_chain_end_residue_with_only_its_nitrogen_is_removed() {
     assert!(prepared.atoms().iter().any(|atom| atom.name() == "OXT"));
     assert!(prepared.report().solute_charge.abs() < 1.0e-6);
 }
+
+/// D19: bonds inside a residue come from its template or chemical component
+/// definition.  The repaired file's CONECT records (distance bonding) list
+/// the hydrogen on 1UWF's distorted glycerol C2 as bonded to O2 and C3 too;
+/// preparation took them as bonds ("no small-molecule bond O2-H2").
+#[test]
+fn conect_records_inside_a_residue_are_not_bonds() {
+    let pdb = include_str!("fixtures/prepare/1uwf_distorted_glycerol.pdb");
+    let prepared = builder(ccd(&["GOL"]), true).prepare_pdb_str(pdb).unwrap();
+    assert_eq!(prepared.atom_count(), 14);
+    // C3H8O3: 13 bonds.
+    assert_eq!(prepared.bonds().len(), 13);
+    assert!(!has_bond_between(&prepared, "A/GOL1160/O2", "A/GOL1160/H2"));
+}

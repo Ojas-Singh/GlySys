@@ -894,12 +894,17 @@ impl SystemBuilder {
                 bonds.push([first, second]);
             }
         }
-        // PDB-declared bonds and conservative carbohydrate/attachment distance bonds.
+        // PDB-declared bonds and conservative carbohydrate/attachment distance
+        // bonds.  Bonds inside a residue come from its template or chemical
+        // component definition: CONECT records within one residue are not
+        // used (a repaired file's CONECT can hold a hydrogen next to a
+        // distorted group, 1UWF GOL H2-O2).
         for (first_serial, second_serial) in &parsed.conect {
             if let (Some(&first), Some(&second)) = (
                 serial_to_atom.get(first_serial),
                 serial_to_atom.get(second_serial),
-            ) {
+            ) && atoms[first].residue != atoms[second].residue
+            {
                 bonds.push([first, second]);
             }
         }
