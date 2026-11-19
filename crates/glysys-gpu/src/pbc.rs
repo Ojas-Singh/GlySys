@@ -2025,6 +2025,17 @@ impl ResidentPbc {
             busy: &self.staging_busy[slot],
             mapped: false,
         };
+        // Let the submitted work finish before the copy is submitted. On
+        // the GB10 (NVIDIA Vulkan, wgpu 26) a snapshot copied right behind a
+        // BAOAB batch of a 7,743-atom box now and then held velocities off
+        // their constraints, every water by tens of A/ps, as if copied
+        // before the batch's last RATTLE (four of four 30 ps runs stopped
+        // on it, none of eight with this wait). The copy waits for the work
+        // anyway.
+        #[cfg(not(target_arch = "wasm32"))]
+        self.device
+            .poll(wgpu::PollType::Wait)
+            .map_err(|e| Error::Execution(e.to_string()))?;
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {

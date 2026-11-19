@@ -1215,6 +1215,66 @@ fn resident_baoab_keeps_a_constrained_glycan_at_the_bath_temperature() {
     });
 }
 
+/// Snapshots read right behind a resident BAOAB batch must hold the state of
+/// the end of the batch. On the GB10 a 7,743-atom box now and then read back
+/// velocities off their constraints for every water (tens of A/ps) without
+/// a device status, until the readback waited for the submitted work. A
+/// stress run of about four minutes on a physical adapter.
+#[test]
+#[ignore = "GPU stress run of several minutes"]
+fn resident_baoab_snapshots_hold_rigid_water_velocities() {
+    pollster::block_on(async {
+        let _guard = gpu_test_guard();
+        let system = SystemBuilder::new(BuildOptions::default())
+            .unwrap()
+            .prepare_pdb_str(include_str!("../../../example/gotw-a9e1ab91.pdb"))
+            .unwrap();
+        let cutoff = 9.0;
+        let box_xyz = system.box_angstrom().map(|v| v as f32);
+        for seed in 2..6 {
+            let protocol = SimulationProtocol {
+                solvent: SolventModel::Explicit,
+                constraints: ConstraintModel::Settle,
+                thermostat: Thermostat::Langevin,
+                timestep_fs: 2.0,
+                minimization_iterations: 200,
+                equilibration_ensemble: Ensemble::Nvt,
+                production_ensemble: Ensemble::Nvt,
+                equilibration_steps: 0,
+                production_steps: 1,
+                save_every: 1,
+                friction_per_ps: 1.0,
+                cutoff_angstrom: Some(cutoff),
+                rf_dielectric: Some(78.5),
+                seed,
+                ..Default::default()
+            };
+            let cpu = ExplicitSimulation::new(&system, protocol).unwrap();
+            let mut gpu = setup(&system, cutoff, 1.5).await.gpu;
+            gpu.initialize_dynamics_with_rng(
+                &cpu.state.coordinates,
+                &cpu.state.velocities,
+                box_xyz,
+                0.002,
+                &cpu.state.resident_rng.as_ref().unwrap().words,
+            )
+            .unwrap();
+            gpu.energy_and_forces(true).await.unwrap();
+            for batch in 0..600 {
+                gpu.dynamics_steps_nvt(10, 300.0, 1.0).await.unwrap();
+                let (state, _) = gpu.read_dynamics_snapshot(box_xyz).await.unwrap();
+                let residual =
+                    max_water_velocity_error(&system, &state.coordinates, &state.velocities);
+                assert!(
+                    residual < 5e-3,
+                    "seed {seed}, step {}: water velocity residual {residual:e} A/ps",
+                    10 * (batch + 1)
+                );
+            }
+        }
+    });
+}
+
 #[test]
 fn resident_langevin_nvt_keeps_rigid_water_stable() {
     pollster::block_on(async {
