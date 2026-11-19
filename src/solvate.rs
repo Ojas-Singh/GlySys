@@ -26,6 +26,11 @@ const HYDROGEN_ANGSTROM: f64 = 1.6;
 const SEAM_ANGSTROM: f64 = 4.0;
 /// Shifted copies of the template tried, at most, to refill the seams.
 const SEAM_OFFSETS: usize = 48;
+/// A prepared box is refused if two heavy atoms of different molecules, or of
+/// a molecule and its periodic image, are closer than this.
+pub(crate) const HEAVY_ATOM_CONTACT_ANGSTROM: f64 = 2.2;
+/// g/mL per amu/Å³.
+const GRAMS_PER_ML_PER_AMU_PER_A3: f64 = 1.660_539_066_60;
 
 #[derive(Clone)]
 struct Water {
@@ -594,6 +599,100 @@ impl PeriodicGrid {
             }
         }
     }
+}
+
+/// The closest minimum-image contacts of a periodic box and its density.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct BoxCheck {
+    /// Closest pair of any atoms: (distance in Å, atom, atom).
+    pub closest: Option<(f64, usize, usize)>,
+    /// Closest pair of heavy atoms.
+    pub closest_heavy: Option<(f64, usize, usize)>,
+    pub density_g_ml: f64,
+}
+
+/// Contacts of the box as written, by the minimum image: pairs of atoms in
+/// two different molecules, or in one molecule and its periodic image, within
+/// 3 Å. Pairs of solute atoms in the same image are the input's own geometry
+/// (metal coordination, contacts between chains) and are not counted.
+/// Refuses a box with a heavy-atom contact under
+/// [`HEAVY_ATOM_CONTACT_ANGSTROM`]: two molecules in each other or a solute
+/// that reaches its own image.
+pub(crate) fn check_box(system: &System) -> Result<BoxCheck> {
+    const REACH: f64 = 3.0;
+    let box_lengths = system.box_angstrom;
+    let mut grid = PeriodicGrid::new(box_lengths, REACH);
+    for (index, atom) in system.atoms.iter().enumerate() {
+        grid.insert(atom.position, index);
+    }
+    let component = |atom: usize| system.residues[system.atoms[atom].residue].component;
+    let solute = system.solute_atom_count;
+    let mut closest: Option<(f64, usize, usize)> = None;
+    let mut closest_heavy: Option<(f64, usize, usize)> = None;
+    for (index, atom) in system.atoms.iter().enumerate() {
+        grid.visit(atom.position, |other, distance2| {
+            if other <= index || distance2 >= REACH * REACH {
+                return;
+            }
+            let second = &system.atoms[other];
+            let through_image = [
+                (atom.position.x - second.position.x, box_lengths[0]),
+                (atom.position.y - second.position.y, box_lengths[1]),
+                (atom.position.z - second.position.z, box_lengths[2]),
+            ]
+            .iter()
+            .any(|(delta, length)| (delta / length).round() != 0.0);
+            if !through_image
+                && (component(index) == component(other) || (index < solute && other < solute))
+            {
+                return;
+            }
+            let distance = distance2.sqrt();
+            if closest.is_none_or(|(best, _, _)| distance < best) {
+                closest = Some((distance, index, other));
+            }
+            if atom.element != 1
+                && second.element != 1
+                && closest_heavy.is_none_or(|(best, _, _)| distance < best)
+            {
+                closest_heavy = Some((distance, index, other));
+            }
+        });
+    }
+    if let Some((distance, first, second)) = closest_heavy
+        && distance < HEAVY_ATOM_CONTACT_ANGSTROM
+    {
+        return Err(BuildError::BoxContact(format!(
+            "{} and {} are {distance:.3} Å apart by the minimum image (limit {HEAVY_ATOM_CONTACT_ANGSTROM} Å); a solute that reaches its own periodic image needs a larger padding",
+            atom_label(system, first),
+            atom_label(system, second)
+        )));
+    }
+    let mass = system.atoms.iter().map(|atom| atom.mass).sum::<f64>();
+    let volume = box_lengths.iter().product::<f64>();
+    Ok(BoxCheck {
+        closest,
+        closest_heavy,
+        density_g_ml: mass / volume * GRAMS_PER_ML_PER_AMU_PER_A3,
+    })
+}
+
+/// `chain:number residue atom`, e.g. `W:812 WAT O` (`12 ALA CB` without a
+/// chain).
+pub(crate) fn atom_label(system: &System, atom: usize) -> String {
+    let residue = &system.residues[system.atoms[atom].residue];
+    let chain = if residue.chain.is_empty() {
+        String::new()
+    } else {
+        format!("{}:", residue.chain)
+    };
+    format!(
+        "{chain}{}{} {} {}",
+        residue.number,
+        residue.insertion_code.map(String::from).unwrap_or_default(),
+        residue.name,
+        system.atoms[atom].name
+    )
 }
 
 /// An ion of the bath: Na+ and Cl- (Joung-Cheatham), Ca2+ and Mg2+ (Li/Merz

@@ -251,6 +251,9 @@ impl ParameterizedSystem {
         report.chloride_ions = 0;
         report.total_charge = report.solute_charge;
         report.box_angstrom = [0.0; 3];
+        report.closest_contact = None;
+        report.closest_heavy_atom_contact = None;
+        report.density_g_ml = None;
         Self {
             system: solute,
             report,

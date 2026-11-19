@@ -97,6 +97,48 @@ fn solvated_boxes_have_no_clash_by_the_minimum_image() {
 }
 
 #[test]
+fn the_manifest_reports_the_closest_contacts_and_the_density() {
+    let system = prepare(BRANCHED_GLYCAN, padded(9.0)).unwrap();
+    let report = system.report();
+    let all = contacts(&system, 3.0);
+    let closest = all
+        .iter()
+        .copied()
+        .fold(f64::INFINITY, |best, (d, _, _)| best.min(d));
+    let closest_heavy = heavy(&system, &all)
+        .iter()
+        .fold(f64::INFINITY, |best, &(d, _, _)| best.min(d));
+    let contact = report.closest_contact.as_ref().unwrap();
+    let heavy_contact = report.closest_heavy_atom_contact.as_ref().unwrap();
+    assert!((contact.distance_angstrom - closest).abs() < 1e-9);
+    assert!((heavy_contact.distance_angstrom - closest_heavy).abs() < 1e-9);
+    assert!(
+        closest >= 1.6 && closest_heavy >= 2.4,
+        "{closest} {closest_heavy}"
+    );
+    assert!((report.density_g_ml.unwrap() - density_g_ml(&system)).abs() < 1e-12);
+    let manifest: serde_json::Value =
+        serde_json::from_str(&system.bundle_strings().unwrap()["manifest.json"]).unwrap();
+    assert!(manifest["closest_heavy_atom_contact"]["atoms"][1].is_string());
+    assert!(manifest["density_g_ml"].as_f64().unwrap() > 0.9);
+    // a dry system has no box, and the manifest says nothing about one
+    let dry = prepare(
+        DIPEPTIDE,
+        BuildOptions {
+            add_water: false,
+            add_ions: false,
+            ..BuildOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(dry.report().density_g_ml.is_none() && dry.report().closest_contact.is_none());
+    let manifest = &dry.bundle_strings().unwrap()["manifest.json"];
+    assert!(!manifest.contains("density_g_ml") && !manifest.contains("closest_contact"));
+    let solute = system.solute();
+    assert!(solute.report().density_g_ml.is_none());
+}
+
+#[test]
 fn solvated_boxes_start_at_the_template_density() {
     // The tiling left an empty slab under each low face and the seams were
     // not refilled: these boxes started at 0.915 to 0.935 g/mL. Amber's
@@ -109,6 +151,20 @@ fn solvated_boxes_start_at_the_template_density() {
             "padding {padding}: {density:.4} g/mL"
         );
     }
+}
+
+#[test]
+fn prepare_refuses_a_solute_that_reaches_its_own_image() {
+    // At 0.2 Å padding the dipeptide's oxygens are 1.8 Å from their images.
+    let error = prepare(DIPEPTIDE, padded(0.2))
+        .err()
+        .map(|error| error.to_string());
+    assert!(
+        error
+            .as_deref()
+            .is_some_and(|message| message.contains("clash") && message.contains("padding")),
+        "{error:?}"
+    );
 }
 
 #[test]

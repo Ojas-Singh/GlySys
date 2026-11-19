@@ -57,6 +57,27 @@ pub struct BuildReport {
     pub solute_charge: f64,
     pub total_charge: f64,
     pub box_angstrom: [f64; 3],
+    /// Closest contact of the solvated box as prepared, by the minimum image:
+    /// two atoms of different molecules, or of a molecule and its periodic
+    /// image. Pairs of solute atoms in the same image (the input's own
+    /// geometry) are not included. Absent for a dry system.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closest_contact: Option<BoxContact>,
+    /// The same for two heavy atoms; preparation refuses a box where it is
+    /// under 2.2 Å.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closest_heavy_atom_contact: Option<BoxContact>,
+    /// Mass density of the solvated box as prepared, in g/mL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub density_g_ml: Option<f64>,
+}
+
+/// Two atoms of a prepared box and their minimum-image distance.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct BoxContact {
+    pub distance_angstrom: f64,
+    /// `chain:number residue atom` of each atom, e.g. `W:812 WAT O`.
+    pub atoms: [String; 2],
 }
 
 pub(crate) fn force_field_versions() -> BTreeMap<String, String> {

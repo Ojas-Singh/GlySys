@@ -60,7 +60,11 @@ one in the most clashes is removed until none is left, and the seams are
 refilled with waters from shifted copies of the template that clash with
 nothing, up to the number of waters the tiling put clear of the solute, so
 the water starts at the template's density (0.976 g/mL), give or take the
-waters cut at the faces.
+waters cut at the faces. `prepare` checks the box
+as written and refuses one in which two heavy atoms of different molecules, or
+of a molecule and its own image, are closer than 2.2 Å; the manifest gives the
+closest contact, the closest heavy-atom contact and the density
+(`closest_contact`, `closest_heavy_atom_contact`, `density_g_ml`).
 
 `--salt` is the NaCl concentration of the bath the box stands for. The ion
 counts follow SLTCAP (Schmit et al., J. Chem. Theory Comput. 2018, 14, 1823):
@@ -157,7 +161,8 @@ The output bundle contains:
 - `system.top` and `system.gro` for GROMACS (waters as SETTLE)
 - `system.snapshot.json` for lossless native GlySys execution
 - `manifest.json` with options, provenance, detected glycans, system counts,
-  charge, box dimensions, and warnings
+  charge, box dimensions, the closest contacts and density of the box, and
+  warnings
 
 `resolve-mdp` records the supported GOTW settings of one parameter file
 without changing units; settings that would change the model (a force switch,
