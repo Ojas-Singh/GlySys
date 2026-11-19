@@ -2923,6 +2923,48 @@ mod tests {
     }
 
     #[test]
+    fn preparation_minimisation_trials_stay_physical() {
+        // The dipeptide in a 10 A box (1,532 atoms): the steepest-descent and
+        // first L-BFGS trials moved atoms by 0.01-0.1 times their gradient
+        // and reached 4.2e9 kcal/mol from a clash-free start of -3,213; no
+        // atom moves more than 0.1 A per such trial now, and every trial
+        // energy stays below zero (largest -2,412 kcal/mol).
+        let system = solvated_dipeptide_padded(10.0);
+        let protocol = SimulationProtocol {
+            solvent: SolventModel::Explicit,
+            constraints: ConstraintModel::Settle,
+            timestep_fs: 2.0,
+            cutoff_angstrom: Some(9.0),
+            rf_dielectric: Some(78.5),
+            thermostat: Thermostat::Langevin,
+            minimization_iterations: 500,
+            ..SimulationProtocol::default()
+        };
+        let (mut start, mut largest, mut trials) = (None, f64::NEG_INFINITY, 0);
+        ExplicitSimulation::new_with_progress(
+            &system,
+            protocol,
+            |stage, completed, _, energy, _| match stage {
+                "minimize-pre" if completed > 0 => {
+                    start.get_or_insert(energy);
+                }
+                "minimize-pre-trial" | "minimize-trial" => {
+                    largest = f64::max(largest, energy);
+                    trials += 1;
+                }
+                _ => {}
+            },
+        )
+        .unwrap();
+        let start = start.unwrap();
+        assert!(trials > 100, "{trials} trials");
+        assert!(
+            largest < 0.0,
+            "largest trial energy {largest} kcal/mol from {start}"
+        );
+    }
+
+    #[test]
     fn baoab_reports_the_temperature_its_thermostat_holds() {
         // BAOAB stores its velocities after the closing half kick; their
         // kinetic energy is low by about (omega dt/2)^2 per mode, 1.8 K for

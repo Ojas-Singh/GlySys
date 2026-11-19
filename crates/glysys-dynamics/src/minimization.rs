@@ -3,6 +3,15 @@
 use crate::{Result, invalid};
 use glysys_opt::{LbfgsConfig, resumable::LbfgsState};
 
+/// Largest distance an atom moves from one trial point of the preparation
+/// minimisation to the next, Å: GROMACS' default `emstep` (0.01 nm). Without
+/// it the steepest-descent trials moved atoms by 0.01-0.05 times their
+/// gradient, several Å for the strongest contacts of a solvated box, and the
+/// first L-BFGS trial by 0.1 times its gradient, which put trial energies of
+/// clash-free boxes at up to 1e12 kcal/mol (and a GPU evaluator's fixed-point
+/// sums out of range).
+pub const MAX_TRIAL_DISPLACEMENT_ANGSTROM: f64 = 0.1;
+
 #[derive(Clone)]
 enum Phase {
     PrePoint,
@@ -62,6 +71,8 @@ impl PreparationMinimizer {
             &self.point,
             &LbfgsConfig {
                 max_iterations: self.budget,
+                // per coordinate, so an atom moves at most sqrt(3) times this
+                max_coordinate_step: Some(MAX_TRIAL_DISPLACEMENT_ANGSTROM),
                 ..Default::default()
             },
         )?);
@@ -111,6 +122,9 @@ impl PreparationMinimizer {
                     self.gradient = gradient;
                     self.trials = 0;
                     self.phase = Phase::PreTrial;
+                    // no atom moves further than the bound (the atom with
+                    // the largest gradient moves step x max_norm)
+                    self.step = self.step.min(MAX_TRIAL_DISPLACEMENT_ANGSTROM / max_norm);
                     self.trial();
                 }
             }
@@ -275,9 +289,11 @@ mod tests {
     use super::*;
     #[test]
     fn suspended_trials_replay_without_changing_minimum() {
-        let mut optimizer = PreparationMinimizer::new(&[8., -4., 2.], 40, true).unwrap();
+        // 9.2 A from the minimum: about 90 steepest-descent steps of the
+        // 0.1 A bound, then L-BFGS
+        let mut optimizer = PreparationMinimizer::new(&[8., -4., 2.], 400, true).unwrap();
         let mut replay = optimizer.clone();
-        for _ in 0..1000 {
+        for _ in 0..5000 {
             let Some(point) = optimizer.request().map(<[f64]>::to_vec) else {
                 break;
             };
@@ -290,5 +306,42 @@ mod tests {
         let result = optimizer.outcome().unwrap();
         assert_eq!(Some(result.clone()), replay.outcome());
         assert!(result.iter().all(|x| x.abs() < 1e-6));
+    }
+
+    #[test]
+    fn no_trial_moves_an_atom_further_than_the_bound() {
+        // Two "atoms" in steep wells (gradients of 4,000-60,000 kcal/mol/A
+        // at the start): a step proportional to the gradient would move
+        // them by tens of A. The steepest-descent trials and the first
+        // L-BFGS trial are bounded; the later quasi-Newton trials of this
+        // quadratic are a tenth of its Newton step, smaller still. So each
+        // request (a trial, a backtracked trial, or the accepted point) lies
+        // within the bound of the one before.
+        let start = [2., -1., 0.5, -3., 0.2, 1.];
+        let mut optimizer = PreparationMinimizer::new(&start, 200, true).unwrap();
+        let mut previous = start.to_vec();
+        let mut requests = 0;
+        while let Some(point) = optimizer.request().map(<[f64]>::to_vec) {
+            let largest = point
+                .chunks_exact(3)
+                .zip(previous.chunks_exact(3))
+                .map(|(p, q)| {
+                    ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2)).sqrt()
+                })
+                .fold(0., f64::max);
+            // L-BFGS bounds each coordinate: an atom moves at most sqrt(3) x
+            assert!(
+                largest <= MAX_TRIAL_DISPLACEMENT_ANGSTROM * 3f64.sqrt() * (1. + 1e-9),
+                "request {requests} moved an atom {largest} A"
+            );
+            let value: f64 = point.iter().map(|x| 10_000. * x * x).sum();
+            let gradient: Vec<_> = point.iter().map(|x| 20_000. * x).collect();
+            optimizer.submit(value, gradient).unwrap();
+            previous = point;
+            requests += 1;
+            assert!(requests < 10_000);
+        }
+        let result = optimizer.outcome().unwrap();
+        assert!(result.iter().all(|x| x.abs() < 1e-3), "{result:?}");
     }
 }
