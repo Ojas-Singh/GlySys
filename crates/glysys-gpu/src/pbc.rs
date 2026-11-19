@@ -580,8 +580,9 @@ pub struct ResidentPbc {
     rigid_terms_skipped: std::sync::atomic::AtomicBool,
     box_xyz: std::sync::Mutex<[f32; 3]>,
     gpu_stage_timings_ms: std::sync::Mutex<BTreeMap<String, f64>>,
-    /// Device time of each stage in each profiled step, microseconds.
-    gpu_stage_samples_us: std::sync::Mutex<BTreeMap<String, Vec<f64>>>,
+    /// Device time of each stage in each profiled step, microseconds, and
+    /// the number of steps recorded.
+    gpu_stage_samples_us: std::sync::Mutex<(BTreeMap<String, Vec<f64>>, usize)>,
     dt_ps: f32,
     params: Vec<[f32; 4]>,
     srange_image: Vec<u32>,
@@ -1262,7 +1263,7 @@ impl ResidentPbc {
             rigid_terms_skipped: std::sync::atomic::AtomicBool::new(false),
             box_xyz: std::sync::Mutex::new(packing.box_angstrom.map(|v| v as f32)),
             gpu_stage_timings_ms: std::sync::Mutex::new(BTreeMap::new()),
-            gpu_stage_samples_us: std::sync::Mutex::new(BTreeMap::new()),
+            gpu_stage_samples_us: std::sync::Mutex::new((BTreeMap::new(), 0)),
             dt_ps: f64::NAN as f32,
             params: packing.params.clone(),
             srange_image,
@@ -1833,13 +1834,14 @@ impl ResidentPbc {
     }
 
     /// Device time of every stage in every profiled step since the last
-    /// call, in microseconds (one value per step; a stage absent from a
-    /// step counts zero). On a shared adapter another process's work lands
-    /// in a few steps, so the median over steps is the robust figure.
+    /// call, in microseconds: one value per step for every stage, aligned by
+    /// step (a stage absent from a step counts zero). On a shared adapter
+    /// another process's work lands in a few steps, so the median over steps
+    /// is the robust figure.
     pub fn take_gpu_stage_samples_us(&self) -> BTreeMap<String, Vec<f64>> {
         self.gpu_stage_samples_us
             .lock()
-            .map(|mut samples| std::mem::take(&mut *samples))
+            .map(|mut samples| std::mem::take(&mut *samples).0)
             .unwrap_or_default()
     }
 
@@ -1985,9 +1987,16 @@ impl ResidentPbc {
         }
         drop(mapped);
         readback.unmap();
-        if let Ok(mut samples) = self.gpu_stage_samples_us.lock() {
+        if let Ok(mut guard) = self.gpu_stage_samples_us.lock() {
+            let (samples, recorded) = &mut *guard;
             for (stage, values) in per_step {
-                samples.entry(stage).or_default().extend(values);
+                let series = samples.entry(stage).or_default();
+                series.resize(*recorded, 0.0);
+                series.extend(values);
+            }
+            *recorded += plans.len();
+            for series in samples.values_mut() {
+                series.resize(*recorded, 0.0);
             }
         }
         let mut accumulated = self
