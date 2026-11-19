@@ -170,11 +170,27 @@ pub(crate) fn build(
 
     // Serials.
     let ids = atoms.iter().map(|atom| atom.id).collect::<HashSet<_>>();
-    let conect = conect
+    let mut conect = conect
         .iter()
         .filter(|(first, second)| first != second && ids.contains(first) && ids.contains(second))
         .copied()
         .collect::<Vec<_>>();
+    let bonded_atoms = |conect: &[(u64, u64)]| {
+        conect
+            .iter()
+            .flat_map(|(first, second)| [*first, *second])
+            .collect::<HashSet<_>>()
+    };
+    if atoms.len() > MAX_SERIAL && bonded_atoms(&conect).len() >= MAX_SERIAL {
+        // Too many atoms named by CONECT records to number them all: keep
+        // the bonds between residues (they name attachment sites); the
+        // reader perceives bonds inside residues from distances.
+        let residue_of = atoms
+            .iter()
+            .map(|atom| (atom.id, (&atom.chain, atom.number, atom.insertion_code)))
+            .collect::<HashMap<_, _>>();
+        conect.retain(|(first, second)| residue_of[first] != residue_of[second]);
+    }
     let mut serial_of: HashMap<u64, usize> = HashMap::new();
     let spare = if atoms.len() <= MAX_SERIAL {
         for (index, atom) in atoms.iter().enumerate() {
@@ -182,10 +198,7 @@ pub(crate) fn build(
         }
         0
     } else {
-        let mut bonded = conect
-            .iter()
-            .flat_map(|(first, second)| [*first, *second])
-            .collect::<HashSet<_>>();
+        let mut bonded = bonded_atoms(&conect);
         for atom in atoms {
             if bonded.remove(&atom.id) {
                 serial_of.insert(atom.id, serial_of.len() + 1);
@@ -422,5 +435,23 @@ mod tests {
         assert_eq!(serials[100_041], 2);
         assert!(serials.iter().all(|&serial| (1..=3).contains(&serial)));
         assert!(view.text.contains("CONECT    1    2"));
+
+        // More bonded atoms than serials: the bonds inside residues go,
+        // the bond between residues stays.
+        let mut atoms = (0..100_050u64)
+            .map(|id| atom(id, "A", (id / 2) as i32 % 9000 + 1, "LIG", "C", "C"))
+            .collect::<Vec<_>>();
+        atoms[100_049].number = 9999;
+        let mut conect = (0..50_020u64)
+            .map(|pair| (2 * pair, 2 * pair + 1))
+            .collect::<Vec<_>>();
+        conect.push((100_048, 100_049));
+        let view = build(&atoms, &conect, &[]).unwrap();
+        let records = view
+            .text
+            .lines()
+            .filter(|line| line.starts_with("CONECT"))
+            .collect::<Vec<_>>();
+        assert_eq!(records, ["CONECT    1    2".to_string() + &" ".repeat(64)]);
     }
 }

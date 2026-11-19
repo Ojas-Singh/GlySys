@@ -103,7 +103,7 @@ struct InputArgs {
     /// Load defaults from a TOML or JSON file.
     #[arg(long)]
     config: Option<PathBuf>,
-    /// PDB MODEL number.
+    /// Model number (PDB MODEL, mmCIF pdbx_PDB_model_num).
     #[arg(long)]
     model: Option<u32>,
     /// Preferred alternate-location identifier.
