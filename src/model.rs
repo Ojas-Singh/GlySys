@@ -251,11 +251,49 @@ impl ParameterizedSystem {
         report.chloride_ions = 0;
         report.total_charge = report.solute_charge;
         report.box_angstrom = [0.0; 3];
+        if let Some(repartition) = &mut report.mass_repartition {
+            // The solute keeps its repartitioned masses; count its hydrogens.
+            let water = crate::hmr::water_atoms(&solute);
+            repartition.hydrogens = solute
+                .atoms
+                .iter()
+                .zip(&water)
+                .filter(|(atom, water)| {
+                    atom.element == 1
+                        && (!**water || repartition.water)
+                        && atom.mass == repartition.hydrogen_mass_amu
+                })
+                .count();
+        }
         Self {
             system: solute,
             report,
             metadata: self.metadata.clone(),
         }
+    }
+
+    /// Hydrogen mass repartitioning: every hydrogen gets `factor` x 1.008 Da
+    /// and the heavy atom it is bonded to loses the difference, so the total
+    /// mass is unchanged (ParmEd's `HMassRepartition`; factor 3 gives
+    /// 3.024 Da). Water is left alone unless `water` is set, as GROMACS'
+    /// `mass-repartition-factor` does. The masses depend on the factor only:
+    /// repeating it changes nothing and factor 1 restores the standard
+    /// masses. The options and the report record it.
+    pub fn repartition_hydrogen_masses(&mut self, factor: f64, water: bool) -> Result<()> {
+        let (masses, report) = crate::hmr::repartitioned_masses(&self.system, factor, water)?;
+        for (atom, mass) in self.system.atoms.iter_mut().zip(masses) {
+            atom.mass = mass;
+        }
+        self.report.options.mass_repartition_factor = factor;
+        self.report.options.mass_repartition_water = water;
+        self.report.mass_repartition = (factor != 1.0).then_some(report);
+        Ok(())
+    }
+
+    /// The masses [`Self::repartition_hydrogen_masses`] would give, in atom
+    /// order, without changing the system.
+    pub fn repartitioned_masses(&self, factor: f64, water: bool) -> Result<Vec<f64>> {
+        crate::hmr::repartitioned_masses(&self.system, factor, water).map(|(masses, _)| masses)
     }
 
     /// Return the current Cartesian coordinates in Å.

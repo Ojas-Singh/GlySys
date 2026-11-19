@@ -145,6 +145,14 @@ struct PrepareArgs {
     /// Repair the structure first (missing atoms, hydrogens, modified residues).
     #[arg(long)]
     fix: bool,
+    /// Hydrogen mass repartitioning: every hydrogen carries FACTOR x 1.008 Da,
+    /// taken from its heavy atom (default 3: 3.024 Da, for a 4 fs time step).
+    /// Water is left alone unless --hmr-water is given.
+    #[arg(long, value_name = "FACTOR", num_args = 0..=1, default_missing_value = "3")]
+    hmr: Option<f64>,
+    /// Repartition the water hydrogens too (as GROMACS' mass-repartition-factor).
+    #[arg(long, requires = "hmr")]
+    hmr_water: bool,
     #[command(flatten)]
     components: ComponentArgs,
 }
@@ -198,6 +206,18 @@ fn main() -> anyhow::Result<()> {
                 prepared.report().chloride_ions,
                 arguments.output.display()
             );
+            if let Some(repartition) = &prepared.report().mass_repartition {
+                println!(
+                    "Hydrogen masses repartitioned: {} hydrogens at {:.3} Da{}",
+                    repartition.hydrogens,
+                    repartition.hydrogen_mass_amu,
+                    if repartition.water {
+                        " (water included)"
+                    } else {
+                        " (water unchanged)"
+                    }
+                );
+            }
         }
         Command::Fix(arguments) => {
             let build = options(&arguments.input, None)?;
@@ -286,6 +306,12 @@ fn options(input: &InputArgs, prepare: Option<&PrepareArgs>) -> anyhow::Result<B
         }
         if prepare.ecc {
             options.ecc = true;
+        }
+        if let Some(factor) = prepare.hmr {
+            options.mass_repartition_factor = factor;
+        }
+        if prepare.hmr_water {
+            options.mass_repartition_water = true;
         }
         if let Some(salt) = prepare.salt {
             options.salt_molar = salt;

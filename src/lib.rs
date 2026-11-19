@@ -9,6 +9,7 @@ mod ecc;
 mod error;
 mod fix;
 mod forcefield;
+mod hmr;
 pub mod io;
 mod ligand;
 mod model;
@@ -28,6 +29,7 @@ pub use fix::{
     FixedStructure, HeterogenSummary, MissingResidues, MissingSegment, Naming, ProtonationChoice,
     ReplacedResidue, ResidueAtoms, ResidueCounts, ResidueKind, StructureFixer,
 };
+pub use hmr::{DEFAULT_MASS_REPARTITION_FACTOR, HYDROGEN_MASS_AMU, MassRepartitionReport};
 pub use model::{Angle, Atom, Bond, Dihedral, ParameterizedSystem, PreparedSystem, Residue, Vec3};
 pub use options::{BuildOptions, Counterion, ForceFieldProfile, ProtonationOverrides};
 pub use prepare::SystemBuilder;

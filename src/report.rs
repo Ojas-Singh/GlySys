@@ -57,6 +57,9 @@ pub struct BuildReport {
     pub solute_charge: f64,
     pub total_charge: f64,
     pub box_angstrom: [f64; 3],
+    /// Hydrogen mass repartitioning, when the masses are repartitioned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mass_repartition: Option<crate::MassRepartitionReport>,
 }
 
 pub(crate) fn force_field_versions() -> BTreeMap<String, String> {

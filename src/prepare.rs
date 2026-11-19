@@ -171,6 +171,7 @@ impl SystemBuilder {
             solute_charge,
             total_charge: solute_charge,
             box_angstrom: [0.0; 3],
+            mass_repartition: None,
         })
     }
 
@@ -317,12 +318,20 @@ impl SystemBuilder {
             solute_charge,
             total_charge: system.charge(),
             box_angstrom: system.box_angstrom,
+            mass_repartition: None,
         };
-        Ok(ParameterizedSystem {
+        let mut prepared = ParameterizedSystem {
             system,
             report,
             metadata: structure.metadata().clone(),
-        })
+        };
+        if self.options.mass_repartition_factor != 1.0 {
+            prepared.repartition_hydrogen_masses(
+                self.options.mass_repartition_factor,
+                self.options.mass_repartition_water,
+            )?;
+        }
+        Ok(prepared)
     }
 
     /// Why each residue that is not a GLYCAM carbohydrate could not be read
