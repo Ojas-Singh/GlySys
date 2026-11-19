@@ -513,8 +513,8 @@ fn conect_records_inside_a_residue_are_not_bonds() {
 #[test]
 fn a_hydrogen_on_an_absent_leaving_atom_is_not_required() {
     let cif = ACETATE_CIF
-        .replace("data_ACT", "data_ACL")
-        .replace("_chem_comp.id ACT", "_chem_comp.id ACL")
+        .replace("data_ACT", "data_LVX")
+        .replace("_chem_comp.id ACT", "_chem_comp.id LVX")
         .replace(
             "_chem_comp_atom.charge\n",
             "_chem_comp_atom.charge\n_chem_comp_atom.pdbx_leaving_atom_flag\n",
@@ -533,11 +533,11 @@ fn a_hydrogen_on_an_absent_leaving_atom_is_not_required() {
         );
     let mut library = ComponentLibrary::new();
     library.add_cif(&cif).unwrap();
-    assert!(library.get("ACL").unwrap().atom("OXT").unwrap().leaving);
+    assert!(library.get("LVX").unwrap().atom("OXT").unwrap().leaving);
     let pdb = "\
-HETATM    1  C   ACL A   1       0.000   0.000   0.000  1.00  0.00           C
-HETATM    2  O   ACL A   1       1.230   0.000   0.000  1.00  0.00           O
-HETATM    3  CH3 ACL A   1      -0.750  -1.300   0.000  1.00  0.00           C
+HETATM    1  C   LVX A   1       0.000   0.000   0.000  1.00  0.00           C
+HETATM    2  O   LVX A   1       1.230   0.000   0.000  1.00  0.00           O
+HETATM    3  CH3 LVX A   1      -0.750  -1.300   0.000  1.00  0.00           C
 END
 ";
     let error = builder(library, true)
