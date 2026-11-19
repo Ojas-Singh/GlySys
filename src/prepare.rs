@@ -430,7 +430,6 @@ impl SystemBuilder {
             let name = residue.reference.name.to_ascii_uppercase();
             if pdb::is_metal_ion(&name) {
                 ions.insert(residue_key(residue));
-                continue;
             }
             let Some(template) = self.templates.ion(&name) else {
                 continue;

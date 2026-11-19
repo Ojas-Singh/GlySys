@@ -468,3 +468,25 @@ fn an_atom_replaced_by_a_linkage_is_not_rebuilt() {
         line.starts_with("HETATM") && &line[17..20] == "G6D" && line[12..16].trim() == "O4"
     }));
 }
+
+/// D5: a chain-end residue deposited with only its N (1HKD THR B49) cannot
+/// be placed; the repair removes it and GLY B48 becomes the C terminus
+/// (it used to keep the lone N, and preparation failed on the missing CA).
+#[test]
+fn a_chain_end_residue_with_only_its_nitrogen_is_removed() {
+    let pdb = include_str!("fixtures/prepare/1hkd_n_only_terminus.pdb");
+    let fixed = glysys::StructureFixer::new(glysys::FixOptions {
+        missing_residues: glysys::MissingResidues::Internal,
+        ..glysys::FixOptions::default()
+    })
+    .unwrap()
+    .fix_pdb_str(pdb)
+    .unwrap();
+    assert_eq!(fixed.report.removed_residues.get("THR"), Some(&1));
+    let prepared = builder(ComponentLibrary::new(), true)
+        .prepare_pdb_str(pdb)
+        .unwrap();
+    assert_eq!(residue_names(&prepared), ["LEU", "SER", "GLY"]);
+    assert!(prepared.atoms().iter().any(|atom| atom.name() == "OXT"));
+    assert!(prepared.report().solute_charge.abs() < 1.0e-6);
+}

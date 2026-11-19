@@ -1,0 +1,23 @@
+REMARK   1 CUT FROM PDB 1HKD: LEU B46-THR B49; THR B49, THE LAST DEPOSITED RESIDUE OF
+REMARK   1 CHAIN B, HAS ONLY ITS N (SER B50-B52 ARE IN REMARK 465)
+ATOM   1771  N   LEU B  46      12.571  26.328   2.532  1.00 20.89           N  
+ATOM   1772  CA  LEU B  46      13.728  27.170   2.275  1.00 22.61           C  
+ATOM   1773  C   LEU B  46      14.929  26.461   2.899  1.00 24.74           C  
+ATOM   1774  O   LEU B  46      15.024  26.344   4.124  1.00 20.90           O  
+ATOM   1775  CB  LEU B  46      13.524  28.564   2.893  1.00 22.48           C  
+ATOM   1776  CG  LEU B  46      14.650  29.597   2.736  1.00 22.28           C  
+ATOM   1777  CD1 LEU B  46      14.819  29.994   1.278  1.00 20.36           C  
+ATOM   1778  CD2 LEU B  46      14.379  30.837   3.591  1.00 24.54           C  
+ATOM   1779  N   SER B  47      15.801  25.918   2.056  1.00 28.09           N  
+ATOM   1780  CA  SER B  47      16.960  25.182   2.555  1.00 34.16           C  
+ATOM   1781  C   SER B  47      18.123  26.096   2.938  1.00 37.55           C  
+ATOM   1782  O   SER B  47      18.105  27.297   2.650  1.00 39.05           O  
+ATOM   1783  CB  SER B  47      17.407  24.126   1.547  1.00 35.04           C  
+ATOM   1784  OG  SER B  47      16.456  23.062   1.500  1.00 37.50           O  
+ATOM   1785  N   GLY B  48      19.131  25.517   3.582  1.00 39.94           N  
+ATOM   1786  CA  GLY B  48      20.291  26.263   4.033  1.00 43.10           C  
+ATOM   1787  C   GLY B  48      20.446  26.129   5.538  1.00 45.35           C  
+ATOM   1788  O   GLY B  48      21.504  25.714   6.024  1.00 45.93           O  
+ATOM   1789  N   THR B  49      19.498  26.407   6.292  1.00 46.48           N  
+TER
+END

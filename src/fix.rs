@@ -363,6 +363,9 @@ impl StructureFixer {
             }
         }
         work::link_polymers(&mut work);
+        if self.remove_unplaceable_chain_ends(&mut work, &mut report) {
+            work::link_polymers(&mut work);
+        }
         work::infer_glycan_bonds(&mut work, &self.carbohydrates);
 
         let planned = self.plan_missing_residues(&mut work, &mut report);
@@ -856,6 +859,52 @@ impl StructureFixer {
                 ));
             }
         }
+    }
+
+    /// A protein residue at a chain end deposited with fewer than three heavy
+    /// atoms (a C-terminal residue of which only N was seen, 1HKD THR B49)
+    /// cannot be placed: completing it needs three atoms to superpose its
+    /// template on, or a chain neighbour on both sides.  It is removed, like
+    /// the unobserved residues beyond it, and its neighbour becomes the
+    /// terminus.  (When missing terminal residues are modelled, it is modelled
+    /// with them.)  Returns whether a residue was removed.
+    fn remove_unplaceable_chain_ends(&self, work: &mut Work, report: &mut FixReport) -> bool {
+        let mut removed = Vec::new();
+        for (index, residue) in work.residues.iter().enumerate() {
+            let heavy = residue
+                .atoms
+                .iter()
+                .filter(|atom| !atom.is_hydrogen())
+                .count();
+            if residue.kind == ResidueKind::Protein
+                && !residue.is_cap()
+                && heavy < 3
+                && (residue.prev.is_none() || residue.next.is_none())
+            {
+                removed.push(index);
+            }
+        }
+        for &index in removed.iter().rev() {
+            let residue = work.residues.remove(index);
+            report.warnings.push(format!(
+                "{}: removed, only {} deposited at a chain end",
+                residue.label(),
+                residue
+                    .atoms
+                    .iter()
+                    .filter(|atom| !atom.is_hydrogen())
+                    .map(|atom| atom.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ));
+            *report
+                .removed_residues
+                .entry(residue.input_name.clone())
+                .or_default() += 1;
+            let uid = residue.uid;
+            work.bonds.retain(|((a, _), (b, _))| *a != uid && *b != uid);
+        }
+        !removed.is_empty()
     }
 
     /// Carbohydrates are completed from their wwPDB definition as amino acids
