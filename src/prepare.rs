@@ -355,6 +355,7 @@ impl SystemBuilder {
         protein_caps(&mut kept);
         let ions = self.ion_residues(&mut kept);
         remove_duplicated_anomeric_atoms(&mut kept, &mut Vec::new());
+        let incomplete = self.incomplete_carbohydrates(&kept);
         let mut declared = declared_atom_bonds(parsed);
         let mut inferred = inferred_glycosylation_links(&kept, &declared);
         let mut links = parsed.links.clone();
@@ -365,8 +366,58 @@ impl SystemBuilder {
             &mut inferred,
             &self.carbohydrates,
             &ions,
+            &incomplete,
             &mut Vec::new(),
         )
+    }
+
+    /// Carbohydrates named by a wwPDB code whose definition has heavy atoms
+    /// (other than leaving atoms) that the residue lacks, while every heavy
+    /// atom it has is named in the definition: incomplete.  Such a residue is
+    /// completed by the repair (`fix`, `prepare --fix`) when its ring is
+    /// complete; it is never read as the smaller sugar its atoms would fit.
+    fn incomplete_carbohydrates(
+        &self,
+        residues: &[PdbResidue],
+    ) -> HashMap<pdb::ResidueKey, String> {
+        let mut incomplete = HashMap::new();
+        for residue in residues {
+            let Some(component) = self.components.get(&residue.reference.name) else {
+                continue;
+            };
+            let heavy = |element: &str| !matches!(element, "H" | "D");
+            if !component.is_saccharide()
+                || residue
+                    .atoms
+                    .iter()
+                    .any(|atom| heavy(&atom.element) && component.atom(&atom.name).is_none())
+            {
+                continue;
+            }
+            let missing = component
+                .atoms
+                .iter()
+                .filter(|atom| heavy(&atom.element) && !atom.leaving)
+                .filter(|atom| {
+                    !residue
+                        .atoms
+                        .iter()
+                        .any(|present| present.name == atom.name)
+                })
+                .map(|atom| atom.name.as_str())
+                .collect::<Vec<_>>();
+            if !missing.is_empty() {
+                incomplete.insert(
+                    residue_key(residue),
+                    format!(
+                        "incomplete: the {} definition has {}, which the residue lacks (the repair rebuilds missing atoms of a carbohydrate whose ring is complete)",
+                        component.id,
+                        missing.join(" ")
+                    ),
+                );
+            }
+        }
+        incomplete
     }
 
     /// Monatomic ions kept with their Amber ion template (`atomic_ions.lib`):
@@ -476,6 +527,7 @@ impl SystemBuilder {
         let caps = protein_caps(&mut kept);
         let ions = self.ion_residues(&mut kept);
         remove_duplicated_anomeric_atoms(&mut kept, warnings);
+        let incomplete = self.incomplete_carbohydrates(&kept);
         let mut declared_bonds = declared_atom_bonds(parsed);
         let mut inferred_links = inferred_glycosylation_links(&kept, &declared_bonds);
         let mut links = parsed.links.clone();
@@ -486,6 +538,7 @@ impl SystemBuilder {
             &mut inferred_links,
             &self.carbohydrates,
             &ions,
+            &incomplete,
             warnings,
         );
         for link in &inferred_links {
@@ -597,6 +650,14 @@ impl SystemBuilder {
                         reason: format!("atoms do not match GLYCAM residue {name}"),
                     })
                 }
+            } else if let [atom] = residue.atoms.as_slice()
+                && crate::fix::chemistry::is_metal_element(&atom.element)
+            {
+                Err(BuildError::UnsupportedResidue {
+                    residue: residue.reference.to_string(),
+                    reason: "a monatomic ion without an Amber ion template (atomic_ions.lib)"
+                        .into(),
+                })
             } else {
                 Err(BuildError::UnsupportedResidue {
                     residue: residue.reference.to_string(),
@@ -1344,6 +1405,7 @@ fn resolve_carbohydrates(
     inferred: &mut Vec<pdb::DeclaredLink>,
     library: &CarbohydrateLibrary,
     ions: &HashSet<pdb::ResidueKey>,
+    incomplete: &HashMap<pdb::ResidueKey, String>,
     warnings: &mut Vec<BuildWarning>,
 ) -> HashMap<pdb::ResidueKey, String> {
     use crate::carbohydrate::{
@@ -1509,6 +1571,13 @@ fn resolve_carbohydrates(
                 rebuilt.push(residue.clone());
             };
         if !candidate(residue) {
+            keep(&mut rebuilt, &mut located);
+            continue;
+        }
+        // A residue lacking atoms its name defines is not read as another
+        // sugar (a GLC without O6 is not quinovose).
+        if let Some(reason) = incomplete.get(&original_key) {
+            errors.insert(original_key.clone(), reason.clone());
             keep(&mut rebuilt, &mut located);
             continue;
         }

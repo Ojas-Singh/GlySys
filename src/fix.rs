@@ -368,6 +368,7 @@ impl StructureFixer {
         let planned = self.plan_missing_residues(&mut work, &mut report);
         if options.add_missing_atoms {
             self.complete_residues(&mut work, &mut report, false);
+            self.complete_glycans(&mut work, &mut report);
         }
         if !planned.is_empty() {
             self.build_missing_residues(&mut work, planned, &mut report);
@@ -857,6 +858,62 @@ impl StructureFixer {
         }
     }
 
+    /// Carbohydrates are completed from their wwPDB definition as amino acids
+    /// are from their templates (see [`glycan_completion_template`]): a
+    /// carbohydrate whose ring is complete gets the exocyclic heavy atoms its
+    /// definition names and it lacks (leaving atoms excepted), built from the
+    /// definition's ideal bond lengths, angles and torsions onto the deposited
+    /// atoms, which do not move.  So the residue keeps the identity its name
+    /// means: a GLC deposited without O6 is completed, not read as quinovose.
+    /// At a centre whose substituent was missing, the configuration is the
+    /// one the name means (the coordinates cannot tell).  The rebuilt atoms
+    /// are not relaxed (the relaxation has no carbohydrate restraints).
+    fn complete_glycans(&self, work: &mut Work, report: &mut FixReport) {
+        for index in 0..work.residues.len() {
+            let residue = &work.residues[index];
+            if residue.kind != ResidueKind::Glycan {
+                continue;
+            }
+            let Some(component) = self.components.get(&residue.input_name) else {
+                continue;
+            };
+            // Atoms bonded to another residue by a record: an atom "missing"
+            // next to one of them may have been replaced by that linkage
+            // (3OLD: the 4-amino linkage of acarbose at G6D C4).
+            let linked = work
+                .covalent_bonds()
+                .into_iter()
+                .flat_map(|(a, b)| [a, b])
+                .filter(|(uid, _)| *uid == residue.uid)
+                .map(|(_, atom)| atom.clone())
+                .collect::<HashSet<_>>();
+            let Some(template) = glycan_completion_template(component, residue, &linked) else {
+                continue;
+            };
+            let label = residue.label();
+            let residue = &mut work.residues[index];
+            let completion = complete::complete_residue(residue, &template, None, None, false);
+            for atom in &mut residue.atoms {
+                if atom.origin == Origin::Rebuilt {
+                    atom.origin = Origin::Input;
+                }
+            }
+            if !completion.added.is_empty() {
+                report.heavy_atoms_added += completion.added.len();
+                report.rebuilt_atoms.push(ResidueAtoms {
+                    residue: label.clone(),
+                    atoms: completion.added,
+                });
+            }
+            if !completion.unresolved.is_empty() {
+                report.unresolved.push(format!(
+                    "{label}: could not place {}",
+                    completion.unresolved.join(", ")
+                ));
+            }
+        }
+    }
+
     fn report_chain_breaks(&self, work: &Work, report: &mut FixReport) {
         for pair in work.residues.windows(2) {
             if work::chain_gap(&pair[0], &pair[1]) && !pair[0].ter_after {
@@ -1237,6 +1294,112 @@ fn pdb_residue(residue: &WResidue, keep_hydrogens: bool) -> PdbResidue {
             })
             .collect(),
     }
+}
+
+/// The heavy atoms of a carbohydrate's wwPDB definition, as a template to
+/// complete `residue` from, when the residue can be completed: it is a
+/// saccharide, every heavy atom it has is named in the definition, every ring
+/// atom of the definition is present (the ring's conformation and
+/// configuration come from the deposit), and it lacks heavy atoms other than
+/// leaving atoms, none of them bonded to an atom in `linked` (atoms bonded to
+/// another residue by a record).  Leaving atoms the residue has are kept.
+pub(crate) fn glycan_completion_template(
+    component: &Component,
+    residue: &WResidue,
+    linked: &HashSet<String>,
+) -> Option<Template> {
+    use crate::carbohydrate::atomic_number;
+    if !component.is_saccharide()
+        || residue
+            .atoms
+            .iter()
+            .any(|atom| !atom.is_hydrogen() && component.atom(&atom.name).is_none())
+    {
+        return None;
+    }
+    let atoms = component
+        .atoms
+        .iter()
+        .filter(|atom| atom.element != "H" && atom.element != "D")
+        .filter(|atom| !atom.leaving || residue.atom(&atom.name).is_some())
+        .collect::<Vec<_>>();
+    if atoms.iter().all(|atom| residue.atom(&atom.name).is_some()) {
+        return None;
+    }
+    let index = atoms
+        .iter()
+        .enumerate()
+        .map(|(i, atom)| (atom.name.as_str(), i))
+        .collect::<HashMap<_, _>>();
+    let bonds = component
+        .bonds
+        .iter()
+        .filter_map(|bond| {
+            Some([
+                *index.get(bond.first.as_str())?,
+                *index.get(bond.second.as_str())?,
+            ])
+        })
+        .collect::<Vec<_>>();
+    // Ring atoms: the ends of bonds whose removal leaves them connected.
+    let connected = |skip: usize, from: usize, to: usize| {
+        let mut seen = vec![false; atoms.len()];
+        let mut stack = vec![from];
+        seen[from] = true;
+        while let Some(current) = stack.pop() {
+            if current == to {
+                return true;
+            }
+            for (k, &[a, b]) in bonds.iter().enumerate() {
+                if k == skip {
+                    continue;
+                }
+                let next = if a == current {
+                    b
+                } else if b == current {
+                    a
+                } else {
+                    continue;
+                };
+                if !seen[next] {
+                    seen[next] = true;
+                    stack.push(next);
+                }
+            }
+        }
+        false
+    };
+    let present = |i: usize| residue.atom(&atoms[i].name).is_some();
+    for (k, &[a, b]) in bonds.iter().enumerate() {
+        if connected(k, a, b) && (!present(a) || !present(b)) {
+            return None;
+        }
+        // A missing atom on an atom linked elsewhere.
+        if (present(a) && !present(b) && linked.contains(&atoms[a].name))
+            || (present(b) && !present(a) && linked.contains(&atoms[b].name))
+        {
+            return None;
+        }
+    }
+    let template_atoms = atoms
+        .iter()
+        .map(|atom| {
+            Some(crate::forcefield::TemplateAtom {
+                name: atom.name.clone(),
+                atom_type: String::new(),
+                element: atomic_number(&atom.element),
+                charge: 0.0,
+                position: atom.ideal?,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(Template {
+        name: component.id.clone(),
+        atoms: template_atoms,
+        bonds,
+        head: None,
+        tail: None,
+    })
 }
 
 /// Phrases of the repair notes for atoms removed from carbohydrates

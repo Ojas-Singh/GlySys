@@ -417,3 +417,54 @@ END
     ));
     assert_eq!(prepared.atom_count(), 15);
 }
+
+/// D12: a carbohydrate deposited without an exocyclic atom its name defines
+/// is completed by the repair (from the wwPDB definition, like a protein
+/// side chain), not read as the smaller sugar its atoms fit: 6GFJ's GLC
+/// without O6 was prepared as alpha-D-quinovose (4QA).  Without the repair
+/// it is rejected as incomplete.
+#[test]
+fn an_incomplete_glucose_is_completed_not_renamed() {
+    let pdb = include_str!("fixtures/prepare/6gfj_glucose_without_o6.pdb");
+    let prepared = builder(ccd(&["GLC"]), true).prepare_pdb_str(pdb).unwrap();
+    assert_eq!(glycam_readings(&prepared), ["4GA + ROH", "0GA"]);
+    let find = |name: &str| {
+        (0..prepared.atom_count())
+            .find(|&a| label(&prepared, a) == name)
+            .unwrap()
+    };
+    let (o6, c6) = (find("E/4GA1/O6"), find("E/4GA1/C6"));
+    let d = {
+        let (a, b) = (
+            prepared.atoms()[o6].position(),
+            prepared.atoms()[c6].position(),
+        );
+        ((a.x - b.x).powi(2) + (a.y - b.y).powi(2) + (a.z - b.z).powi(2)).sqrt()
+    };
+    assert!((d - 1.43).abs() < 0.05, "C6-O6 {d}");
+    assert!(prepared.report().solute_charge.abs() < 1.0e-6);
+    let error = builder(ccd(&["GLC"]), false)
+        .prepare_pdb_str(pdb)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("E/GLC/1") && error.contains("incomplete"),
+        "{error}"
+    );
+}
+
+/// D12: an atom "missing" next to an atom that a LINK bonds elsewhere was
+/// replaced by that linkage and is not rebuilt (3OLD: acarbose's G6D has no
+/// O4 because its C4 bonds the valienamine N1).
+#[test]
+fn an_atom_replaced_by_a_linkage_is_not_rebuilt() {
+    let fixed = glysys::StructureFixer::new(glysys::FixOptions::default())
+        .unwrap()
+        .with_components(ccd(&["GLC", "G6D", "ACI"]))
+        .fix_pdb_str(include_str!("fixtures/prepare/3old_acarbose_g6d.pdb"))
+        .unwrap();
+    assert_eq!(fixed.report.heavy_atoms_added, 0);
+    assert!(!fixed.pdb.lines().any(|line| {
+        line.starts_with("HETATM") && &line[17..20] == "G6D" && line[12..16].trim() == "O4"
+    }));
+}
