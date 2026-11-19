@@ -1533,6 +1533,21 @@ impl SimulationSession {
         self.driver.state()
     }
 
+    /// Kinetic energy of the host state as its frames report it, kcal/mol:
+    /// for an explicit BAOAB state the velocities of the middle of the step
+    /// (see `ExplicitSimulation::reported_kinetic_energy`), otherwise the
+    /// stored ones.
+    pub fn reported_kinetic_energy(&self) -> f64 {
+        match &self.driver {
+            SimulationDriver::ExplicitCpu(simulation)
+            | SimulationDriver::ExplicitGpu { simulation, .. } => {
+                simulation.reported_kinetic_energy()
+            }
+            SimulationDriver::ImplicitCpu(simulation)
+            | SimulationDriver::ImplicitGpu { simulation, .. } => simulation.frame().kinetic_energy,
+        }
+    }
+
     /// Step reached by the resident device. During scalar-only observations,
     /// the public host state deliberately remains at the last full snapshot.
     pub fn current_step(&self) -> usize {
@@ -2676,6 +2691,10 @@ impl ExecutionSession {
     pub fn state(&self) -> &SimulationState {
         self.simulation.state()
     }
+    /// See [`SimulationSession::reported_kinetic_energy`].
+    pub fn reported_kinetic_energy(&self) -> f64 {
+        self.simulation.reported_kinetic_energy()
+    }
     pub fn checkpoint(&self) -> Result<RuntimeCheckpoint, SessionError> {
         self.simulation.checkpoint()
     }
@@ -3329,6 +3348,61 @@ mod tests {
                     "{lanes}-lane implicit energy mismatch"
                 );
             }
+        });
+    }
+
+    #[test]
+    fn explicit_baoab_session_reports_the_kinetic_energy_of_its_frames() {
+        // glysys-md writes its observables from this number; it has to be
+        // the frames' (the middle of the BAOAB step), not that of the
+        // stored end-of-step velocities.
+        pollster::block_on(async {
+            let system = glysys::SystemBuilder::new(glysys::BuildOptions {
+                add_water: true,
+                add_ions: false,
+                padding_angstrom: 6.0,
+                ..Default::default()
+            })
+            .unwrap()
+            .prepare_pdb_str(include_str!("../../../tests/fixtures/dipeptide.pdb"))
+            .unwrap();
+            let masses: Vec<f64> = system.atoms().iter().map(|atom| atom.mass()).collect();
+            let protocol = SimulationProtocol {
+                solvent: SolventModel::Explicit,
+                constraints: glysys_dynamics::ConstraintModel::Settle,
+                thermostat: glysys_dynamics::Thermostat::Langevin,
+                timestep_fs: 2.0,
+                equilibration_steps: 0,
+                production_steps: 20,
+                minimization_iterations: 20,
+                save_every: 10,
+                cutoff_angstrom: Some(4.0),
+                seed: 5,
+                ..Default::default()
+            };
+            let mut session = SimulationSession::new(
+                system,
+                protocol,
+                ExecutionOptions {
+                    backend: BackendPreference::Cpu,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            let result = session
+                .advance(AdvanceRequest {
+                    steps: 10,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            let frame = result.chunk.frames.last().unwrap();
+            assert_eq!(frame.step, 10);
+            assert_eq!(session.reported_kinetic_energy(), frame.kinetic_energy);
+            let stored =
+                glysys_dynamics::explicit::kinetic_energy(&masses, &session.state().velocities);
+            assert!((stored - frame.kinetic_energy).abs() > 1e-6);
         });
     }
 
