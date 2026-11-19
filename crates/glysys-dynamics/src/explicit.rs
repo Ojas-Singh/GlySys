@@ -2389,12 +2389,61 @@ impl<'a> ExplicitSimulation<'a> {
         entry.observe(&oxygen, box_vec.as_array());
     }
 
+    /// Kinetic energy behind the reported temperature, kcal/mol.
+    ///
+    /// The BAOAB integrator (Langevin or v-rescale) stores the velocities
+    /// after its closing half kick and their RATTLE projection. Those are not
+    /// the velocities its thermostat holds at the target: for a harmonic mode
+    /// of angular frequency ω their mean kinetic energy is low by the factor
+    /// 1 - (ω Δt/2)², about 0.6% (1.8 K) for rigid TIP3P water at 2 fs. The
+    /// velocities of the middle of the step, after the thermostat, sample
+    /// the target temperature (exactly for a harmonic mode, as the positions
+    /// do; they are the ones LF-middle stores), and are the ones reported
+    /// for states a thermostatted BAOAB step produced (see
+    /// [`Self::middle_velocities`]); every other state reports its stored
+    /// velocities.
+    pub fn reported_kinetic_energy(&self) -> f64 {
+        match self.middle_velocities() {
+            Some(middle) => kinetic_energy(&self.masses, &middle),
+            None => kinetic_energy(&self.masses, &self.state.velocities),
+        }
+    }
+
+    /// The velocities of the middle of the BAOAB step that produced the
+    /// stored state: its closing half kick undone and the result projected
+    /// on the constraints, `P(v - Δt/2 · ∇U/m)`. `None` for a state another
+    /// integrator, an NVE step or the initial draw produced, whose stored
+    /// velocities are the ones to report.
+    fn middle_velocities(&self) -> Option<Vec<Vec3>> {
+        let step = self.state.step;
+        if step == 0
+            || self.state.velocity_convention != VelocityConvention::LegacyFullStep
+            || self.state.protocol.stage_info(step - 1).2 == Ensemble::Nve
+            || self.state.gradient.len() != self.masses.len()
+        {
+            return None;
+        }
+        let half_dt = 0.5 * self.state.protocol.timestep_fs * 0.001;
+        let mut middle: Vec<Vec3> = self
+            .state
+            .velocities
+            .iter()
+            .zip(&self.state.gradient)
+            .zip(&self.kick_per_ps)
+            .map(|((velocity, gradient), kick)| add(*velocity, scale(*gradient, -half_dt * kick)))
+            .collect();
+        if let Some(constraints) = &self.settle {
+            constraints
+                .constrain_velocities(&self.state.coordinates, &mut middle)
+                .ok()?;
+        }
+        Some(middle)
+    }
+
     pub fn frame(&self) -> super::TrajectoryFrame {
         let mut frame = frame_from_state_wrapped(&self.state, &self.masses, &self.molecules);
-        frame.temperature_k = kinetic_temperature(
-            kinetic_energy(&self.masses, &self.state.velocities),
-            self.degrees_of_freedom,
-        );
+        frame.kinetic_energy = self.reported_kinetic_energy();
+        frame.temperature_k = kinetic_temperature(frame.kinetic_energy, self.degrees_of_freedom);
         let total_amu: f64 = self.masses.iter().sum();
         let volume =
             self.state.box_angstrom[0] * self.state.box_angstrom[1] * self.state.box_angstrom[2];
@@ -2768,6 +2817,69 @@ mod tests {
             "NVT mean temperature {mean} K over last {} steps",
             tail.len() * 2
         );
+    }
+
+    /// A constrained BAOAB Langevin protocol at 300 K and 2 fs.
+    fn baoab_protocol(
+        ensemble: Ensemble,
+        friction: f64,
+        seed: u64,
+        steps: usize,
+    ) -> SimulationProtocol {
+        let mut protocol = nve_protocol();
+        protocol.equilibration_ensemble = ensemble;
+        protocol.production_ensemble = ensemble;
+        protocol.equilibration_steps = 0;
+        protocol.production_steps = steps;
+        protocol.timestep_fs = 2.0;
+        protocol.constraints = ConstraintModel::Settle;
+        protocol.thermostat = Thermostat::Langevin;
+        protocol.friction_per_ps = friction;
+        protocol.barostat_interval = 25;
+        protocol.dispersion_correction = true;
+        protocol.seed = seed;
+        protocol
+    }
+
+    #[test]
+    fn baoab_reports_the_temperature_its_thermostat_holds() {
+        // BAOAB stores its velocities after the closing half kick; their
+        // kinetic energy is low by about (omega dt/2)^2 per mode, 1.8 K for
+        // rigid water at 2 fs (OpenMM's BAOAB gives the same gap between
+        // its end-of-step and post-thermostat velocities, the latter at the
+        // target). The positions, and the velocities of the middle of the
+        // step, sample the target; the reported temperature must be theirs,
+        // in NVT and in NPT. The gap is the same in every run, the means of
+        // this small box scatter by +-3 K from seed to seed. (Strong
+        // coupling: the kinetic energy settles within a picosecond.)
+        let system = solvated_dipeptide();
+        let (equilibration, samples) = (1000, 4000);
+        for (ensemble, seed) in [(Ensemble::Nvt, 3), (Ensemble::Npt, 5)] {
+            let protocol = baoab_protocol(ensemble, 10.0, seed, equilibration + samples);
+            let mut sim = ExplicitSimulation::new(&system, protocol).unwrap();
+            for _ in 0..equilibration {
+                sim.step().unwrap();
+            }
+            let (mut stored, mut reported) = (0., 0.);
+            for _ in 0..samples {
+                sim.step().unwrap();
+                stored += kinetic_temperature(
+                    kinetic_energy(&sim.masses, &sim.state.velocities),
+                    sim.degrees_of_freedom,
+                );
+                reported += sim.frame().temperature_k;
+            }
+            let (stored, reported) = (stored / samples as f64, reported / samples as f64);
+            eprintln!("{ensemble:?}: stored velocities {stored:.2} K, reported {reported:.2} K");
+            assert!(
+                (1.0..3.0).contains(&(reported - stored)),
+                "{ensemble:?}: reported {reported:.2} K, end-of-step velocities {stored:.2} K"
+            );
+            assert!(
+                (reported - 300.).abs() < 5.,
+                "{ensemble:?}: reported {reported:.2} K for a 300 K thermostat"
+            );
+        }
     }
 
     #[test]
