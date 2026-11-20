@@ -712,7 +712,7 @@ fn tleap_impropers(prmtop: &str) -> Vec<([usize; 4], f64)> {
             }
         }
     }
-    impropers.sort_by(|a, b| a.0.cmp(&b.0));
+    impropers.sort_by_key(|a| a.0);
     impropers
 }
 
@@ -738,7 +738,7 @@ fn impropers_follow_tleap() {
         .filter(|dihedral| dihedral.is_improper())
         .map(|dihedral| (dihedral.atoms(), dihedral.force()))
         .collect::<Vec<_>>();
-    ours.sort_by(|a, b| a.0.cmp(&b.0));
+    ours.sort_by_key(|a| a.0);
     let reference = tleap_impropers(include_str!("fixtures/dipeptide.prmtop"));
     assert!(reference.len() >= 3, "{reference:?}");
     assert_eq!(

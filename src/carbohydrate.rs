@@ -723,6 +723,7 @@ pub(crate) enum Partner {
 ///   residue (the anomeric carbon of another sugar, an O-substituent);
 /// - at an oxygen of an aglycone or substituent carried by the residue, to a
 ///   carbon, sulfur or phosphorus of a non-polymer residue.
+///
 /// Every other contact (a ring carbon, a methyl or an acetamide atom within
 /// bonding distance of anything; an O...O or O...N contact; a protein atom
 /// at a hydroxyl) is a steric clash: it is reported and never bonded.
@@ -2063,7 +2064,7 @@ pub(crate) fn duplicated_anomeric_atoms(
             }
         }
     }
-    found.sort_by(|x, y| (x.residue, x.atom).cmp(&(y.residue, y.atom)));
+    found.sort_by_key(|x| (x.residue, x.atom));
     found.dedup_by(|x, y| (x.residue, x.atom) == (y.residue, y.atom));
     found
 }
