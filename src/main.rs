@@ -79,8 +79,10 @@ struct FixArgs {
     /// pH for side-chain protonation states.
     #[arg(long, default_value_t = 7.0)]
     ph: f64,
-    /// Model residues listed in SEQRES but missing from the coordinates.
-    #[arg(long, value_enum, default_value = "all")]
+    /// Model residues listed in SEQRES but missing from the coordinates:
+    /// internal gaps (default), all (terminal tails too, built as extended
+    /// strands; tails longer than 20 residues are reported), or none.
+    #[arg(long, value_enum, default_value = "internal")]
     missing_residues: MissingResiduesArg,
     /// Keep modified residues (MSE, SEP, ...) instead of replacing them.
     #[arg(long)]

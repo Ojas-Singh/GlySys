@@ -446,3 +446,83 @@ fn unpadded_remark_465_and_seqres_lines_are_read() {
     assert_eq!(segments.len(), 1, "{segments:?}");
     assert_eq!(segments[0].residues, ["GLY", "GLY"]);
 }
+
+/// Crambin with `count` unobserved glycines before its first residue
+/// (in SEQRES and REMARK 465).
+fn crambin_with_unobserved_n_terminus(count: i32) -> String {
+    let mut sequence = vec!["GLY"; count as usize];
+    sequence.extend(
+        CRAMBIN
+            .lines()
+            .filter(|line| line.starts_with("SEQRES"))
+            .flat_map(|line| line[19..].split_whitespace()),
+    );
+    let mut pdb = String::from("REMARK 465   M RES C SSSEQI\n");
+    for number in (1 - count)..=0 {
+        pdb.push_str(&format!("REMARK 465     GLY A {number:>5}\n"));
+    }
+    for (index, chunk) in sequence.chunks(13).enumerate() {
+        pdb.push_str(&format!(
+            "SEQRES {:>3} A {:>4}  {}\n",
+            index + 1,
+            sequence.len(),
+            chunk.join(" ")
+        ));
+    }
+    for line in CRAMBIN.lines().filter(|line| !line.starts_with("SEQRES")) {
+        pdb.push_str(line);
+        pdb.push('\n');
+    }
+    pdb
+}
+
+/// D28 (5OWU: 973 N-terminal residues built as one straight strand, 3,416 A
+/// long): `fix` models internal gaps only unless asked, as `prepare --fix`
+/// does; with `all`, a terminal tail longer than 20 residues is reported.
+#[test]
+fn terminal_tails_are_modelled_only_on_request_and_long_ones_reported() {
+    assert_eq!(
+        FixOptions::default().missing_residues,
+        MissingResidues::Internal
+    );
+    let long_tail = |warnings: &[String]| {
+        warnings
+            .iter()
+            .filter(|warning| {
+                warning.contains("N-terminal residues modelled as an extended strand")
+            })
+            .count()
+    };
+    let fixed = fixer(FixOptions::default())
+        .fix_pdb_str(&crambin_with_unobserved_n_terminus(25))
+        .unwrap();
+    assert_eq!(fixed.report.residues_added, 0);
+    assert!(!fixed.report.missing_residues[0].modelled);
+    assert_eq!(long_tail(&fixed.report.warnings), 0);
+    let all = || {
+        fixer(FixOptions {
+            missing_residues: MissingResidues::All,
+            ..FixOptions::default()
+        })
+    };
+    let fixed = all()
+        .fix_pdb_str(&crambin_with_unobserved_n_terminus(25))
+        .unwrap();
+    assert_eq!(fixed.report.residues_added, 25);
+    assert_eq!(
+        long_tail(&fixed.report.warnings),
+        1,
+        "{:?}",
+        fixed.report.warnings
+    );
+    let fixed = all()
+        .fix_pdb_str(&crambin_with_unobserved_n_terminus(5))
+        .unwrap();
+    assert_eq!(fixed.report.residues_added, 5);
+    assert_eq!(
+        long_tail(&fixed.report.warnings),
+        0,
+        "{:?}",
+        fixed.report.warnings
+    );
+}

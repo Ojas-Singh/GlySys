@@ -60,7 +60,7 @@ the box, as `glysys-md` writes frames.
 
 ## Repair and inspection
 
-`glysys.fix(source, ph=7.0, missing_residues="all", naming="pdb", ...)` is
+`glysys.fix(source, ph=7.0, missing_residues="internal", naming="pdb", ...)` is
 `glysysbuilder fix`: it returns a `FixResult` (`.pdb`, `.report`, `.write()`).
 `glysys.inspect(source)` reports chains, residues, glycans with their
 attachment sites and WURCS, protonation decisions, ligands that would get

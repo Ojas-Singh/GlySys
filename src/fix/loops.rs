@@ -23,12 +23,20 @@ const ANGLE_CA_C_O: f64 = 120.5;
 pub enum MissingResidues {
     /// Do not model absent residues.
     None,
-    /// Only gaps between observed residues.
-    Internal,
-    /// Internal gaps and absent terminal residues (PDBFixer behaviour).
+    /// Only gaps between observed residues (the default, as `prepare --fix`).
     #[default]
+    Internal,
+    /// Internal gaps and absent terminal residues (PDBFixer behaviour). A
+    /// terminal tail is built as an extended strand pointing away from the
+    /// protein, which carries no structural information; one longer than 20
+    /// residues is reported in the warnings.
     All,
 }
+
+/// Modelled terminal tails longer than this many residues are reported:
+/// as an extended strand (about 3.5 A per residue) they reach more than
+/// 70 A from the last observed residue (5OWU: 973 residues, 3,416 A).
+pub(crate) const LONG_TERMINAL_TAIL: usize = 20;
 
 /// A run of absent residues located by SEQRES alignment.
 #[derive(Debug, Clone)]

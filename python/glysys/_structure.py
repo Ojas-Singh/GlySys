@@ -83,7 +83,7 @@ def fix(
     source: Any,
     *,
     ph: float = 7.0,
-    missing_residues: str = "all",
+    missing_residues: str = "internal",
     replace_nonstandard: bool = True,
     add_missing_atoms: bool = True,
     add_hydrogens: bool = True,
@@ -111,7 +111,10 @@ def fix(
             the RCSB and cached).
         ph: pH for side-chain protonation states (0-14).
         missing_residues: model SEQRES residues absent from the coordinates:
-            ``"all"`` (PDBFixer behaviour), ``"internal"`` gaps only, ``"none"``.
+            ``"internal"`` gaps only (the default, as ``prepare(fix=True)``),
+            ``"all"`` (terminal tails too, built as extended strands, PDBFixer
+            behaviour; tails longer than 20 residues are reported in the
+            warnings) or ``"none"``.
         replace_nonstandard: replace MSE, SEP, ... by their standard parent.
         add_missing_atoms: rebuild missing heavy atoms.
         add_hydrogens: add hydrogens.

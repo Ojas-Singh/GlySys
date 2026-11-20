@@ -82,7 +82,7 @@ impl Default for FixOptions {
             mmcif_identifiers: crate::MmcifIdentifiers::Auth,
             output_format: None,
             ph: 7.0,
-            missing_residues: MissingResidues::All,
+            missing_residues: MissingResidues::Internal,
             replace_nonstandard: true,
             add_missing_atoms: true,
             add_hydrogens: true,
@@ -764,6 +764,15 @@ impl StructureFixer {
                     work.residues[b].open_before = true;
                 }
                 segment.modelled = true;
+                if !internal && gap.names.len() > loops::LONG_TERMINAL_TAIL {
+                    report.warnings.push(format!(
+                        "chain {}: {} {}-terminal residues modelled as an extended strand (more than {}); they carry no structural information (--missing-residues internal leaves them out)",
+                        gap.chain,
+                        gap.names.len(),
+                        if gap.after.is_none() { "N" } else { "C" },
+                        loops::LONG_TERMINAL_TAIL
+                    ));
+                }
                 planned.push(gap);
             }
             report.missing_residues.push(segment);
