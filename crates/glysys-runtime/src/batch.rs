@@ -13,7 +13,7 @@
 use crate::{
     AdvanceRequest, AdvanceResult, BackendPreference, ExecutionDiagnostics, ExecutionOptions,
     GPU_NPT_DENSITY_HEADROOM, RuntimeCheckpoint, SessionError, SessionErrorKind, add_stage_timing,
-    coupling_state, explicit_electrostatics, gpu_compatible, gpu_total, leapfrog_coupling,
+    coupling_state, explicit_electrostatics, gpu_total, gpu_unsupported_reason, leapfrog_coupling,
     leapfrog_variables,
 };
 use crate::{CHECKPOINT_SCHEMA_VERSION, RUNTIME_SCHEMA_VERSION};
@@ -41,8 +41,8 @@ pub fn batch_unsupported_reason(
         Some("the CPU backend was requested".into())
     } else if protocol.solvent != SolventModel::Explicit {
         Some("only explicit-solvent protocols run as a GPU batch".into())
-    } else if !gpu_compatible(protocol) {
-        Some("this protocol does not run on the GPU".into())
+    } else if let Some(reason) = gpu_unsupported_reason(protocol) {
+        Some(format!("this protocol does not run on the GPU: {reason}"))
     } else if options.explicit_gpu_tiled_nonbonded {
         Some("the cooperative fixed-row pair kernel has no batched form".into())
     } else {

@@ -502,42 +502,92 @@ pub struct SimulationSession {
     cpu_advances: u64,
 }
 
+#[cfg(test)]
 fn gpu_compatible(protocol: &SimulationProtocol) -> bool {
-    // Leap-frog with Nose-Hoover (and Parrinello-Rahman for NPT stages), with
-    // reaction-field or PME electrostatics and the dispersion correction.
-    if protocol.uses_leapfrog() {
-        return protocol.restraint_force == 0.0
-            && protocol.constraints == glysys_dynamics::ConstraintModel::Settle
-            && (!protocol.has_npt()
-                || protocol.pressure_coupling
-                    == glysys_dynamics::PressureCoupling::ParrinelloRahman);
+    gpu_unsupported_reason(protocol).is_none()
+}
+
+/// Why the GPU engine does not run a protocol (it then runs on the CPU
+/// reference session, or is refused when the GPU was asked for), or `None`.
+/// The GPU paths: leap-frog with Nose-Hoover (Parrinello-Rahman for NPT
+/// stages), reaction field or PME, with the dispersion correction; Langevin
+/// (BAOAB, LF-middle) NVT with reaction field and no dispersion correction.
+pub fn gpu_unsupported_reason(protocol: &SimulationProtocol) -> Option<&'static str> {
+    use glysys_dynamics::{ConstraintModel, LangevinDiscretization, Thermostat};
+    if protocol.restraint_force != 0.0 {
+        return Some("position restraints run on the CPU only");
     }
-    !protocol.has_npt()
-        && protocol.electrostatics == glysys_dynamics::ElectrostaticsModel::ReactionField
-        && protocol.restraint_force == 0.0
-        && !protocol.dispersion_correction
-        && match protocol.solvent {
-            SolventModel::Explicit => {
-                protocol.constraints == glysys_dynamics::ConstraintModel::Settle
-                    && protocol.thermostat == glysys_dynamics::Thermostat::Langevin
-                    && matches!(
-                        protocol.langevin_discretization,
-                        glysys_dynamics::LangevinDiscretization::Baoab
-                            | glysys_dynamics::LangevinDiscretization::LfMiddle
-                    )
+    if protocol.uses_leapfrog() {
+        return if protocol.constraints != ConstraintModel::Settle {
+            Some("leap-frog on the GPU needs rigid water and H-bond constraints (settle)")
+        } else if protocol.has_npt()
+            && protocol.pressure_coupling != glysys_dynamics::PressureCoupling::ParrinelloRahman
+        {
+            Some("leap-frog NPT on the GPU needs Parrinello-Rahman pressure coupling")
+        } else {
+            None
+        };
+    }
+    if protocol.has_npt() {
+        return Some(
+            "Langevin NPT (Monte Carlo barostat) runs on the CPU only; the GPU runs NPT with leap-frog and Parrinello-Rahman",
+        );
+    }
+    if protocol.electrostatics != glysys_dynamics::ElectrostaticsModel::ReactionField {
+        return Some(
+            "Langevin dynamics on the GPU uses reaction-field electrostatics (PME runs with leap-frog)",
+        );
+    }
+    if protocol.dispersion_correction {
+        return Some("Langevin dynamics on the GPU has no dispersion correction");
+    }
+    match protocol.solvent {
+        SolventModel::Explicit => {
+            if protocol.constraints != ConstraintModel::Settle {
+                Some("explicit-solvent Langevin dynamics on the GPU needs settle constraints")
+            } else if protocol.thermostat != Thermostat::Langevin {
+                Some("explicit-solvent dynamics on the GPU is leap-frog or Langevin")
+            } else if !matches!(
+                protocol.langevin_discretization,
+                LangevinDiscretization::Baoab | LangevinDiscretization::LfMiddle
+            ) {
+                Some("this Langevin discretization has no GPU path")
+            } else {
+                None
             }
-            SolventModel::Implicit => match protocol.langevin_discretization {
-                glysys_dynamics::LangevinDiscretization::Baoab => {
-                    protocol.constraints == glysys_dynamics::ConstraintModel::None
-                        && protocol.timestep_fs <= 1.0
-                }
-                glysys_dynamics::LangevinDiscretization::LfMiddle => {
-                    protocol.constraints == glysys_dynamics::ConstraintModel::HBonds
-                        && protocol.thermostat == glysys_dynamics::Thermostat::Langevin
-                        && protocol.timestep_fs <= 2.0
-                }
-            },
         }
+        SolventModel::Implicit => match protocol.langevin_discretization {
+            LangevinDiscretization::Baoab => {
+                if protocol.constraints != ConstraintModel::None {
+                    Some("implicit-solvent BAOAB on the GPU runs without constraints")
+                } else if protocol.timestep_fs > 1.0 {
+                    Some("implicit-solvent BAOAB on the GPU needs a time step of at most 1 fs")
+                } else {
+                    None
+                }
+            }
+            LangevinDiscretization::LfMiddle => {
+                if protocol.constraints != ConstraintModel::HBonds {
+                    Some("implicit-solvent LF-middle on the GPU needs H-bond constraints")
+                } else if protocol.thermostat != Thermostat::Langevin {
+                    Some("implicit-solvent LF-middle on the GPU needs the Langevin thermostat")
+                } else if protocol.timestep_fs > 2.0 {
+                    Some("implicit-solvent LF-middle on the GPU needs a time step of at most 2 fs")
+                } else {
+                    None
+                }
+            }
+        },
+    }
+}
+
+/// The refusal of a GPU request for a protocol the GPU engine does not run.
+fn gpu_refusal(reason: &str) -> SessionError {
+    SessionError::new(
+        SessionErrorKind::UnsupportedModel,
+        format!("the GPU backend was requested, but {reason}; use the CPU or auto backend"),
+        true,
+    )
 }
 
 fn implicit_total(batch: &DynamicsBatch) -> Result<f64, SessionError> {
@@ -812,10 +862,16 @@ impl SimulationSession {
                 ))
             }
         };
-        if requested == BackendPreference::Cpu || !gpu_compatible(&protocol) {
-            let reason = (requested != BackendPreference::Cpu).then(|| {
-                "requested GPU is unavailable for this protocol; using the CPU reference session".into()
-            });
+        let unsupported = gpu_unsupported_reason(&protocol);
+        if requested == BackendPreference::Gpu
+            && let Some(reason) = unsupported
+        {
+            return Err(gpu_refusal(reason));
+        }
+        if requested == BackendPreference::Cpu || unsupported.is_some() {
+            let reason = unsupported
+                .filter(|_| requested != BackendPreference::Cpu)
+                .map(|reason| format!("{reason}: using the CPU reference session"));
             let driver = cpu_driver()?;
             return Ok(Self {
                 system,
@@ -1184,10 +1240,18 @@ impl SimulationSession {
         let state = checkpoint.state;
         let protocol = state.protocol.clone();
         glysys_dynamics::apply_mass_repartitioning(&mut system, &protocol)?;
-        if options.backend == BackendPreference::Cpu || !gpu_compatible(&protocol) {
-            let reason = (options.backend != BackendPreference::Cpu).then(|| {
-                "checkpoint restored on the CPU reference session because this protocol is not GPU-compatible".into()
-            });
+        let unsupported = gpu_unsupported_reason(&protocol);
+        if options.backend == BackendPreference::Gpu
+            && let Some(reason) = unsupported
+        {
+            return Err(gpu_refusal(reason));
+        }
+        if options.backend == BackendPreference::Cpu || unsupported.is_some() {
+            let reason = unsupported
+                .filter(|_| options.backend != BackendPreference::Cpu)
+                .map(|reason| {
+                    format!("{reason}: checkpoint restored on the CPU reference session")
+                });
             let driver = restore_cpu_driver(&system, &state)?;
             return Ok(Self {
                 system,
@@ -3443,6 +3507,90 @@ mod tests {
             let stored =
                 glysys_dynamics::explicit::kinetic_energy(&masses, &session.state().velocities);
             assert!((stored - frame.kinetic_energy).abs() > 1e-6);
+        });
+    }
+
+    #[test]
+    fn a_gpu_request_for_a_cpu_only_protocol_is_refused_and_auto_says_why() {
+        // Langevin with the dispersion correction has no GPU path: `Gpu` is
+        // refused with the reason (validation defects 1 and 2: it ran on the
+        // CPU), `Auto` runs on the CPU and records the reason. Neither
+        // touches a device.
+        pollster::block_on(async {
+            let system = glysys::SystemBuilder::new(glysys::BuildOptions {
+                add_water: true,
+                add_ions: false,
+                padding_angstrom: 6.0,
+                ..Default::default()
+            })
+            .unwrap()
+            .prepare_pdb_str(include_str!("../../../tests/fixtures/dipeptide.pdb"))
+            .unwrap();
+            let protocol = SimulationProtocol {
+                solvent: SolventModel::Explicit,
+                constraints: glysys_dynamics::ConstraintModel::Settle,
+                thermostat: glysys_dynamics::Thermostat::Langevin,
+                langevin_discretization: glysys_dynamics::LangevinDiscretization::LfMiddle,
+                dispersion_correction: true,
+                timestep_fs: 2.0,
+                equilibration_steps: 0,
+                production_steps: 4,
+                minimization_iterations: 5,
+                save_every: 2,
+                cutoff_angstrom: Some(4.0),
+                seed: 5,
+                ..Default::default()
+            };
+            let reason = gpu_unsupported_reason(&protocol).unwrap();
+            assert!(reason.contains("dispersion correction"), "{reason}");
+            let options = |backend| ExecutionOptions {
+                backend,
+                ..Default::default()
+            };
+            let error = SimulationSession::new(
+                system.clone(),
+                protocol.clone(),
+                options(BackendPreference::Gpu),
+            )
+            .await
+            .err()
+            .unwrap();
+            assert_eq!(error.kind, SessionErrorKind::UnsupportedModel);
+            assert!(error.message.contains(reason), "{}", error.message);
+            let session = SimulationSession::new(
+                system.clone(),
+                protocol.clone(),
+                options(BackendPreference::Auto),
+            )
+            .await
+            .unwrap();
+            assert_eq!(session.diagnostics().actual_backend, "CPU");
+            let fallback = session.diagnostics().fallback_reason.clone().unwrap();
+            assert!(fallback.contains(reason), "{fallback}");
+            let checkpoint = session.checkpoint().unwrap();
+            let error = SimulationSession::from_checkpoint(
+                system.clone(),
+                checkpoint.clone(),
+                options(BackendPreference::Gpu),
+            )
+            .await
+            .err()
+            .unwrap();
+            assert!(error.message.contains(reason), "{}", error.message);
+            let restored = SimulationSession::from_checkpoint(
+                system,
+                checkpoint,
+                options(BackendPreference::Auto),
+            )
+            .await
+            .unwrap();
+            assert!(
+                restored
+                    .diagnostics()
+                    .fallback_reason
+                    .as_deref()
+                    .is_some_and(|text| text.contains(reason))
+            );
         });
     }
 

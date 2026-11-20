@@ -179,7 +179,8 @@ struct CommonArgs {
     #[arg(long, conflicts_with = "protocol")]
     gromacs_mdp: Vec<PathBuf>,
     /// Execution backend. Auto prefers a compatible native resident GPU and
-    /// falls back to CPU with the reason recorded in run.json.
+    /// falls back to CPU, printing the reason (also recorded in run.json);
+    /// vulkan refuses a protocol or device the GPU engine cannot run.
     #[arg(long, value_enum, default_value_t = Backend::Auto)]
     backend: Backend,
     /// Rayon worker count for this process. Use one disjoint process per
@@ -842,6 +843,16 @@ fn run_loop(
     observables_every: Option<usize>,
     trajectory: TrajectoryArgs,
 ) -> Result<()> {
+    // `--backend vulkan` refuses what the GPU cannot run; `auto` falls back
+    // and says so once (run.json keeps the reason too).
+    if requested_backend == "auto"
+        && let Some(reason) = &session.diagnostics().fallback_reason
+    {
+        eprintln!(
+            "backend auto -> {}: {reason}",
+            session.diagnostics().actual_backend
+        );
+    }
     let mut out = RunOutput::open(
         output,
         system,
