@@ -251,6 +251,25 @@ pub(crate) fn execution_options(
     })
 }
 
+/// Give a checkpoint state another schedule (stage lengths, frame interval).
+/// The explicit models that hash their stage list (leap-frog, staged NPT)
+/// are checked against their own schedule and re-signed for the new one;
+/// `system` is the system the state integrates (its masses repartitioned as
+/// the protocol says).
+pub(crate) fn reschedule_checkpoint(
+    system: &ParameterizedSystem,
+    checkpoint: &mut RuntimeCheckpoint,
+    schedule: SimulationProtocol,
+) -> Result<(), String> {
+    if schedule.solvent == SolventModel::Explicit {
+        glysys_dynamics::explicit::reschedule(system, &mut checkpoint.state, &schedule)
+            .map_err(|error| error.to_string())
+    } else {
+        checkpoint.state.protocol = schedule;
+        Ok(())
+    }
+}
+
 /// The thread count (default: every core) and its Rayon pool.
 pub(crate) fn simulation_pool(
     py: Python<'_>,
@@ -375,7 +394,9 @@ impl Inner {
         let mut checkpoint = session
             .checkpoint()
             .map_err(|error| errors::session_error(py, error))?;
-        checkpoint.state.protocol = with_schedule(checkpoint.state.protocol, &self.planned);
+        let schedule = with_schedule(checkpoint.state.protocol.clone(), &self.planned);
+        reschedule_checkpoint(session.system(), &mut checkpoint, schedule)
+            .map_err(|message| errors::simulation_state(py, message))?;
         Ok(checkpoint)
     }
 
@@ -471,7 +492,12 @@ impl NativeSimulation {
                 let mut checkpoint = RuntimeCheckpoint::decode(&json)
                     .map_err(|error| errors::session_error(py, error))?;
                 let planned = checkpoint.state.protocol.clone();
-                checkpoint.state.protocol = open_ended(planned.clone())
+                let open = open_ended(planned.clone())
+                    .map_err(|message| errors::invalid_option(py, message))?;
+                let mut integrated = (*system).clone();
+                glysys_dynamics::apply_mass_repartitioning(&mut integrated, &planned)
+                    .map_err(|error| errors::invalid_option(py, error.to_string()))?;
+                reschedule_checkpoint(&integrated, &mut checkpoint, open)
                     .map_err(|message| errors::invalid_option(py, message))?;
                 let system = (*system).clone();
                 let options = options.clone();

@@ -429,6 +429,52 @@ fn fingerprint(
     )
 }
 
+/// Give an explicit checkpoint state another schedule: `schedule` must be the
+/// state's protocol apart from stage lengths (`equilibration_steps`,
+/// `production_steps`, each stage's `steps`) and the frame cadence
+/// (`save_every`). The state must belong to `system`, the system it
+/// integrates (with the protocol's hydrogen mass repartitioning applied, as
+/// the runtime applies it): the fingerprint check of a restore, against the
+/// state's own protocol. Its fingerprint is then recomputed.
+/// The leap-frog and staged models hash their stage list, so a benchmark that
+/// lengthens a checkpoint's last stage to time a window past the end of the
+/// run needs this; LF-middle states pass unchanged.
+pub fn reschedule(
+    system: &ParameterizedSystem,
+    state: &mut SimulationState,
+    schedule: &SimulationProtocol,
+) -> Result<()> {
+    let restraints = system
+        .atom_count()
+        .saturating_sub(classify_waters(system).len() * 3);
+    if state.system_fingerprint != fingerprint(system, &state.protocol, restraints) {
+        return Err(invalid("checkpoint chemistry fingerprint mismatch"));
+    }
+    let without_schedule = |protocol: &SimulationProtocol| {
+        let mut protocol = protocol.clone();
+        protocol.equilibration_steps = 0;
+        protocol.production_steps = 0;
+        protocol.save_every = 0;
+        if let Some(stages) = &mut protocol.stages {
+            stages.iter_mut().for_each(|stage| stage.steps = 0);
+        }
+        serde_json::to_value(protocol).ok()
+    };
+    if without_schedule(&state.protocol) != without_schedule(schedule) {
+        return Err(invalid(
+            "a new schedule may change stage lengths and the frame interval only",
+        ));
+    }
+    if state.step > schedule.total_steps() {
+        return Err(invalid(
+            "the new schedule ends before the checkpoint's step",
+        ));
+    }
+    state.protocol = schedule.clone();
+    state.system_fingerprint = fingerprint(system, &state.protocol, restraints);
+    Ok(())
+}
+
 pub fn model_version(protocol: &SimulationProtocol) -> &'static str {
     if protocol.uses_leapfrog() {
         super::EXPLICIT_LEAPFROG_MODEL_VERSION
@@ -3309,6 +3355,41 @@ mod tests {
         assert_eq!(original, fingerprint(&system, &extended, 0));
         extended.temperature_k += 1.0;
         assert_ne!(original, fingerprint(&system, &extended, 0));
+    }
+
+    /// `glysys-md benchmark --starting-checkpoint` lengthens a checkpoint's
+    /// last stage; the leap-frog fingerprint hashes the stage list, so the
+    /// lengthened state was refused ("fingerprint mismatch"). `reschedule`
+    /// checks the state against its own schedule and re-signs it; anything
+    /// but stage lengths and the frame interval stays refused.
+    #[test]
+    fn a_leapfrog_checkpoint_takes_a_longer_schedule_only_through_reschedule() {
+        let system = solvated_dipeptide();
+        let protocol = leapfrog_protocol(20);
+        let mut sim = ExplicitSimulation::new(&system, protocol.clone()).unwrap();
+        sim.advance(10).unwrap();
+        let mut extended = protocol.clone();
+        extended.production_steps = super::super::MAX_NATIVE_STEPS;
+        extended.save_every = usize::MAX;
+        let mut lengthened = sim.state.clone();
+        lengthened.protocol = extended.clone();
+        assert!(
+            ExplicitSimulation::restore(&system, lengthened)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("fingerprint mismatch")
+        );
+        let mut state = sim.state.clone();
+        reschedule(&system, &mut state, &extended).unwrap();
+        let mut resumed = ExplicitSimulation::restore(&system, state).unwrap();
+        resumed.advance(30).unwrap();
+        assert_eq!(resumed.state.step, 40);
+        let mut warmer = extended.clone();
+        warmer.temperature_k += 1.0;
+        assert!(reschedule(&system, &mut sim.state.clone(), &warmer).is_err());
+        let other = solvated_dipeptide_padded(7.0);
+        assert!(reschedule(&other, &mut sim.state.clone(), &extended).is_err());
     }
 
     fn leapfrog_protocol(steps: usize) -> SimulationProtocol {

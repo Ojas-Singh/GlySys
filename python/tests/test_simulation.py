@@ -255,6 +255,26 @@ def test_run_time_hydrogen_mass_repartitioning(solvated_glycan, tmp_path):
         glysys.Simulation(solvated_glycan, timestep=2.0, timestep_fs=4.0)
 
 
+def test_leapfrog_checkpoint_continues(solvated_glycan, tmp_path):
+    """A checkpoint of the leap-frog recipe continues in a new Simulation. The
+    simulation lengthens the schedule's last stage to run open-ended, and the
+    leap-frog checkpoint identity hashes its stage list: the resumed state was
+    refused ("checkpoint chemistry fingerprint mismatch")."""
+    nvt = tmp_path / "nvt.mdp"
+    nvt.write_text(GOTW_DYNAMICS.format(steps=20))
+    sim = glysys.Simulation(solvated_glycan, mdp=[nvt], backend="cpu", threads=THREADS,
+                            frame_interval=5)
+    sim.minimize(20)
+    sim.run(steps=10)
+    path = sim.save_checkpoint(tmp_path / "leapfrog.json")
+    resumed = glysys.Simulation(solvated_glycan, backend="cpu", threads=THREADS, checkpoint=path)
+    assert resumed.step == 10
+    trajectory = resumed.run()
+    assert list(trajectory.step) == [15, 20]
+    sim.run(steps=10)
+    assert np.max(np.abs(resumed.positions - sim.positions)) < 1e-3
+
+
 def test_implicit_solvent_run(dry_glycan):
     sim = glysys.Simulation(dry_glycan, backend="cpu", threads=THREADS, frame_interval=10)
     assert sim.protocol["solvent"] == "implicit"

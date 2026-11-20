@@ -1463,7 +1463,17 @@ fn benchmark(args: BenchmarkArgs) -> Result<()> {
         // Keep the caller's canonical coordinates, velocities, RNG and
         // model identity, but extend only this in-memory schedule so warmup
         // and timed windows cannot be truncated by a short source protocol.
-        checkpoint.state.protocol = protocol.clone();
+        // The explicit models that hash their stage list (leap-frog, staged
+        // NPT) check the checkpoint against its own schedule and re-sign it.
+        if protocol.solvent == SolventModel::Explicit {
+            let mut integrated = system.clone();
+            glysys_dynamics::apply_mass_repartitioning(&mut integrated, &protocol)
+                .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+            glysys_dynamics::explicit::reschedule(&integrated, &mut checkpoint.state, &protocol)
+                .map_err(|e| anyhow::anyhow!("starting checkpoint: {e}"))?;
+        } else {
+            checkpoint.state.protocol = protocol.clone();
+        }
     }
     let _selection = choose_backend(args.common.backend, &protocol)?;
     let threads = configure_threads(args.common.threads)?;

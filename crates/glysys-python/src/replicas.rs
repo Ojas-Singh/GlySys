@@ -16,8 +16,8 @@ use pyo3::types::PyDict;
 
 use crate::errors;
 use crate::simulation::{
-    Frames, GPU_EXPLICIT_BATCH_STEPS, execution_options, next_advance, open_ended, simulation_pool,
-    with_schedule,
+    Frames, GPU_EXPLICIT_BATCH_STEPS, execution_options, next_advance, open_ended,
+    reschedule_checkpoint, simulation_pool, with_schedule,
 };
 use crate::system::{NativeSystem, positions_array};
 
@@ -359,9 +359,11 @@ impl NativeReplicaSimulation {
     fn checkpoint_json(&self, py: Python<'_>, replica: usize) -> PyResult<String> {
         let inner = self.lock(py)?;
         let replica = inner.replica(py, replica)?;
-        let mut checkpoint = inner.batch(py)?.checkpoint(replica);
-        checkpoint.state.protocol =
-            with_schedule(checkpoint.state.protocol, &inner.planned[replica]);
+        let batch = inner.batch(py)?;
+        let mut checkpoint = batch.checkpoint(replica);
+        let schedule = with_schedule(checkpoint.state.protocol.clone(), &inner.planned[replica]);
+        reschedule_checkpoint(batch.system(), &mut checkpoint, schedule)
+            .map_err(|message| errors::simulation_state(py, message))?;
         py.detach(|| checkpoint.encode())
             .map_err(|error| errors::session_error(py, error))
     }
