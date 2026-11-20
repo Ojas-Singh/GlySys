@@ -97,6 +97,9 @@ pub(crate) fn evaluate(
     dispersion_correction: bool,
     gradient: bool,
 ) -> Result<(EnergyComponents, Option<Vec<Vec3>>), EnergyFailure> {
+    // Extra points follow their water: place them before the pair lists.
+    let placed = glysys_energy::cmap::place_virtual_sites(system, coordinates);
+    let coordinates = placed.as_deref().unwrap_or(coordinates);
     match model {
         EnergyModel::Vacuum | EnergyModel::Obc2 => {
             if dispersion_correction {

@@ -667,6 +667,10 @@ impl NativeSystem {
         for (name, value) in energy::component_entries(&components) {
             dict.set_item(name, value)?;
         }
+        // ff19SB: the CMAP term (absent for systems without CMAP terms)
+        if !self.inner.cmaps().is_empty() {
+            dict.set_item("cmap", components.cmap)?;
+        }
         dict.set_item("total", components.total())?;
         let gradients = match gradients {
             Some(values) if gradient => Some(positions_array(py, &values)?),
