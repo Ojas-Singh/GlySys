@@ -29,7 +29,12 @@ the physics crates remain independent of executors and browser types.
 Normal GPU mode does not run CPU reference scoring. If an execution, capacity,
 device-loss, or nonfinite error is recoverable and the request was `Auto`, the
 session restores its last host-committed state, records the reason, and retries
-the bounded work on CPU. Explicit `Gpu` returns the structured error. A final
+the bounded work on CPU. Explicit `Gpu` returns the structured error. The same
+holds before any device is touched: a protocol the GPU engine has no path for
+(`gpu_unsupported_reason`, e.g. Langevin NPT or the dispersion correction with
+Langevin dynamics) runs on the CPU under `Auto`, with that reason as the
+fallback reason, and is refused under `Gpu` (`UnsupportedModel`,
+`check_gpu_request`), for new sessions and checkpoints alike. A final
 report separates `actualBackend` from `validationMode`; a GPU run with a later
 CPU fallback is reported as mixed by the adapter that observed both stages.
 
