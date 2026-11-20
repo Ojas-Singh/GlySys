@@ -17,14 +17,21 @@ const RADICES: [u32; 4] = [2, 3, 5, 7];
 /// transforms `GROUP_ELEMENTS / K` (rounded down) neighbouring lines of `K`
 /// points.
 const GROUP_ELEMENTS: u32 = 256;
-/// Bytes of the uniform: grid and atom count, box and alpha, mesh rows.
-const UNIFORM_BYTES: u64 = 48;
+/// Bytes of the uniform header: grid and atom count, alpha, mesh rows.
+const HEADER_BYTES: u64 = 48;
+/// Bytes of the uniform: the header and the box of every replica a batch
+/// may have.
+const UNIFORM_BYTES: u64 = HEADER_BYTES + 16 * crate::pbc::MAX_REPLICAS as u64;
 
-/// Byte offset in [`PmeMesh::uniform`] of the box lengths: three consecutive
-/// `f32` (x, y, z, in angstrom). Every box-dependent quantity of the kernels
-/// is derived from these twelve bytes at each dispatch, so a device kernel may
-/// rewrite them through a storage binding between evaluations.
-pub const BOX_OFFSET_BYTES: u64 = 16;
+/// Byte offset in [`PmeMesh::uniform`] of the box lengths of a single system
+/// (the first replica of a batch; replica r's are 16 r bytes further): three
+/// consecutive `f32` (x, y, z, in angstrom). Every box-dependent quantity of
+/// the kernels is derived from these twelve bytes at each dispatch, so a
+/// device kernel may rewrite them through a storage binding between
+/// evaluations.
+pub const BOX_OFFSET_BYTES: u64 = HEADER_BYTES;
+/// [`BOX_OFFSET_BYTES`] as a vec4 element of the uniform.
+pub(crate) const BOX_ELEMENT: u32 = (HEADER_BYTES / 16) as u32;
 
 /// Entry points with the global bindings each one statically uses. Automatic
 /// pipeline layouts are derived from the shader, so a bind group must supply
@@ -233,16 +240,29 @@ impl PmeSizing {
 
     /// Bytes of every buffer [`PmeMesh::new`] creates.
     pub fn allocation_bytes(&self) -> u64 {
+        self.batch_allocation_bytes(1)
+    }
+
+    /// Bytes of every buffer of a mesh for a batch of `replicas` systems.
+    pub fn batch_allocation_bytes(&self, replicas: u32) -> u64 {
         UNIFORM_BYTES
-            + 4 * self.points()
-            + 8 * self.spectrum_points()
-            + 4 * self.points()
+            + self.replica_binding_bytes().iter().sum::<u64>() * u64::from(replicas)
             + 8 * self.moduli_len()
             + 4 * self.moduli_len()
     }
 
-    /// The largest single buffer, to compare with the device's storage
-    /// binding limit.
+    /// Bytes of one replica in the charge mesh, the half spectrum and the
+    /// potential mesh, which hold one copy per replica.
+    pub fn replica_binding_bytes(&self) -> [u64; 3] {
+        [
+            4 * self.points(),
+            8 * self.spectrum_points(),
+            4 * self.points(),
+        ]
+    }
+
+    /// The largest single buffer of one system, to compare with the
+    /// device's storage binding limit.
     pub fn largest_binding_bytes(&self) -> u64 {
         (8 * self.spectrum_points()).max(4 * self.points())
     }
@@ -369,8 +389,25 @@ impl PmeMesh {
         shared: PmeShared<'_>,
         alpha_per_angstrom: f32,
     ) -> Self {
+        Self::new_batched(device, queue, sizing, shared, alpha_per_angstrom, None)
+    }
+
+    /// [`Self::new`] for a batch: one mesh per replica, the shared buffers
+    /// holding one copy per replica at the strides of `batch` (and one
+    /// system's atoms, and accumulator words, per replica of `pair_grad` and
+    /// `acc`).
+    pub(crate) fn new_batched(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        sizing: PmeSizing,
+        shared: PmeShared<'_>,
+        alpha_per_angstrom: f32,
+        batch: Option<(crate::pbc::Replicas, u64)>,
+    ) -> Self {
         use wgpu::util::DeviceExt;
         let storage = wgpu::BufferUsages::STORAGE;
+        let copies = batch.map_or(1, |(replicas, _)| u64::from(replicas.count));
+        let [charge_bytes, spectrum_bytes, potential_bytes] = sizing.replica_binding_bytes();
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("pbc pme config"),
             size: UNIFORM_BYTES,
@@ -381,19 +418,19 @@ impl PmeMesh {
         // evaluation leaves it empty again.
         let charge = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("pbc pme charge mesh"),
-            size: 4 * sizing.points(),
+            size: copies * charge_bytes,
             usage: storage,
             mapped_at_creation: false,
         });
         let spectrum = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("pbc pme half spectrum"),
-            size: 8 * sizing.spectrum_points(),
+            size: copies * spectrum_bytes,
             usage: storage,
             mapped_at_creation: false,
         });
         let potential = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("pbc pme potential mesh"),
-            size: 4 * sizing.points(),
+            size: copies * potential_bytes,
             usage: storage,
             mapped_at_creation: false,
         });
@@ -433,13 +470,23 @@ impl PmeMesh {
         let mut pipelines = Vec::with_capacity(PmeKernel::ALL.len());
         let mut bind_groups = Vec::with_capacity(PmeKernel::ALL.len());
         for kernel in PmeKernel::ALL {
+            let mut constants = kernel.constants().to_vec();
+            if let Some((replicas, accumulator_words)) = batch.filter(|(r, _)| r.count > 1) {
+                constants.extend(replicas.constants(&["SYS"]));
+                constants.extend([
+                    ("MESH_STRIDE", sizing.points() as f64),
+                    ("SPECTRUM_STRIDE", sizing.spectrum_points() as f64),
+                    ("GRAD_STRIDE", f64::from(sizing.n)),
+                    ("ACC_STRIDE", accumulator_words as f64),
+                ]);
+            }
             let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(kernel.stage_name()),
                 layout: None,
                 module: &shader,
                 entry_point: Some(kernel.entry()),
                 compilation_options: wgpu::PipelineCompilationOptions {
-                    constants: kernel.constants(),
+                    constants: &constants,
                     zero_initialize_workgroup_memory: false,
                 },
                 cache: None,
@@ -476,12 +523,8 @@ impl PmeMesh {
             pipelines,
             bind_groups,
         };
-        // Everything but the box, so the uniform is never left half written.
-        queue.write_buffer(
-            &mesh.uniform,
-            0,
-            bytemuck::cast_slice(&mesh.words([0.0; 3])),
-        );
+        // The header, so the uniform is never left half written.
+        queue.write_buffer(&mesh.uniform, 0, bytemuck::cast_slice(&mesh.words()));
         mesh
     }
 
@@ -489,7 +532,8 @@ impl PmeMesh {
         &self.sizing
     }
 
-    fn words(&self, box_xyz: [f32; 3]) -> [u32; 12] {
+    /// The uniform header; the boxes are per replica, after it.
+    fn words(&self) -> [u32; 12] {
         let [kx, ky, kz] = self.sizing.grid;
         let [rows, complex_lines] = self.sizing.rows();
         [
@@ -497,9 +541,9 @@ impl PmeMesh {
             ky,
             kz,
             self.sizing.n,
-            box_xyz[0].to_bits(),
-            box_xyz[1].to_bits(),
-            box_xyz[2].to_bits(),
+            0,
+            0,
+            0,
             self.alpha.to_bits(),
             rows,
             complex_lines,
@@ -512,7 +556,17 @@ impl PmeMesh {
     /// start and whenever the host changes the box; the mesh size and alpha
     /// stay fixed, as in GROMACS.
     pub fn upload(&self, queue: &wgpu::Queue, box_xyz: [f32; 3]) {
-        queue.write_buffer(&self.uniform, 0, bytemuck::cast_slice(&self.words(box_xyz)));
+        self.upload_replica(queue, 0, box_xyz);
+    }
+
+    /// [`Self::upload`] for one replica of a batch.
+    pub(crate) fn upload_replica(&self, queue: &wgpu::Queue, replica: u32, box_xyz: [f32; 3]) {
+        queue.write_buffer(&self.uniform, 0, bytemuck::cast_slice(&self.words()));
+        queue.write_buffer(
+            &self.uniform,
+            BOX_OFFSET_BYTES + 16 * u64::from(replica),
+            bytemuck::cast_slice(&[box_xyz[0], box_xyz[1], box_xyz[2], 0.0]),
+        );
     }
 
     /// The uniform buffer (`UNIFORM | COPY_DST | STORAGE`), with the box
@@ -646,9 +700,14 @@ mod tests {
             PmeSizing::with_grid(10, [512, 64, 64]),
             Err(Error::Capacity)
         ));
+        let uniform = 48 + 16 * crate::pbc::MAX_REPLICAS as u64;
         assert_eq!(
             sizing.allocation_bytes(),
-            48 + 4 * 35 * 40 * 45 + 8 * 18 * 40 * 45 + 4 * 35 * 40 * 45 + 8 * 120 + 4 * 120
+            uniform + 4 * 35 * 40 * 45 + 8 * 18 * 40 * 45 + 4 * 35 * 40 * 45 + 8 * 120 + 4 * 120
+        );
+        assert_eq!(
+            sizing.batch_allocation_bytes(3) - sizing.allocation_bytes(),
+            2 * (4 * 35 * 40 * 45 + 8 * 18 * 40 * 45 + 4 * 35 * 40 * 45)
         );
         // The sizes GROMACS and OpenMM may pick, and the next one up.
         let admissible: Vec<u32> = (1..=64).filter(|k| admissible_points(*k)).collect();

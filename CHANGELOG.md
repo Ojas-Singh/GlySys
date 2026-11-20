@@ -303,8 +303,39 @@ Changes:
   which matters for odd mesh sizes.
 - The tiled pair kernel spreads a block's tiles over several workgroups
   (`PbcPacking::pair_list_splits`, chosen from the system size).
-- `glysys-md run --replicas N` and `benchmark --replicas N`: N copies in one
-  process on one GPU device.
+- Batched replicas (`docs/batched-replicas.md`): one resident evaluator holds
+  R replicas of one system (own coordinates, velocities, box, thermostat and
+  barostat variables, random words and status word each), and every
+  dispatch covers all of them, the replica being the dispatch's z index. A
+  single system's pipelines are compiled with the shader defaults (one
+  replica), so its kernels are unchanged (device time per step of the
+  7,714-atom box 206.9 µs against 207.2 µs before, interleaved). Pair lists
+  are rebuilt per replica; boxes diverge per replica under NPT; a replica may
+  run at its own temperature. Replica r of a batch is bitwise the same as
+  that replica run alone with the same pair-kernel splits (GPU tests: PME NPT
+  and reaction-field NVT leap-frog, LF-middle; and `glysys-md run --replicas
+  3` against three single runs: identical checkpoints, frames and DCD), and
+  no replica can change another (a replica started from a clash or a NaN
+  reports its own status, the others are unchanged). On the GB10 the NVIDIA
+  driver compiled identical shaders to other code after about 17 device
+  contexts in one process (two single runs of a small box then differ in the
+  last bit, before batching too); the GPU tests accept that much.
+  `ResidentPbc::with_context_replicas`, `max_batch_replicas` (the device's
+  buffer and binding limits: 240 replicas of the glycan box natively, 15 at
+  WebGPU's default limits), `glysys_runtime::ReplicaBatchSession`. Device
+  time per replica-step on a GB10 (shared with other jobs; per-stage minima,
+  rebuilds amortised): 7,714 atoms 205 µs alone, 102 at 8 replicas, 93 at 16
+  (2.2 times the throughput); 16,273 atoms 293 µs alone, 192-200 at 8-16
+  (1.5 times). The pair kernel then sets the step. A 1 ns NPT run of 8
+  batched replicas of the glycan box: every replica at 299.5-300.6 K,
+  densities 1.0082-1.0099 g/mL (mean 1.0090; GROMACS 1.0089).
+- `glysys-md run --replicas N` and `benchmark --replicas N` run the replicas
+  batched when the protocol has a batched GPU form, as sessions sharing one
+  device otherwise (`--replica-execution auto|batched|sessions`; a line says
+  which). Each replica keeps its own `replica-NNN` directory and checkpoints,
+  resumable alone or with `resume --replicas N`; a replica that fails stops
+  alone. One preparation minimisation per batch
+  (`ExplicitSimulation::new_replicas`). `--explicit-gpu-pair-splits`.
 - The GPU stage profile writes timestamps between the dispatches of one pass
   and keeps per-step stage times (`take_gpu_stage_samples_us`).
 - GPU readbacks record the transfer-to-host barrier wgpu 26 leaves out

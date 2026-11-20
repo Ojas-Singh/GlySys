@@ -49,6 +49,50 @@ const PME_JOB: usize = 3000;
 /// SETTLE/SHAKE that also records the constraint virial.
 const SETTLE_VIRIAL: usize = 30;
 
+/// Most replicas one batched evaluator holds: the tile and mesh uniforms end
+/// with a box for each (`boxes` in `pbc_tiles.wgsl` and `pbc_pme.wgsl`).
+/// A larger batch is split into several evaluators by the caller
+/// ([`ResidentPbc::max_batch_replicas`]).
+pub const MAX_REPLICAS: u32 = 256;
+
+/// The replicas of a batched evaluator and the strides, in elements, at which
+/// its per-replica buffers hold them (docs/batched-replicas.md): every
+/// per-replica buffer is the single-system layout repeated `count` times.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Replicas {
+    pub count: u32,
+    /// vec4 of `sys` (parameters and positions, two per atom)
+    pub sys: u64,
+    /// u32 words of the metadata (`aux`: status and rebuild words)
+    pub aux: u64,
+    /// vec4 of `out` (gradients, partials, totals)
+    pub out: u64,
+    /// vec4 of the molecule-frame coordinates
+    pub bcoords: u64,
+    /// vec4 of `state` (velocities and start-of-step positions)
+    pub state: u64,
+}
+
+impl Replicas {
+    /// Override constants of a batched pipeline: the replica count and the
+    /// strides of the named buffers. A single system passes none, so its
+    /// pipelines are compiled with the shader defaults (one replica).
+    pub fn constants(&self, buffers: &[&str]) -> Vec<(&'static str, f64)> {
+        let mut constants = vec![("REPLICAS", f64::from(self.count))];
+        for name in buffers {
+            constants.push(match *name {
+                "SYS" => ("SYS_STRIDE", self.sys as f64),
+                "AUX" => ("AUX_STRIDE", self.aux as f64),
+                "OUT" => ("OUT_STRIDE", self.out as f64),
+                "BCOORDS" => ("BCOORDS_STRIDE", self.bcoords as f64),
+                "STATE" => ("STATE_STRIDE", self.state as f64),
+                _ => unreachable!("no per-replica buffer {name}"),
+            });
+        }
+        constants
+    }
+}
+
 /// Explicit nonbonded implementation of a resident evaluator.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PbcKernel {
@@ -581,7 +625,11 @@ pub struct ResidentPbc {
     /// Whether the last force evaluation left out the terms that rigid
     /// constraints hold fixed (dynamics does; their energy is a constant).
     rigid_terms_skipped: std::sync::atomic::AtomicBool,
-    box_xyz: std::sync::Mutex<[f32; 3]>,
+    /// The box of every replica, as last uploaded or read back.
+    box_xyz: std::sync::Mutex<Vec<[f32; 3]>>,
+    /// Replicas of the batch (one for a single system) and the strides of
+    /// the per-replica buffers.
+    replicas: Replicas,
     gpu_stage_timings_ms: std::sync::Mutex<BTreeMap<String, f64>>,
     /// Device time of each stage in each profiled step, microseconds, and
     /// the number of steps recorded.
@@ -710,6 +758,195 @@ mod allocation_tests {
     }
 }
 
+/// Sizes of the buffers of an evaluator for a packing, electrostatics and
+/// pair kernel: one replica's part of every per-replica buffer, and the
+/// buffers the replicas share.
+struct Plan {
+    electro: [f32; 4],
+    ewald: Option<EwaldPairPolynomials>,
+    tile_plan: Option<(TilePacking, TileSizing)>,
+    mesh_sizing: Option<PmeSizing>,
+    n: u32,
+    ncells: u32,
+    // per replica
+    sys_bytes: u64,
+    meta_bytes: u64,
+    out_bytes: u64,
+    bonded_coord_bytes: u64,
+    state_bytes: u64,
+    // shared
+    pairs_bytes: u64,
+}
+
+impl Plan {
+    fn new(
+        packing: &PbcPacking,
+        backend: &NonbondedElectrostatics,
+        kernel: PbcKernel,
+        max_pairs: u32,
+        replicas: u32,
+    ) -> Result<Self, Error> {
+        let (electro, pme) = electrostatics_uniform(backend, packing.cutoff)?;
+        let ewald = pme.map(|(ewald, _)| ewald);
+        // The packing cutoff and the backend cutoff must agree: cells are
+        // sized for one limit, physics evaluated at one cutoff.
+        if (electro[1] as f64 - packing.cutoff).abs() > 1e-6 {
+            return Err(Error::Input("backend cutoff must match packing cutoff"));
+        }
+        if ewald.is_some() && kernel != PbcKernel::Tiles {
+            return Err(Error::Input("GPU PME needs the tiled pair kernel"));
+        }
+        let n = packing.dims[0];
+        let ncells = packing.cell_count();
+        if n == 0 || ncells == 0 || max_pairs == 0 {
+            return Err(Error::Input("empty packing"));
+        }
+        let n64 = u64::from(n);
+        let pairs_bytes = match kernel {
+            PbcKernel::FixedRows => n64
+                .checked_mul(u64::from(TILED_NEIGHBORS_PER_ATOM))
+                .and_then(|words| words.checked_mul(4))
+                .ok_or(Error::Capacity)?,
+            PbcKernel::Csr => u64::from(max_pairs).checked_mul(8).ok_or(Error::Capacity)?,
+            // The historical pair kernels are never dispatched; keep a
+            // minimal buffer so the shared bind group stays valid.
+            PbcKernel::Tiles => 64,
+        };
+        let tile_plan = if kernel == PbcKernel::Tiles {
+            let tile_packing =
+                TilePacking::new(packing, ewald.map(|ewald| ewald.alpha_per_angstrom))?;
+            let shrink = packing.tile_density_headroom.max(1.0).cbrt();
+            let sizing = TileSizing::new_batched(
+                n,
+                packing.box_angstrom.map(|b| b / shrink),
+                packing.limit,
+                packing.pair_list_splits,
+                replicas,
+            )?;
+            if n > 4_000_000 {
+                return Err(Error::Capacity);
+            }
+            Some((tile_packing, sizing))
+        } else {
+            None
+        };
+        // The device transforms meshes whose sizes have no prime factor
+        // above 7, as the CPU engine does: the requested mesh is used as it
+        // is, and an axis it cannot take gets the next size up, so the mesh
+        // is never coarser.
+        let mesh_sizing = pme
+            .map(|(_, grid)| {
+                let mut points = [0u32; 3];
+                for (device, requested) in points.iter_mut().zip(grid) {
+                    *device = u32::try_from(requested)
+                        .ok()
+                        .and_then(crate::pbc_pme::device_points)
+                        .ok_or(Error::Capacity)?;
+                }
+                PmeSizing::with_grid(n, points)
+            })
+            .transpose()?;
+        let sys_bytes = n64.checked_mul(32).ok_or(Error::Capacity)?;
+        // Cell heads, links, two range words/atom, pair counter, and a
+        // single atomic numerical-status flag.
+        let meta_words = u64::from(ncells)
+            .checked_add(8u64.checked_mul(n64).ok_or(Error::Capacity)?)
+            .and_then(|v| v.checked_add(5))
+            .and_then(|v| v.checked_add(u64::from(workgroups(n))))
+            .and_then(|v| v.checked_add(30))
+            .ok_or(Error::Capacity)?;
+        let meta_bytes = meta_words.checked_mul(4).ok_or(Error::Capacity)?;
+        let out_bytes = 6u64
+            .checked_mul(n64)
+            .and_then(|v| v.checked_add(2))
+            .and_then(|v| v.checked_mul(16))
+            .ok_or(Error::Capacity)?;
+        let bonded_coord_bytes = n64.checked_mul(16).ok_or(Error::Capacity)?;
+        let state_bytes = 2u64
+            .checked_mul(n64)
+            .and_then(|v| v.checked_mul(16))
+            .ok_or(Error::Capacity)?;
+        Ok(Self {
+            electro,
+            ewald,
+            tile_plan,
+            mesh_sizing,
+            n,
+            ncells,
+            sys_bytes,
+            meta_bytes,
+            out_bytes,
+            bonded_coord_bytes,
+            state_bytes,
+            pairs_bytes,
+        })
+    }
+
+    /// One replica's bytes in every buffer that holds one copy per replica.
+    fn replica_bindings(&self) -> Vec<u64> {
+        let mut bindings = vec![
+            self.sys_bytes,
+            self.meta_bytes,
+            self.out_bytes,
+            self.bonded_coord_bytes,
+            self.state_bytes,
+        ];
+        if let Some((_, sizing)) = &self.tile_plan {
+            bindings.extend(TileEngine::replica_binding_bytes(sizing));
+        }
+        if let Some(sizing) = &self.mesh_sizing {
+            bindings.extend(sizing.replica_binding_bytes());
+        }
+        bindings
+    }
+
+    /// The most replicas every per-replica buffer can hold within the
+    /// device's limits on one buffer and one storage binding (0 when even
+    /// one does not fit), bounded by the workgroup grid and the uniforms.
+    fn max_replicas(&self, limits: &wgpu::Limits) -> u32 {
+        let max_buffer = limits
+            .max_buffer_size
+            .min(u64::from(limits.max_storage_buffer_binding_size));
+        if self.pairs_bytes > max_buffer {
+            return 0;
+        }
+        let fit = self
+            .replica_bindings()
+            .iter()
+            .map(|bytes| max_buffer / (*bytes).max(1))
+            .min()
+            .unwrap_or(0);
+        fit.min(u64::from(MAX_REPLICAS))
+            .min(u64::from(limits.max_compute_workgroups_per_dimension)) as u32
+    }
+
+    /// Bytes of every buffer of an evaluator of `replicas` replicas, without
+    /// the readback buffers; `None` on overflow.
+    fn heap_bytes(&self, replicas: u32, packing: &PbcPacking) -> Option<u64> {
+        let per_replica = self.sys_bytes
+            + self.meta_bytes
+            + self.out_bytes
+            + self.bonded_coord_bytes
+            + self.state_bytes;
+        let special_bytes = (packing.specials.len() as u64).checked_mul(16)?;
+        let bonded_bytes = (packing.bonded.len() as u64).checked_mul(16)?;
+        let tiles = self.tile_plan.as_ref().map_or(0, |(packing, sizing)| {
+            TileEngine::allocation_bytes(sizing, packing, replicas)
+        });
+        let mesh = self
+            .mesh_sizing
+            .map_or(0, |sizing| sizing.batch_allocation_bytes(replicas));
+        per_replica
+            .checked_mul(u64::from(replicas))?
+            .checked_add(special_bytes)?
+            .checked_add(self.pairs_bytes)?
+            .checked_add(bonded_bytes)?
+            .checked_add(64 * 4)?
+            .checked_add(tiles)?
+            .checked_add(mesh)
+    }
+}
+
 struct ReadbackLease<'a> {
     buffer: &'a wgpu::Buffer,
     busy: &'a std::sync::atomic::AtomicBool,
@@ -799,6 +1036,7 @@ impl ResidentPbc {
             max_pairs,
             context.memory_profile().budget(),
             kernel,
+            1,
         )
         .await
     }
@@ -808,6 +1046,52 @@ impl ResidentPbc {
         self.kernel
     }
 
+    /// Construct a batch of `replicas` copies of one prepared system on an
+    /// existing shared context (docs/batched-replicas.md): each with its own
+    /// coordinates, velocities, box, coupling variables and status word, in
+    /// one set of buffers, every dispatch covering all of them. Needs the
+    /// tiled pair kernel. Upload every replica ([`Self::upload_replica`],
+    /// [`Self::set_replica_velocities_with_rng`]) before the first
+    /// evaluation. A device that takes fewer replicas than asked gives
+    /// `Error::Capacity` ([`Self::max_batch_replicas`] says how many fit).
+    pub async fn with_context_replicas(
+        context: &GpuContext,
+        packing: &PbcPacking,
+        backend: &NonbondedElectrostatics,
+        replicas: u32,
+    ) -> Result<Self, Error> {
+        Self::with_budget_context(
+            context,
+            packing,
+            backend,
+            4096,
+            context.memory_profile().budget(),
+            PbcKernel::Tiles,
+            replicas,
+        )
+        .await
+    }
+
+    /// The largest batch of this system (tiled engine) the device takes:
+    /// every buffer that holds one copy per replica has to fit the device's
+    /// buffer and storage-binding limits, and the count the workgroup grid and
+    /// [`MAX_REPLICAS`]. The memory budget, which the caller shares among its
+    /// workloads, is checked when the batch is created.
+    pub fn max_batch_replicas(
+        limits: &wgpu::Limits,
+        packing: &PbcPacking,
+        backend: &NonbondedElectrostatics,
+    ) -> Result<u32, Error> {
+        let plan = Plan::new(packing, backend, PbcKernel::Tiles, 4096, 1)?;
+        Ok(plan.max_replicas(limits))
+    }
+
+    /// Replicas of this evaluator (1 for a single system).
+    pub fn replica_count(&self) -> u32 {
+        self.replicas.count
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn with_budget_context(
         context: &GpuContext,
         packing: &PbcPacking,
@@ -815,134 +1099,64 @@ impl ResidentPbc {
         max_pairs: u32,
         budget: u64,
         kernel: PbcKernel,
+        replica_count: u32,
     ) -> Result<Self, Error> {
         let tiled_nonbonded = kernel == PbcKernel::FixedRows;
-        let (electro, pme) = electrostatics_uniform(backend, packing.cutoff)?;
-        let ewald = pme.map(|(ewald, _)| ewald);
-        // The packing cutoff and the backend cutoff must agree: cells are
-        // sized for one limit, physics evaluated at one cutoff.
-        if (electro[1] as f64 - packing.cutoff).abs() > 1e-6 {
-            return Err(Error::Input("backend cutoff must match packing cutoff"));
+        if replica_count == 0 || (replica_count > 1 && kernel != PbcKernel::Tiles) {
+            return Err(Error::Input(
+                "a batch of replicas needs at least one replica and the tiled pair kernel",
+            ));
         }
-        if ewald.is_some() && kernel != PbcKernel::Tiles {
-            return Err(Error::Input("GPU PME needs the tiled pair kernel"));
-        }
-        let n = packing.dims[0];
-        let ncells = packing.cell_count();
-        if n == 0 || ncells == 0 || max_pairs == 0 {
-            return Err(Error::Input("empty packing"));
-        }
+        let plan = Plan::new(packing, backend, kernel, max_pairs, replica_count)?;
         let adapter_info = context.adapter_info().clone();
         let device = context.device().clone();
         let queue = context.queue().clone();
         let limits = device.limits();
-        let max_buffer = limits
-            .max_buffer_size
-            .min(limits.max_storage_buffer_binding_size as u64);
-        let n64 = u64::from(n);
-        let pairs_bytes = match kernel {
-            PbcKernel::FixedRows => n64
-                .checked_mul(u64::from(TILED_NEIGHBORS_PER_ATOM))
-                .and_then(|words| words.checked_mul(4))
-                .ok_or(Error::Capacity)?,
-            PbcKernel::Csr => u64::from(max_pairs).checked_mul(8).ok_or(Error::Capacity)?,
-            // The historical pair kernels are never dispatched; keep a
-            // minimal buffer so the shared bind group stays valid.
-            PbcKernel::Tiles => 64,
-        };
-        let tile_plan = if kernel == PbcKernel::Tiles {
-            let tile_packing =
-                TilePacking::new(packing, ewald.map(|ewald| ewald.alpha_per_angstrom))?;
-            let shrink = packing.tile_density_headroom.max(1.0).cbrt();
-            let sizing = TileSizing::new(
-                n,
-                packing.box_angstrom.map(|b| b / shrink),
-                packing.limit,
-                packing.pair_list_splits,
-            )?;
-            if n > 4_000_000 {
-                return Err(Error::Capacity);
-            }
-            Some((tile_packing, sizing))
-        } else {
-            None
-        };
-        let tile_bytes = tile_plan.as_ref().map_or(0, |(tile_packing, sizing)| {
-            TileEngine::allocation_bytes(sizing, tile_packing)
-        });
-        // The device transforms meshes whose sizes have no prime factor
-        // above 7, as the CPU engine does: the requested mesh is used as it
-        // is, and an axis it cannot take gets the next size up, so the mesh
-        // is never coarser.
-        let mesh_sizing = pme
-            .map(|(_, grid)| {
-                let mut points = [0u32; 3];
-                for (device, requested) in points.iter_mut().zip(grid) {
-                    *device = u32::try_from(requested)
-                        .ok()
-                        .and_then(crate::pbc_pme::device_points)
-                        .ok_or(Error::Capacity)?;
-                }
-                PmeSizing::with_grid(n, points)
-            })
-            .transpose()?;
-        let mesh_bytes = mesh_sizing.map_or(0, |sizing| sizing.allocation_bytes());
-        if mesh_sizing.is_some_and(|sizing| sizing.largest_binding_bytes() > max_buffer) {
+        if plan.max_replicas(&limits) < replica_count {
             return Err(Error::Capacity);
         }
-        let sys_bytes = n64.checked_mul(32).ok_or(Error::Capacity)?;
-        // Cell heads, links, two range words/atom, pair counter, and a
-        // single atomic numerical-status flag.
-        let meta_words = u64::from(ncells)
-            .checked_add(8u64.checked_mul(n64).ok_or(Error::Capacity)?)
-            .and_then(|v| v.checked_add(5))
-            .and_then(|v| v.checked_add(u64::from(workgroups(n))))
-            .and_then(|v| v.checked_add(30))
+        let heap = plan
+            .heap_bytes(replica_count, packing)
             .ok_or(Error::Capacity)?;
-        let meta_bytes = meta_words.checked_mul(4).ok_or(Error::Capacity)?;
-        let out_bytes = 6u64
-            .checked_mul(n64)
-            .and_then(|v| v.checked_add(2))
-            .and_then(|v| v.checked_mul(16))
-            .ok_or(Error::Capacity)?;
-        let bonded_bytes = (packing.bonded.len() as u64)
-            .checked_mul(16)
-            .ok_or(Error::Capacity)?;
-        let bonded_coord_bytes = n64.checked_mul(16).ok_or(Error::Capacity)?;
-        let state_bytes = 2u64
-            .checked_mul(n64)
-            .and_then(|v| v.checked_mul(16))
-            .ok_or(Error::Capacity)?;
-        let special_bytes = (packing.specials.len() as u64)
-            .checked_mul(16)
-            .ok_or(Error::Capacity)?;
-        let heap = sys_bytes
-            .checked_add(meta_bytes)
-            .and_then(|v| v.checked_add(special_bytes))
-            .and_then(|v| v.checked_add(pairs_bytes))
-            .and_then(|v| v.checked_add(bonded_bytes))
-            .and_then(|v| v.checked_add(bonded_coord_bytes))
-            .and_then(|v| v.checked_add(state_bytes))
-            .and_then(|v| v.checked_add(64 * 4))
-            .and_then(|v| v.checked_add(out_bytes))
-            .and_then(|v| v.checked_add(tile_bytes))
-            .and_then(|v| v.checked_add(mesh_bytes))
-            .ok_or(Error::Capacity)?;
+        let copies = u64::from(replica_count);
+        let replicas = Replicas {
+            count: replica_count,
+            sys: plan.sys_bytes / 16,
+            aux: plan.meta_bytes / 4,
+            out: plan.out_bytes / 16,
+            bcoords: plan.bonded_coord_bytes / 16,
+            state: plan.state_bytes / 16,
+        };
+        let Plan {
+            electro,
+            ewald,
+            tile_plan,
+            mesh_sizing,
+            n,
+            ncells,
+            sys_bytes,
+            meta_bytes,
+            out_bytes,
+            bonded_coord_bytes,
+            state_bytes,
+            pairs_bytes,
+        } = plan;
+        let n64 = u64::from(n);
         // A dynamics snapshot packs 5 per-atom regions plus a 32-byte
         // scalar block and a 4-byte status word in one transfer.  Keep a
         // little alignment headroom: the previous `+20` calculation was
         // four bytes smaller than that exact layout for every atom count,
         // so the first snapshot of an otherwise valid run returned a
         // misleading `Error::Capacity` before any physics was read back.
+        // A batch reads every replica's snapshot in one transfer.
         let staging_bytes = dynamics_snapshot_staging_bytes(n64)
+            .and_then(|bytes| bytes.checked_mul(copies))
             .ok_or(Error::Capacity)?
             .max(65536);
         if heap
             .checked_add(3 * staging_bytes)
             .is_none_or(|bytes| bytes > budget)
-            || pairs_bytes > max_buffer
-            || out_bytes > max_buffer
-            || sys_bytes > max_buffer
+            || staging_bytes > limits.max_buffer_size
             || if tiled_nonbonded {
                 n > limits.max_compute_workgroups_per_dimension
             } else {
@@ -980,12 +1194,12 @@ impl ResidentPbc {
             ),
             buffer(
                 "pbc sys",
-                sys_bytes,
+                copies * sys_bytes,
                 storage | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
             ),
             buffer(
                 "pbc meta",
-                meta_bytes,
+                copies * meta_bytes,
                 storage
                     | wgpu::BufferUsages::COPY_DST
                     | wgpu::BufferUsages::COPY_SRC
@@ -997,16 +1211,20 @@ impl ResidentPbc {
                 pairs_bytes,
                 storage | wgpu::BufferUsages::COPY_SRC,
             ),
-            buffer("pbc out", out_bytes, storage | wgpu::BufferUsages::COPY_SRC),
+            buffer(
+                "pbc out",
+                copies * out_bytes,
+                storage | wgpu::BufferUsages::COPY_SRC,
+            ),
             immutable("pbc bonded", bytemuck::cast_slice(&packing.bonded)),
             buffer(
                 "pbc bonded coords",
-                bonded_coord_bytes,
+                copies * bonded_coord_bytes,
                 storage | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
             ),
             buffer(
                 "pbc dynamics state",
-                state_bytes,
+                copies * state_bytes,
                 storage | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
             ),
         ];
@@ -1060,7 +1278,7 @@ impl ResidentPbc {
                 .into(),
             ),
         });
-        let mut pipelines: Vec<wgpu::ComputePipeline> = [
+        let entry_points = [
             "insert_atoms",
             "count_neighbors",
             if tiled_nonbonded {
@@ -1095,69 +1313,36 @@ impl ResidentPbc {
             "fill_neighbors_fixed",
             "sort_neighbors_fixed",
             "reduce_dynamics_scalars",
-        ]
-        .iter()
-        .map(|entry| {
+        ];
+        // One system keeps the shader defaults: its pipelines are the
+        // single-system kernels.
+        let batch_constants = if replica_count > 1 {
+            replicas.constants(&["SYS", "AUX", "OUT", "BCOORDS", "STATE"])
+        } else {
+            Vec::new()
+        };
+        let pipeline = |entry: &str, constants: &[(&str, f64)]| {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(entry),
                 layout: Some(&pipeline_layout),
                 module: &shader,
                 entry_point: Some(entry),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                cache: None,
-            })
-        })
-        .collect();
-        debug_assert_eq!(pipelines.len(), SETTLE_VIRIAL);
-        pipelines.push(
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("settle with constraint virial"),
-                layout: Some(&pipeline_layout),
-                module: &shader,
-                entry_point: Some("settle"),
                 compilation_options: wgpu::PipelineCompilationOptions {
-                    constants: &[("CONSTRAINT_VIRIAL", 1.0)],
+                    constants,
                     ..Default::default()
                 },
                 cache: None,
-            }),
-        );
-        for entry in [
-            "insert_atoms",
-            "count_neighbors",
-            if tiled_nonbonded {
-                "eval_tiled_fixed"
-            } else {
-                "eval"
-            },
-            "reduce",
-            "bonded_energy",
-            "integrate_first",
-            "settle",
-            "kick_second",
-            "rattle",
-            "refresh_bonded_coords",
-            "clear_meta",
-            "integrate_first_half",
-            "langevin_ou",
-            "integrate_second_half",
-            "check_neighbors",
-            "scan_neighbors",
-            "scan_neighbor_blocks",
-            "apply_neighbor_offsets",
-            "fill_neighbors",
-            "sort_neighbors",
-            "finish_neighbors",
-            "lf_full_kick",
-            "lf_first_half_drift",
-            "lf_save_start",
-            "lf_second_half_drift",
-            "prepare_neighbor_dispatch",
-            "sort_neighbors_tiled",
-            "fill_neighbors_fixed",
-            "sort_neighbors_fixed",
-            "reduce_dynamics_scalars",
-        ] {
+            })
+        };
+        let mut pipelines: Vec<wgpu::ComputePipeline> = entry_points
+            .iter()
+            .map(|entry| pipeline(entry, &batch_constants))
+            .collect();
+        debug_assert_eq!(pipelines.len(), SETTLE_VIRIAL);
+        let mut virial_constants = batch_constants.clone();
+        virial_constants.push(("CONSTRAINT_VIRIAL", 1.0));
+        pipelines.push(pipeline("settle", &virial_constants));
+        for entry in entry_points {
             context.record_pipeline(format!("pbc.{entry}"));
         }
         let staging = std::array::from_fn(|_| {
@@ -1189,10 +1374,11 @@ impl ResidentPbc {
                 packing.limit as f32,
                 status_word,
                 status_word + 1,
+                replicas,
             )
         });
         let mesh = match (&tiles, mesh_sizing, ewald) {
-            (Some(tiles), Some(sizing), Some(ewald)) => Some(PmeMesh::new(
+            (Some(tiles), Some(sizing), Some(ewald)) => Some(PmeMesh::new_batched(
                 &device,
                 &queue,
                 sizing,
@@ -1202,6 +1388,7 @@ impl ResidentPbc {
                     acc: &tiles.acc,
                 },
                 ewald.alpha_per_angstrom as f32,
+                Some((replicas, tiles.sizing.accumulator_words())),
             )),
             _ => None,
         };
@@ -1261,7 +1448,11 @@ impl ResidentPbc {
                 ]
             }),
             rigid_terms_skipped: std::sync::atomic::AtomicBool::new(false),
-            box_xyz: std::sync::Mutex::new(packing.box_angstrom.map(|v| v as f32)),
+            box_xyz: std::sync::Mutex::new(vec![
+                packing.box_angstrom.map(|v| v as f32);
+                replica_count as usize
+            ]),
+            replicas,
             gpu_stage_timings_ms: std::sync::Mutex::new(BTreeMap::new()),
             gpu_stage_samples_us: std::sync::Mutex::new((BTreeMap::new(), 0)),
             dt_ps: f64::NAN as f32,
@@ -1279,6 +1470,33 @@ impl ResidentPbc {
     }
     fn meta_status_off(&self) -> u64 {
         self.meta_count_off() + 4
+    }
+
+    /// Byte offset of a replica's part of the buffer bound at `binding`
+    /// (zero for the shared buffers and for a single system).
+    fn replica_offset(&self, binding: usize, replica: u32) -> u64 {
+        let r = &self.replicas;
+        let stride_bytes = match binding {
+            1 => 16 * r.sys,
+            2 => 4 * r.aux,
+            5 => 16 * r.out,
+            7 => 16 * r.bcoords,
+            8 => 16 * r.state,
+            _ => 0,
+        };
+        u64::from(replica) * stride_bytes
+    }
+
+    /// The status word of every replica, cleared before a dispatch chain
+    /// whose flags the host is going to read.
+    fn clear_status_words(&self) {
+        for replica in 0..self.replicas.count {
+            self.queue.write_buffer(
+                &self.buffers[2],
+                self.replica_offset(2, replica) + self.meta_status_off(),
+                &[0; 4],
+            );
+        }
     }
 
     fn eval_dispatch_groups(&self) -> u32 {
@@ -1343,16 +1561,57 @@ impl ResidentPbc {
         box_xyz: [f32; 3],
         gradients: bool,
         reset_neighbor_search: bool,
+        coordinate: impl FnMut(usize) -> [f64; 3],
+    ) {
+        self.upload_replica_from(0, box_xyz, gradients, reset_neighbor_search, coordinate);
+    }
+
+    /// Upload the coordinates and box of one replica of a batch (the
+    /// equivalent of [`Self::set_coordinates`], which is replica 0). The
+    /// shared uniform is rewritten with the gradient flag; the next
+    /// evaluation rebuilds this replica's pair list and resorts all
+    /// replicas.
+    pub fn upload_replica(
+        &self,
+        replica: u32,
+        unwrapped: &[Vec3],
+        box_xyz: [f32; 3],
+        gradients: bool,
+    ) -> Result<(), Error> {
+        if replica >= self.replicas.count {
+            return Err(Error::Input("replica index beyond the batch"));
+        }
+        if unwrapped.len() as u32 != self.n {
+            return Err(Error::Input("replica coordinate count"));
+        }
+        self.upload_replica_from(replica, box_xyz, gradients, true, |i| {
+            [unwrapped[i].x, unwrapped[i].y, unwrapped[i].z]
+        });
+        Ok(())
+    }
+
+    fn upload_replica_from(
+        &self,
+        replica: u32,
+        box_xyz: [f32; 3],
+        gradients: bool,
+        reset_neighbor_search: bool,
         mut coordinate: impl FnMut(usize) -> [f64; 3],
     ) {
-        if let Ok(mut current) = self.box_xyz.lock() {
-            *current = box_xyz;
-        }
+        // The pbc uniform's box is the first replica's: only the
+        // single-system CSR kernels read it.
+        let first_box = match self.box_xyz.lock() {
+            Ok(mut current) => {
+                current[replica as usize] = box_xyz;
+                current[0]
+            }
+            Err(_) => box_xyz,
+        };
         let mut config = [0u8; 112];
         for (i, v) in self.dims.iter().enumerate() {
             config[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
         }
-        for (i, v) in [box_xyz[0], box_xyz[1], box_xyz[2], self.limit]
+        for (i, v) in [first_box[0], first_box[1], first_box[2], self.limit]
             .iter()
             .enumerate()
         {
@@ -1410,8 +1669,11 @@ impl ResidentPbc {
                 0.,
             ]);
         }
-        self.queue
-            .write_buffer(&self.buffers[1], 0, bytemuck::cast_slice(&sys));
+        self.queue.write_buffer(
+            &self.buffers[1],
+            self.replica_offset(1, replica),
+            bytemuck::cast_slice(&sys),
+        );
         let mut bonded_coords = vec![[0f32; 4]; atom_count];
         for group in &self.molecules {
             let mut center = [0f64; 3];
@@ -1433,32 +1695,39 @@ impl ResidentPbc {
                 ];
             }
         }
-        self.queue
-            .write_buffer(&self.buffers[7], 0, bytemuck::cast_slice(&bonded_coords));
+        self.queue.write_buffer(
+            &self.buffers[7],
+            self.replica_offset(7, replica),
+            bytemuck::cast_slice(&bonded_coords),
+        );
+        let aux = self.replica_offset(2, replica);
         self.queue.write_buffer(
             &self.buffers[2],
-            self.meta_srange_off(),
+            aux + self.meta_srange_off(),
             bytemuck::cast_slice(&self.srange_image),
         );
         // A coordinate upload starts a fresh evaluation session.  Dynamics
         // itself deliberately leaves the numerical-status word sticky until
         // the host polls it at a bounded checkpoint.
         self.queue
-            .write_buffer(&self.buffers[2], self.meta_status_off(), &[0; 4]);
+            .write_buffer(&self.buffers[2], aux + self.meta_status_off(), &[0; 4]);
         if let Some(tiles) = &self.tiles {
-            tiles.upload(&self.queue, box_xyz, reset_neighbor_search);
+            tiles.upload_replica(&self.queue, replica, box_xyz, reset_neighbor_search);
         }
         if let Some(mesh) = &self.mesh {
-            mesh.upload(&self.queue, box_xyz);
+            mesh.upload_replica(&self.queue, replica, box_xyz);
         }
         if reset_neighbor_search {
-            self.queue
-                .write_buffer(&self.buffers[2], 0, &vec![0xFFu8; self.ncells as usize * 4]);
-            self.queue
-                .write_buffer(&self.buffers[2], self.meta_count_off(), &[0; 4]);
             self.queue.write_buffer(
                 &self.buffers[2],
-                self.meta_status_off() + 4,
+                aux,
+                &vec![0xFFu8; self.ncells as usize * 4],
+            );
+            self.queue
+                .write_buffer(&self.buffers[2], aux + self.meta_count_off(), &[0; 4]);
+            self.queue.write_buffer(
+                &self.buffers[2],
+                aux + self.meta_status_off() + 4,
                 &1u32.to_le_bytes(),
             );
         }
@@ -1481,6 +1750,12 @@ impl ResidentPbc {
     /// are uploaded separately with [`Self::set_coordinates`], so callers can
     /// initialize forces first and then start the asynchronous step loop.
     pub fn set_velocities(&self, velocities: &[Vec3]) -> Result<(), Error> {
+        self.set_replica_velocities(0, velocities)
+    }
+
+    /// [`Self::set_velocities`] for one replica of a batch, with the same
+    /// per-atom seed convention.
+    pub fn set_replica_velocities(&self, replica: u32, velocities: &[Vec3]) -> Result<(), Error> {
         let rng_words: Vec<u32> = (0..self.n as usize)
             .map(|i| {
                 // Per-atom state words make the OU thermostat reproducible
@@ -1490,7 +1765,7 @@ impl ResidentPbc {
                 0x9E37_79B9u32.wrapping_add((i as u32).wrapping_mul(0x6D2B_79F5))
             })
             .collect();
-        self.set_velocities_with_rng(velocities, &rng_words)
+        self.set_replica_velocities_with_rng(replica, velocities, &rng_words)
     }
 
     /// Upload velocities together with the exact per-atom RNG words from a
@@ -1502,6 +1777,19 @@ impl ResidentPbc {
         velocities: &[Vec3],
         rng_words: &[u32],
     ) -> Result<(), Error> {
+        self.set_replica_velocities_with_rng(0, velocities, rng_words)
+    }
+
+    /// [`Self::set_velocities_with_rng`] for one replica of a batch.
+    pub fn set_replica_velocities_with_rng(
+        &self,
+        replica: u32,
+        velocities: &[Vec3],
+        rng_words: &[u32],
+    ) -> Result<(), Error> {
+        if replica >= self.replicas.count {
+            return Err(Error::Input("replica index beyond the batch"));
+        }
         if velocities.len() as u32 != self.n || rng_words.len() as u32 != self.n {
             return Err(Error::Input("velocity/RNG count"));
         }
@@ -1516,8 +1804,11 @@ impl ResidentPbc {
             .zip(rng_words)
             .map(|(v, &seed)| [v.x as f32, v.y as f32, v.z as f32, f32::from_bits(seed)])
             .collect();
-        self.queue
-            .write_buffer(&self.buffers[8], 0, bytemuck::cast_slice(&packed));
+        self.queue.write_buffer(
+            &self.buffers[8],
+            self.replica_offset(8, replica),
+            bytemuck::cast_slice(&packed),
+        );
         Ok(())
     }
 
@@ -1565,11 +1856,22 @@ impl ResidentPbc {
         box_xyz: [f32; 3],
         gradients: bool,
     ) -> Result<(), Error> {
+        self.set_replica_dynamics_state(0, state, box_xyz, gradients)
+    }
+
+    /// [`Self::set_dynamics_state`] for one replica of a batch.
+    pub fn set_replica_dynamics_state(
+        &self,
+        replica: u32,
+        state: &ResidentDynamicsState,
+        box_xyz: [f32; 3],
+        gradients: bool,
+    ) -> Result<(), Error> {
         if state.coordinates.len() as u32 != self.n {
             return Err(Error::Input("checkpoint coordinate count"));
         }
-        self.set_coordinates(&state.coordinates, box_xyz, gradients);
-        self.set_velocities_with_rng(&state.velocities, &state.rng_words)
+        self.upload_replica(replica, &state.coordinates, box_xyz, gradients)?;
+        self.set_replica_velocities_with_rng(replica, &state.velocities, &state.rng_words)
     }
 
     fn write_nvt_uniforms(&self, temperature_k: f32, friction_per_ps: f32, drift_multiplier: f32) {
@@ -1627,7 +1929,10 @@ impl ResidentPbc {
         self.queue.submit(Some(encoder.finish()))
     }
 
+    /// Encode one job for every replica: the replica is the z index of the
+    /// dispatch.
     fn encode_job(&self, pass: &mut wgpu::ComputePass<'_>, pipeline: usize, groups: u32) {
+        let replicas = self.replicas.count;
         if pipeline >= PME_JOB {
             let mesh = self
                 .mesh
@@ -1638,7 +1943,7 @@ impl ResidentPbc {
             let (x, y) = mesh.groups(kernel);
             pass.set_pipeline(compute);
             pass.set_bind_group(0, bind_group, &[]);
-            pass.dispatch_workgroups(x, y, 1);
+            pass.dispatch_workgroups(x, y, replicas);
             return;
         }
         if pipeline >= LEAPFROG_JOB {
@@ -1650,7 +1955,7 @@ impl ResidentPbc {
                 engine.kernel(LeapfrogKernel::from_job(pipeline - LEAPFROG_JOB));
             pass.set_pipeline(compute);
             pass.set_bind_group(0, bind_group, &[]);
-            pass.dispatch_workgroups(groups, 1, 1);
+            pass.dispatch_workgroups(groups, 1, replicas);
             return;
         }
         if pipeline >= TILE_JOB {
@@ -1666,19 +1971,26 @@ impl ResidentPbc {
                 pass.dispatch_workgroups_indirect(&tiles.args, 12 * stage);
             } else {
                 let (x, y) = crate::pbc_tiles::wide_groups(groups);
-                pass.dispatch_workgroups(x, y, 1);
+                // the arguments' preparation runs once for the batch
+                let z = if kernel == TileKernel::PrepareArgs {
+                    1
+                } else {
+                    replicas
+                };
+                pass.dispatch_workgroups(x, y, z);
             }
             return;
         }
         pass.set_pipeline(&self.pipelines[pipeline]);
         pass.set_bind_group(0, &self.bind_group, &[]);
         if groups == INDIRECT_NEIGHBOR_DISPATCH {
+            // the single-system CSR and fixed-row kernels
             pass.dispatch_workgroups_indirect(
                 &self.buffers[2],
                 self.neighbor_indirect_offset(pipeline),
             );
         } else {
-            pass.dispatch_workgroups(groups, 1, 1);
+            pass.dispatch_workgroups(groups, 1, replicas);
         }
     }
 
@@ -2109,56 +2421,123 @@ impl ResidentPbc {
         &self,
         box_xyz: [f32; 3],
     ) -> Result<(ResidentDynamicsState, EnergyResult), Error> {
-        let n = u64::from(self.n) * 16;
-        let bytes = self
-            .readback_ranges(&[
-                (1, 0, 2 * n),
-                (8, 0, n),
-                (5, n, n),
-                (5, 3 * n, n),
-                (5, 4 * n, 32),
-                (2, self.meta_status_off(), 12),
-            ])
-            .await?;
-        let status =
-            u32::from_le_bytes(bytes[bytes.len() - 12..bytes.len() - 8].try_into().unwrap());
-        if let Some(error) = dynamics_error(status) {
-            return Err(Error::Execution(error));
+        self.read_dynamics_snapshots(&[box_xyz])
+            .await?
+            .pop()
+            .ok_or(Error::Input("no replica"))?
+    }
+
+    /// [`Self::read_dynamics_snapshot`] of every replica of a batch (the
+    /// first `boxes.len()` replicas), in one transfer. The outer error is the
+    /// transfer's; each replica's own status (a failed constraint, forces out
+    /// of range, ...) is that replica's result, so one failing replica does
+    /// not hide the others' states.
+    #[allow(clippy::type_complexity)]
+    pub async fn read_dynamics_snapshots(
+        &self,
+        boxes: &[[f32; 3]],
+    ) -> Result<Vec<Result<(ResidentDynamicsState, EnergyResult), Error>>, Error> {
+        if boxes.len() > self.replicas.count as usize {
+            return Err(Error::Input("more boxes than replicas"));
         }
-        let n = n as usize;
-        let mut state = self.decode_checkpoint(&bytes[..2 * n], &bytes[2 * n..3 * n], box_xyz);
-        state.neighbor_rebuild_count =
-            u32::from_le_bytes(bytes[bytes.len() - 4..].try_into().unwrap()) as u64;
-        let energy = self.with_ewald_constants(Self::decode_observables(
-            &bytes[5 * n..5 * n + 32],
-            Some(&bytes[3 * n..4 * n]),
-            &bytes[4 * n..5 * n],
-        ));
-        Ok((state, energy))
+        let n = u64::from(self.n) * 16;
+        let ranges: Vec<(usize, u64, u64)> = (0..boxes.len() as u32)
+            .flat_map(|replica| {
+                let (sys, state, out, aux) = (
+                    self.replica_offset(1, replica),
+                    self.replica_offset(8, replica),
+                    self.replica_offset(5, replica),
+                    self.replica_offset(2, replica),
+                );
+                [
+                    (1, sys, 2 * n),
+                    (8, state, n),
+                    (5, out + n, n),
+                    (5, out + 3 * n, n),
+                    (5, out + 4 * n, 32),
+                    (2, aux + self.meta_status_off(), 12),
+                ]
+            })
+            .collect();
+        let bytes = self.readback_ranges(&ranges).await?;
+        let per_replica = (5 * n + 44) as usize;
+        Ok(bytes
+            .chunks_exact(per_replica)
+            .zip(boxes)
+            .map(|(bytes, box_xyz)| {
+                let status = u32::from_le_bytes(
+                    bytes[bytes.len() - 12..bytes.len() - 8].try_into().unwrap(),
+                );
+                if let Some(error) = dynamics_error(status) {
+                    return Err(Error::Execution(error));
+                }
+                let n = n as usize;
+                let mut state =
+                    self.decode_checkpoint(&bytes[..2 * n], &bytes[2 * n..3 * n], *box_xyz);
+                state.neighbor_rebuild_count =
+                    u32::from_le_bytes(bytes[bytes.len() - 4..].try_into().unwrap()) as u64;
+                let energy = self.with_ewald_constants(
+                    Self::decode_observables(
+                        &bytes[5 * n..5 * n + 32],
+                        Some(&bytes[3 * n..4 * n]),
+                        &bytes[4 * n..5 * n],
+                    ),
+                    *box_xyz,
+                );
+                Ok((state, energy))
+            })
+            .collect())
     }
 
     /// Reduce potential and kinetic energies on-device, then transfer only
     /// those two scalars, the status word, and the neighbor rebuild counter.
     pub async fn read_dynamics_scalars(&self) -> Result<DynamicsScalars, Error> {
+        self.read_dynamics_scalars_replicas()
+            .await?
+            .into_iter()
+            .next()
+            .ok_or(Error::Input("no replica"))?
+    }
+
+    /// [`Self::read_dynamics_scalars`] of every replica of a batch.
+    pub async fn read_dynamics_scalars_replicas(
+        &self,
+    ) -> Result<Vec<Result<DynamicsScalars, Error>>, Error> {
         self.dispatch_chain(&[(29, 1)]);
         let scalar_offset = (4 * u64::from(self.n) + 2) * 16;
-        let bytes = self
-            .readback_ranges(&[(5, scalar_offset, 16), (2, self.meta_status_off(), 12)])
-            .await?;
-        let status = u32::from_le_bytes(bytes[16..20].try_into().unwrap());
-        if let Some(error) = dynamics_error(status) {
-            return Err(Error::Execution(error));
-        }
-        let values: &[f32] = bytemuck::cast_slice(&bytes[..16]);
-        if !values[0].is_finite() || !values[1].is_finite() {
-            return Err(Error::Nonfinite);
-        }
-        Ok(DynamicsScalars {
-            potential_energy: values[0] as f64,
-            kinetic_energy: values[1] as f64,
-            neighbor_rebuild_count: u32::from_le_bytes(bytes[24..28].try_into().unwrap()) as u64,
-            readback_bytes: 28,
-        })
+        let ranges: Vec<(usize, u64, u64)> = (0..self.replicas.count)
+            .flat_map(|replica| {
+                [
+                    (5, self.replica_offset(5, replica) + scalar_offset, 16),
+                    (
+                        2,
+                        self.replica_offset(2, replica) + self.meta_status_off(),
+                        12,
+                    ),
+                ]
+            })
+            .collect();
+        let bytes = self.readback_ranges(&ranges).await?;
+        Ok(bytes
+            .chunks_exact(28)
+            .map(|bytes| {
+                let status = u32::from_le_bytes(bytes[16..20].try_into().unwrap());
+                if let Some(error) = dynamics_error(status) {
+                    return Err(Error::Execution(error));
+                }
+                let values: &[f32] = bytemuck::cast_slice(&bytes[..16]);
+                if !values[0].is_finite() || !values[1].is_finite() {
+                    return Err(Error::Nonfinite);
+                }
+                Ok(DynamicsScalars {
+                    potential_energy: values[0] as f64,
+                    kinetic_energy: values[1] as f64,
+                    neighbor_rebuild_count: u32::from_le_bytes(bytes[24..28].try_into().unwrap())
+                        as u64,
+                    readback_bytes: 28,
+                })
+            })
+            .collect())
     }
 
     /// Build cells and enumerate pairs within cutoff+skin.
@@ -2290,7 +2669,8 @@ impl ResidentPbc {
         let tile_atoms: &[u32] = bytemuck::cast_slice(&atom_bytes);
         let sys_bytes = self.readback(1, 0, u64::from(self.n) * 32).await?;
         let sys: &[f32] = bytemuck::cast_slice(&sys_bytes);
-        let box_xyz = *self.box_xyz.lock().map_err(|_| Error::Input("box lock"))?;
+        // the first replica's (a diagnostic of the list of one system)
+        let box_xyz = self.box_xyz.lock().map_err(|_| Error::Input("box lock"))?[0];
         let limit2 = self.limit * self.limit;
         let position = |atom: u32| {
             let i = 8 * atom as usize + 4;
@@ -2386,6 +2766,21 @@ impl ResidentPbc {
         ))
     }
 
+    /// Pair-list rebuilds of every replica of a batch since its upload.
+    pub async fn neighbor_rebuild_counts(&self) -> Result<Vec<u32>, Error> {
+        let ranges: Vec<(usize, u64, u64)> = (0..self.replicas.count)
+            .map(|replica| {
+                (
+                    2,
+                    self.replica_offset(2, replica) + self.meta_status_off() + 8,
+                    4,
+                )
+            })
+            .collect();
+        let bytes = self.readback_ranges(&ranges).await?;
+        Ok(bytemuck::cast_slice::<u8, u32>(&bytes).to_vec())
+    }
+
     /// Build cells, evaluate nonbonded energy/forces, reduce totals.
     /// Evaluate the forces of the resident coordinates `count` times without
     /// moving them, in the packets dynamics uses: a timing aid, for the
@@ -2404,6 +2799,20 @@ impl ResidentPbc {
     }
 
     pub async fn energy_and_forces(&self, gradients: bool) -> Result<EnergyResult, Error> {
+        self.energy_and_forces_replicas(gradients)
+            .await?
+            .into_iter()
+            .next()
+            .ok_or(Error::Input("no replica"))
+    }
+
+    /// [`Self::energy_and_forces`] of every replica of a batch, in one chain
+    /// of dispatches. A replica whose evaluation the device flagged has
+    /// `neighbor_overflow` set ([`Self::dynamics_statuses`] says why).
+    pub async fn energy_and_forces_replicas(
+        &self,
+        gradients: bool,
+    ) -> Result<Vec<EnergyResult>, Error> {
         // The resident dynamics loop keeps gradients enabled, but score-only
         // callers must be able to omit the gradient/adjoint work without
         // re-uploading coordinates.  Rewrite only the flag in the existing
@@ -2413,8 +2822,7 @@ impl ResidentPbc {
             48,
             &(if gradients { 1.0f32 } else { 0.0f32 }).to_le_bytes(),
         );
-        self.queue
-            .write_buffer(&self.buffers[2], self.meta_status_off(), &[0; 4]);
+        self.clear_status_words();
         crate::push_error_scope(&self.device, wgpu::ErrorFilter::Validation);
         let n = workgroups(self.n);
         self.dispatch_chain(&[
@@ -2424,7 +2832,7 @@ impl ResidentPbc {
             (4, n),
             (3, 1),
         ]);
-        let result = self.read_dynamics_observables(gradients).await;
+        let result = self.read_observables_replicas(gradients).await;
         if let Some(e) = crate::pop_error_scope(&self.device).await {
             return Err(Error::Execution(e.to_string()));
         }
@@ -2434,34 +2842,45 @@ impl ResidentPbc {
     /// Extract the last resident force evaluation without recomputing it on
     /// either backend. The fourth gradient lane carries the pair/bond virial.
     pub async fn read_dynamics_observables(&self, gradients: bool) -> Result<EnergyResult, Error> {
-        let total_bytes = self.readback(5, 4 * u64::from(self.n) * 16, 32).await?;
-        let grad_bytes = if gradients {
-            Some(
-                self.readback(5, u64::from(self.n) * 16, u64::from(self.n) * 16)
-                    .await?,
-            )
-        } else {
-            None
-        };
-        let partial_bytes = self
-            .readback(5, 3 * u64::from(self.n) * 16, u64::from(self.n) * 16)
-            .await?;
-        Ok(self.with_ewald_constants(Self::decode_observables(
-            &total_bytes,
-            grad_bytes.as_deref(),
-            &partial_bytes,
-        )))
+        self.read_observables_replicas(gradients)
+            .await?
+            .into_iter()
+            .next()
+            .ok_or(Error::Input("no replica"))
+    }
+
+    /// [`Self::read_dynamics_observables`] of every replica, a replica at a
+    /// time (each fits the readback buffer).
+    async fn read_observables_replicas(&self, gradients: bool) -> Result<Vec<EnergyResult>, Error> {
+        let atoms = u64::from(self.n) * 16;
+        let boxes = self
+            .box_xyz
+            .lock()
+            .map(|boxes| boxes.clone())
+            .map_err(|_| Error::Input("box lock"))?;
+        let mut results = Vec::with_capacity(self.replicas.count as usize);
+        for (replica, box_xyz) in (0..self.replicas.count).zip(boxes) {
+            let out = self.replica_offset(5, replica);
+            let total_bytes = self.readback(5, out + 4 * atoms, 32).await?;
+            let grad_bytes = if gradients {
+                Some(self.readback(5, out + atoms, atoms).await?)
+            } else {
+                None
+            };
+            let partial_bytes = self.readback(5, out + 3 * atoms, atoms).await?;
+            results.push(self.with_ewald_constants(
+                Self::decode_observables(&total_bytes, grad_bytes.as_deref(), &partial_bytes),
+                box_xyz,
+            ));
+        }
+        Ok(results)
     }
 
     /// Add the position-independent parts of the Ewald sum: the self energy
     /// and, for a charged box, the uniform background (energy and virial).
-    fn with_ewald_constants(&self, mut result: EnergyResult) -> EnergyResult {
+    fn with_ewald_constants(&self, mut result: EnergyResult, box_xyz: [f32; 3]) -> EnergyResult {
         if let Some([self_energy, background]) = self.ewald_constants {
-            let volume = self
-                .box_xyz
-                .lock()
-                .map(|b| f64::from(b[0]) * f64::from(b[1]) * f64::from(b[2]))
-                .unwrap_or(f64::NAN);
+            let volume = f64::from(box_xyz[0]) * f64::from(box_xyz[1]) * f64::from(box_xyz[2]);
             let background = background / volume;
             result.rf += self_energy + background;
             if self
@@ -2675,8 +3094,7 @@ impl ResidentPbc {
             return Err(Error::Input("NVT friction must be finite and non-negative"));
         }
         self.write_nvt_uniforms(temperature_k, friction_per_ps, 1.0);
-        self.queue
-            .write_buffer(&self.buffers[2], self.meta_status_off(), &[0; 4]);
+        self.clear_status_words();
         crate::push_error_scope(&self.device, wgpu::ErrorFilter::Validation);
         let atoms = workgroups(self.n);
         let groups = workgroups(self.n.max(self.ncells));
@@ -2731,16 +3149,15 @@ impl ResidentPbc {
                 out: &self.buffers[5],
                 aux: &self.buffers[2],
                 pbc_config: &self.buffers[0],
-                tile_config: &tiles.uniform,
-                mesh_config: self.mesh.as_ref().map(|mesh| {
-                    (
-                        mesh.uniform(),
-                        (crate::pbc_pme::BOX_OFFSET_BYTES / 16) as u32,
-                    )
-                }),
+                tile_config: (&tiles.uniform, crate::pbc_tiles::BOX_ELEMENT),
+                mesh_config: self
+                    .mesh
+                    .as_ref()
+                    .map(|mesh| (mesh.uniform(), crate::pbc_pme::BOX_ELEMENT)),
                 status_word,
                 rebuild_word: status_word + 1,
                 cutoff: self.electro[1],
+                replicas: self.replicas,
             },
             coupling,
             self.n,
@@ -2768,8 +3185,11 @@ impl ResidentPbc {
         };
         if engine.coupling.barostat && !barostat {
             // box velocity; this step's drag and the pending-pressure flag
-            self.queue.write_buffer(&engine.cs, 32, &[0; 16]);
-            self.queue.write_buffer(&engine.cs, 80, &[0; 16]);
+            for replica in 0..u64::from(self.replicas.count) {
+                let at = replica * LeapfrogEngine::coupling_bytes();
+                self.queue.write_buffer(&engine.cs, at + 32, &[0; 16]);
+                self.queue.write_buffer(&engine.cs, at + 80, &[0; 16]);
+            }
         }
         engine.coupling.thermostat = thermostat;
         engine.coupling.barostat = barostat;
@@ -2780,27 +3200,76 @@ impl ResidentPbc {
     /// configured leap-frog integrator. The box must be the one of the last
     /// coordinate upload.
     pub fn set_leapfrog_variables(&self, variables: &LeapfrogVariables) -> Result<(), Error> {
+        self.set_replica_leapfrog_variables(0, variables)
+    }
+
+    /// [`Self::set_leapfrog_variables`] for one replica of a batch.
+    pub fn set_replica_leapfrog_variables(
+        &self,
+        replica: u32,
+        variables: &LeapfrogVariables,
+    ) -> Result<(), Error> {
         let Some(engine) = &self.leapfrog else {
             return Err(Error::Input("leap-frog integrator is not configured"));
         };
+        if replica >= self.replicas.count {
+            return Err(Error::Input("replica index beyond the batch"));
+        }
         // The device compares its rebuild counter with the one seen at the
         // last box change; starting from an impossible value makes the first
         // comparison a mismatch, which is the safe side.
-        engine.upload(&self.queue, variables, u32::MAX);
+        engine.upload(&self.queue, replica, variables, u32::MAX);
+        Ok(())
+    }
+
+    /// Reference temperatures (K) of the two coupling groups of one replica
+    /// of a batch, which then has its thermostat mass for them; by default
+    /// every replica has the protocol's. Takes effect with the next
+    /// [`Self::set_replica_leapfrog_variables`].
+    pub fn set_replica_reference_temperatures(
+        &mut self,
+        replica: u32,
+        temperatures_k: [f64; 2],
+    ) -> Result<(), Error> {
+        let Some(engine) = &mut self.leapfrog else {
+            return Err(Error::Input("leap-frog integrator is not configured"));
+        };
+        if replica >= self.replicas.count
+            || !temperatures_k.iter().all(|t| t.is_finite() && *t > 0.0)
+        {
+            return Err(Error::Input("replica temperature"));
+        }
+        engine.reference_temperatures[replica as usize] = temperatures_k;
         Ok(())
     }
 
     /// Thermostat and barostat variables and the current box.
     pub async fn read_leapfrog_variables(&self) -> Result<LeapfrogVariables, Error> {
+        self.read_leapfrog_variables_replicas()
+            .await?
+            .into_iter()
+            .next()
+            .ok_or(Error::Input("no replica"))
+    }
+
+    /// [`Self::read_leapfrog_variables`] of every replica of a batch, in one
+    /// transfer.
+    pub async fn read_leapfrog_variables_replicas(&self) -> Result<Vec<LeapfrogVariables>, Error> {
         let Some(engine) = &self.leapfrog else {
             return Err(Error::Input("leap-frog integrator is not configured"));
         };
+        let per_replica = LeapfrogEngine::coupling_bytes();
         let bytes = self
-            .readback_buffer(&engine.cs, 0, LeapfrogEngine::coupling_bytes())
+            .readback_buffer(&engine.cs, 0, per_replica * u64::from(self.replicas.count))
             .await?;
-        let variables = LeapfrogEngine::decode(&bytes);
+        let variables: Vec<LeapfrogVariables> = bytes
+            .chunks_exact(per_replica as usize)
+            .map(LeapfrogEngine::decode)
+            .collect();
         if let Ok(mut current) = self.box_xyz.lock() {
-            *current = variables.box_angstrom.map(|v| v as f32);
+            for (current, variables) in current.iter_mut().zip(&variables) {
+                *current = variables.box_angstrom.map(|v| v as f32);
+            }
         }
         Ok(variables)
     }
@@ -2890,8 +3359,7 @@ impl ResidentPbc {
         self.write_nvt_uniforms(300.0, 0.0, 1.0);
         self.rigid_terms_skipped
             .store(true, std::sync::atomic::Ordering::Relaxed);
-        self.queue
-            .write_buffer(&self.buffers[2], self.meta_status_off(), &[0; 4]);
+        self.clear_status_words();
         crate::push_error_scope(&self.device, wgpu::ErrorFilter::Validation);
         let mut done = 0usize;
         #[cfg(not(target_arch = "wasm32"))]
@@ -2966,6 +3434,25 @@ impl ResidentPbc {
         Ok(dynamics_error(value))
     }
 
+    /// [`Self::dynamics_status`] of every replica of a batch: each replica
+    /// has its own sticky status word, so a failure names its replica.
+    pub async fn dynamics_statuses(&self) -> Result<Vec<Option<String>>, Error> {
+        let ranges: Vec<(usize, u64, u64)> = (0..self.replicas.count)
+            .map(|replica| {
+                (
+                    2,
+                    self.replica_offset(2, replica) + self.meta_status_off(),
+                    4,
+                )
+            })
+            .collect();
+        let bytes = self.readback_ranges(&ranges).await?;
+        Ok(bytemuck::cast_slice::<u8, u32>(&bytes)
+            .iter()
+            .map(|value| dynamics_error(*value))
+            .collect())
+    }
+
     /// Read the resident coordinates, velocities, and per-atom RNG words. The
     /// GPU keeps coordinates centered by half a box length to improve f32
     /// precision; this method restores the caller's coordinate convention.
@@ -2973,9 +3460,25 @@ impl ResidentPbc {
         &self,
         box_xyz: [f32; 3],
     ) -> Result<ResidentDynamicsState, Error> {
+        self.read_replica_checkpoint(0, box_xyz).await
+    }
+
+    /// [`Self::read_dynamics_checkpoint`] of one replica of a batch.
+    pub async fn read_replica_checkpoint(
+        &self,
+        replica: u32,
+        box_xyz: [f32; 3],
+    ) -> Result<ResidentDynamicsState, Error> {
+        if replica >= self.replicas.count {
+            return Err(Error::Input("replica index beyond the batch"));
+        }
         let sys_bytes = u64::from(self.n) * 2 * 16;
-        let coord_bytes = self.readback(1, 0, sys_bytes).await?;
-        let velocity_bytes = self.readback(8, 0, u64::from(self.n) * 16).await?;
+        let coord_bytes = self
+            .readback(1, self.replica_offset(1, replica), sys_bytes)
+            .await?;
+        let velocity_bytes = self
+            .readback(8, self.replica_offset(8, replica), u64::from(self.n) * 16)
+            .await?;
         Ok(self.decode_checkpoint(&coord_bytes, &velocity_bytes, box_xyz))
     }
     fn decode_checkpoint(

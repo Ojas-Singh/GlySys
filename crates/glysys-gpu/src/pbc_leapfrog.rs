@@ -224,16 +224,24 @@ pub(crate) struct LeapfrogShared<'a> {
     pub out: &'a wgpu::Buffer,
     pub aux: &'a wgpu::Buffer,
     pub pbc_config: &'a wgpu::Buffer,
-    pub tile_config: &'a wgpu::Buffer,
-    /// Uniform of the PME mesh and the vec4 element holding its box.
+    /// Uniform of the tile engine and the vec4 element holding the box of
+    /// the first replica (the others' follow).
+    pub tile_config: (&'a wgpu::Buffer, u32),
+    /// Uniform of the PME mesh and the vec4 element holding the box of the
+    /// first replica.
     pub mesh_config: Option<(&'a wgpu::Buffer, u32)>,
     pub status_word: u32,
     pub rebuild_word: u32,
     pub cutoff: f32,
+    /// Replicas of a batch and the strides of the shared buffers.
+    pub replicas: crate::pbc::Replicas,
 }
 
 pub(crate) struct LeapfrogEngine {
     pub coupling: LeapfrogCoupling,
+    /// Reference temperatures of the two groups of every replica (K), by
+    /// default the coupling's; replicas may run at different temperatures.
+    pub reference_temperatures: Vec<[f64; 2]>,
     n: u32,
     partial_groups: u32,
     status_word: u32,
@@ -258,9 +266,11 @@ impl LeapfrogEngine {
         coupling.validate(atoms)?;
         let storage = wgpu::BufferUsages::STORAGE;
         let partial_groups = atoms.div_ceil(PARTIAL_ATOMS).max(1);
+        let replicas = shared.replicas;
+        let copies = u64::from(replicas.count);
         let cs = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("pbc leapfrog coupling"),
-            size: COUPLING_BYTES,
+            size: copies * COUPLING_BYTES,
             usage: storage | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
@@ -277,21 +287,21 @@ impl LeapfrogEngine {
         });
         let partials = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("pbc leapfrog partials"),
-            size: 48 * u64::from(partial_groups),
+            size: copies * 48 * u64::from(partial_groups),
             usage: storage,
             mapped_at_creation: false,
         });
         let mesh_placeholder = shared.mesh_config.is_none().then(|| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("pbc leapfrog mesh placeholder"),
-                size: 64,
+                size: 16 * copies.max(4),
                 usage: storage,
                 mapped_at_creation: false,
             })
         });
         let (mesh_config, mesh_box_element) = match (&shared.mesh_config, &mesh_placeholder) {
             (Some((buffer, element)), _) => (*buffer, *element),
-            (None, Some(buffer)) => (buffer, 1),
+            (None, Some(buffer)) => (buffer, 0),
             (None, None) => unreachable!("a placeholder stands in for a missing mesh"),
         };
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -307,7 +317,7 @@ impl LeapfrogEngine {
                 4 => groups.as_entire_binding(),
                 5 => partials.as_entire_binding(),
                 6 => shared.pbc_config.as_entire_binding(),
-                7 => shared.tile_config.as_entire_binding(),
+                7 => shared.tile_config.0.as_entire_binding(),
                 8 => mesh_config.as_entire_binding(),
                 9 => shared.aux.as_entire_binding(),
                 _ => unreachable!("pbc_leapfrog.wgsl declares bindings 0..=9"),
@@ -318,7 +328,12 @@ impl LeapfrogEngine {
         for kernel in LeapfrogKernel::ALL {
             let mut constants = kernel.constants().to_vec();
             if kernel == LeapfrogKernel::ApplyBox {
+                constants.push(("TILE_BOX_ELEMENT", f64::from(shared.tile_config.1)));
                 constants.push(("MESH_BOX_ELEMENT", f64::from(mesh_box_element)));
+            }
+            if replicas.count > 1 {
+                constants.extend(replicas.constants(&["SYS", "STATE", "OUT", "AUX"]));
+                constants.push(("PARTIAL_STRIDE", f64::from(3 * partial_groups)));
             }
             let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(kernel.entry()),
@@ -351,6 +366,7 @@ impl LeapfrogEngine {
             pipelines.push(pipeline);
         }
         Ok(Self {
+            reference_temperatures: vec![coupling.reference_temperature_k; replicas.count as usize],
             coupling,
             n: atoms,
             partial_groups,
@@ -385,9 +401,26 @@ impl LeapfrogEngine {
         }
     }
 
-    /// Write the constants and the variables of a segment.
-    pub fn upload(&self, queue: &wgpu::Queue, variables: &LeapfrogVariables, rebuild_count: u32) {
+    /// Write the constants and the variables of a segment of one replica.
+    pub fn upload(
+        &self,
+        queue: &wgpu::Queue,
+        replica: u32,
+        variables: &LeapfrogVariables,
+        rebuild_count: u32,
+    ) {
         let c = &self.coupling;
+        let temperature = self.reference_temperatures[replica as usize];
+        // 1/Q = 1/(period^2 T0) (`TemperatureGroup::inverse_mass`): a replica
+        // at another temperature has its own thermostat mass.
+        let inverse_q = |group: usize| {
+            let reference = c.reference_temperature_k[group];
+            if temperature[group] == reference || reference <= 0.0 {
+                c.inverse_q[group]
+            } else {
+                c.inverse_q[group] * reference / temperature[group]
+            }
+        };
         let f = |v: f64| (v as f32).to_bits();
         let per_dof = |dof: f64| {
             if dof > 0.0 {
@@ -454,10 +487,10 @@ impl LeapfrogEngine {
             0,
             0,
             // inverse_q
-            f(c.inverse_q[0]),
-            f(c.inverse_q[1]),
-            f(c.reference_temperature_k[0]),
-            f(c.reference_temperature_k[1]),
+            f(inverse_q(0)),
+            f(inverse_q(1)),
+            f(temperature[0]),
+            f(temperature[1]),
             // per_dof
             f(per_dof(c.degrees_of_freedom[0])),
             f(per_dof(c.degrees_of_freedom[1])),
@@ -479,7 +512,11 @@ impl LeapfrogEngine {
             rebuild_count,
             0,
         ];
-        queue.write_buffer(&self.cs, 0, bytemuck::cast_slice(&words));
+        queue.write_buffer(
+            &self.cs,
+            u64::from(replica) * COUPLING_BYTES,
+            bytemuck::cast_slice(&words),
+        );
     }
 
     pub fn decode(bytes: &[u8]) -> LeapfrogVariables {

@@ -919,10 +919,80 @@ impl<'a> ExplicitSimulation<'a> {
     ) -> Result<Self> {
         Self::construct(system, protocol, Some(coordinates), |_, _, _, _, _| {})
     }
+
+    /// Replicas of one system whose protocols differ only in their seed, as
+    /// [`Self::new`] gives each: the preparation minimisation, which does not
+    /// depend on the seed, runs once, and the other replicas start from its
+    /// result (their constraints, velocities and random streams are their
+    /// own).
+    pub fn new_replicas(
+        system: &'a ParameterizedSystem,
+        protocols: Vec<SimulationProtocol>,
+    ) -> Result<Vec<Self>> {
+        let Some(first) = protocols.first().cloned() else {
+            return Ok(Vec::new());
+        };
+        let without_seed = |protocol: &SimulationProtocol| {
+            serde_json::to_value(SimulationProtocol {
+                seed: 0,
+                ..protocol.clone()
+            })
+            .ok()
+        };
+        if protocols
+            .iter()
+            .any(|protocol| without_seed(protocol) != without_seed(&first))
+        {
+            return Err(invalid(
+                "the replicas' protocols must be the same apart from the seed",
+            ));
+        }
+        let mut minimized = None;
+        let mut replicas = Vec::with_capacity(protocols.len());
+        for protocol in protocols {
+            replicas.push(match &minimized {
+                None => {
+                    let mut kept = Vec::new();
+                    let replica = Self::construct_keeping(
+                        system,
+                        protocol,
+                        None,
+                        Some(&mut kept),
+                        |_, _, _, _, _| {},
+                    )?;
+                    minimized = Some(kept);
+                    replica
+                }
+                Some(coordinates) => Self::construct(
+                    system,
+                    protocol,
+                    Some(coordinates.clone()),
+                    |_, _, _, _, _| {},
+                )?,
+            });
+        }
+        Ok(replicas)
+    }
+
     fn construct<F>(
         system: &'a ParameterizedSystem,
         protocol: SimulationProtocol,
         minimized: Option<Vec<Vec3>>,
+        progress: F,
+    ) -> Result<Self>
+    where
+        F: FnMut(&str, usize, usize, f64, f64),
+    {
+        Self::construct_keeping(system, protocol, minimized, None, progress)
+    }
+
+    /// [`Self::construct`], also handing out the minimised coordinates
+    /// (before the constraints) in `keep`.
+    fn construct_keeping<F>(
+        system: &'a ParameterizedSystem,
+        protocol: SimulationProtocol,
+        minimized: Option<Vec<Vec3>>,
+        keep: Option<&mut Vec<Vec3>>,
         mut progress: F,
     ) -> Result<Self>
     where
@@ -1019,6 +1089,9 @@ impl<'a> ExplicitSimulation<'a> {
                 dispersion_coefficient,
                 &mut progress,
             )?;
+        }
+        if let Some(keep) = keep {
+            keep.clone_from(&coordinates);
         }
         let h_bonds = solute_h_bonds(system, &waters);
         let targets = water_targets(system, &waters)?;
@@ -2725,6 +2798,47 @@ mod tests {
             seed: 7,
             ..Default::default()
         }
+    }
+
+    /// The replicas of `new_replicas` are, seed by seed, the states `new`
+    /// gives: one minimisation for all of them changes nothing.
+    #[test]
+    fn replicas_share_the_minimisation_and_keep_their_own_seeds() {
+        let system = solvated_dipeptide();
+        for electrostatics in [ElectrostaticsModel::ReactionField, ElectrostaticsModel::Pme] {
+            let protocol = |seed| SimulationProtocol {
+                solvent: SolventModel::Explicit,
+                constraints: ConstraintModel::Settle,
+                electrostatics,
+                cutoff_angstrom: Some(5.0),
+                minimization_iterations: 30,
+                seed,
+                ..Default::default()
+            };
+            let seeds = [5, 6, 9];
+            let replicas =
+                ExplicitSimulation::new_replicas(&system, seeds.map(protocol).to_vec()).unwrap();
+            for (seed, replica) in seeds.into_iter().zip(&replicas) {
+                let alone = ExplicitSimulation::new(&system, protocol(seed)).unwrap();
+                assert_eq!(replica.state.coordinates, alone.state.coordinates);
+                assert_eq!(replica.state.velocities, alone.state.velocities);
+                assert_eq!(replica.state.potential_energy, alone.state.potential_energy);
+                assert_eq!(replica.state.barostat_rng, alone.state.barostat_rng);
+                assert_eq!(
+                    replica.state.system_fingerprint,
+                    alone.state.system_fingerprint
+                );
+            }
+            assert_ne!(replicas[0].state.velocities, replicas[1].state.velocities);
+        }
+        let mut other = SimulationProtocol {
+            solvent: SolventModel::Explicit,
+            cutoff_angstrom: Some(5.0),
+            ..Default::default()
+        };
+        let first = other.clone();
+        other.temperature_k = 310.0;
+        assert!(ExplicitSimulation::new_replicas(&system, vec![first, other]).is_err());
     }
 
     #[test]
