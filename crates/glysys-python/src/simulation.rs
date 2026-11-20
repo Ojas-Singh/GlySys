@@ -427,6 +427,10 @@ impl NativeSimulation {
                 planned
                     .validate_for_native()
                     .map_err(|error| errors::invalid_option(py, error.to_string()))?;
+                // backend="gpu" refuses what the GPU engine cannot run now,
+                // not at the first run (the session starts lazily).
+                glysys_runtime::check_gpu_request(&planned, backend)
+                    .map_err(|error| errors::session_error(py, error))?;
                 (planned, None)
             }
         };

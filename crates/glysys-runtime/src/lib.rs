@@ -581,13 +581,21 @@ pub fn gpu_unsupported_reason(protocol: &SimulationProtocol) -> Option<&'static 
     }
 }
 
-/// The refusal of a GPU request for a protocol the GPU engine does not run.
-fn gpu_refusal(reason: &str) -> SessionError {
-    SessionError::new(
-        SessionErrorKind::UnsupportedModel,
-        format!("the GPU backend was requested, but {reason}; use the CPU or auto backend"),
-        true,
-    )
+/// Refuse a GPU request (`BackendPreference::Gpu`) for a protocol the GPU
+/// engine does not run, with the reason; `Auto` and `Cpu` always pass (Auto
+/// runs such a protocol on the CPU and records the reason).
+pub fn check_gpu_request(
+    protocol: &SimulationProtocol,
+    backend: BackendPreference,
+) -> Result<(), SessionError> {
+    match gpu_unsupported_reason(protocol) {
+        Some(reason) if backend == BackendPreference::Gpu => Err(SessionError::new(
+            SessionErrorKind::UnsupportedModel,
+            format!("the GPU backend was requested, but {reason}; use the CPU or auto backend"),
+            true,
+        )),
+        _ => Ok(()),
+    }
 }
 
 fn implicit_total(batch: &DynamicsBatch) -> Result<f64, SessionError> {
@@ -862,12 +870,8 @@ impl SimulationSession {
                 ))
             }
         };
+        check_gpu_request(&protocol, requested)?;
         let unsupported = gpu_unsupported_reason(&protocol);
-        if requested == BackendPreference::Gpu
-            && let Some(reason) = unsupported
-        {
-            return Err(gpu_refusal(reason));
-        }
         if requested == BackendPreference::Cpu || unsupported.is_some() {
             let reason = unsupported
                 .filter(|_| requested != BackendPreference::Cpu)
@@ -1240,12 +1244,8 @@ impl SimulationSession {
         let state = checkpoint.state;
         let protocol = state.protocol.clone();
         glysys_dynamics::apply_mass_repartitioning(&mut system, &protocol)?;
+        check_gpu_request(&protocol, options.backend)?;
         let unsupported = gpu_unsupported_reason(&protocol);
-        if options.backend == BackendPreference::Gpu
-            && let Some(reason) = unsupported
-        {
-            return Err(gpu_refusal(reason));
-        }
         if options.backend == BackendPreference::Cpu || unsupported.is_some() {
             let reason = unsupported
                 .filter(|_| options.backend != BackendPreference::Cpu)

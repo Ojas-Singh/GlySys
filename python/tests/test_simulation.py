@@ -196,6 +196,24 @@ def test_protocol_overrides(solvated_glycan):
         glysys.Simulation(solvated_glycan, backend="tpu")
 
 
+def test_gpu_backend_refuses_a_cpu_only_protocol(solvated_glycan):
+    """``backend="gpu"`` raises with the reason when the GPU engine has no path
+    for the protocol (Langevin with the dispersion correction); ``"auto"``
+    runs it on the CPU and says why. Neither touches a GPU."""
+    protocol = {"langevin_discretization": "lf-middle", "dispersion_correction": True,
+                "minimization_iterations": 10}
+    with pytest.raises(glysys.SimulationError) as refused:
+        glysys.Simulation(solvated_glycan, backend="gpu", threads=THREADS, protocol=protocol)
+    assert refused.value.kind == "unsupported-model"
+    assert "dispersion correction" in str(refused.value)
+    sim = glysys.Simulation(solvated_glycan, backend="auto", threads=THREADS, protocol=protocol,
+                            frame_interval=5)
+    assert sim.backend is None and sim.fallback_reason is None
+    sim.run(steps=5)
+    assert sim.backend == "CPU"
+    assert "dispersion correction" in sim.fallback_reason
+
+
 def test_run_time_hydrogen_mass_repartitioning(solvated_glycan, tmp_path):
     """``hmr`` as ``glysys-md run --hmr``: 4 fs steps on a box prepared
     without it; the water follows the integrator unless ``hmr_water`` says."""

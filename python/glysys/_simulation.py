@@ -174,9 +174,13 @@ class Simulation:
 
     Args:
         system: a :class:`System` or a prepared bundle directory.
-        backend: ``"auto"`` (a GPU when one is usable, else the CPU, falling
-            back to the CPU with the reason recorded), ``"cpu"`` or ``"gpu"``
-            (an error instead of a fallback).
+        backend: ``"auto"`` (the GPU when it is usable and runs the
+            protocol, else the CPU; :attr:`backend` and
+            :attr:`fallback_reason` say which and why once the run has
+            started), ``"cpu"`` or ``"gpu"`` (a :class:`SimulationError`
+            naming the reason, raised here, when the GPU engine has no path
+            for the protocol, or :class:`DeviceUnavailableError` without a
+            usable GPU, instead of a fallback).
         threads: CPU threads of this simulation (default: all cores). On a
             shared node give each replica its own share.
         protocol: protocol fields replacing those of
@@ -385,7 +389,9 @@ class Simulation:
 
     @property
     def fallback_reason(self) -> Optional[str]:
-        """Why an ``auto`` run moved to the CPU, if it did."""
+        """Why an ``auto`` run is on the CPU (no GPU path for the protocol, no
+        usable GPU, or a GPU failure it recovered from), if it is; ``None``
+        before the run has started."""
         return self._native.fallback_reason
 
     @property
