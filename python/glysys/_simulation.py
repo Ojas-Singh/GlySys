@@ -467,6 +467,218 @@ class Simulation:
         return path
 
 
+class ReplicaSimulation:
+    """Replicas of one system integrated together on the GPU, one seed each
+    (``glysys-md run --replicas N`` with batched execution): every explicit
+    GPU kernel runs all replicas in one dispatch. Each replica follows the
+    run a :class:`Simulation` with its seed would give (to the last bit, while
+    the driver uses the same machine code), and its checkpoints are those of
+    a single run.
+
+    Args:
+        system: a :class:`System` or a prepared bundle directory.
+        replicas: how many (as many as one evaluator holds on the device:
+            240 of the 7,714-atom glycan box of the benchmarks on a GB10).
+        seeds: one seed per replica; default ``seed``, ``seed + 1``, ...
+        protocol, mdp, temperature, timestep, timestep_fs, hmr, hmr_water,
+            seed, frame_interval, frame_atoms, threads, gpu_memory,
+            gpu_memory_mib: as for :class:`Simulation`. The protocol must have
+            a GPU path in explicit solvent (leap-frog Nose-Hoover with
+            Parrinello-Rahman for NPT, or Langevin BAOAB / LF-middle NVT with
+            reaction field); anything else raises :class:`SimulationError`.
+
+    A replica that fails (e.g. a constraint failure) stops alone and says why
+    in :attr:`stopped`; the others go on.
+
+    Example::
+
+        replicas = glysys.ReplicaSimulation(system, replicas=8, seed=100)
+        trajectories = replicas.run(ps=100)     # one Trajectory per replica
+        replicas.save_checkpoint(3, "r3.json")  # continue with Simulation
+    """
+
+    def __init__(
+        self,
+        system: Union[System, PathLike],
+        *,
+        replicas: int,
+        seeds: Optional[Sequence[int]] = None,
+        threads: Optional[int] = None,
+        protocol: ProtocolInput = None,
+        mdp: Optional[Sequence[PathLike]] = None,
+        temperature: Optional[float] = None,
+        timestep: Optional[float] = None,
+        timestep_fs: Optional[float] = None,
+        hmr: Union[None, bool, float] = None,
+        hmr_water: Optional[bool] = None,
+        seed: Optional[int] = None,
+        frame_interval: Optional[int] = None,
+        frame_atoms: Union[str, Sequence[int], np.ndarray] = "all",
+        gpu_memory: str = "adaptive",
+        gpu_memory_mib: Optional[int] = None,
+    ) -> None:
+        self.system = _system(system)
+        """The prepared system the replicas started from."""
+        if int(replicas) <= 0:
+            raise InvalidOptionError("replicas must be positive", kind="invalid_option")
+        if frame_interval is not None and int(frame_interval) <= 0:
+            raise InvalidOptionError("frame_interval must be positive", kind="invalid_option")
+        if timestep is not None and timestep_fs is not None and float(timestep) != float(timestep_fs):
+            raise InvalidOptionError("timestep and timestep_fs disagree; give one", kind="invalid_option")
+        protocol_json = resolve(
+            self.system,
+            protocol,
+            mdp,
+            hmr=hmr,
+            hmr_water=hmr_water,
+            temperature_k=temperature,
+            timestep_fs=timestep if timestep_fs is None else timestep_fs,
+            seed=seed,
+            save_every=None if frame_interval is None else int(frame_interval),
+        )
+        if seeds is None:
+            first = int(json.loads(protocol_json).get("seed", 0))
+            seeds = [first + replica for replica in range(int(replicas))]
+        seeds = [int(value) for value in seeds]
+        if len(seeds) != int(replicas):
+            raise InvalidOptionError("give one seed per replica", kind="invalid_option")
+        selection = _frame_selection(self.system, frame_atoms)
+        self._native = _native.NativeReplicaSimulation(
+            self.system._native, protocol_json, seeds, threads, gpu_memory, gpu_memory_mib, selection,
+        )
+
+    def __repr__(self) -> str:
+        return (
+            f"<glysys.ReplicaSimulation: {self.n_replicas} replicas of {self.system.n_atoms} atoms, "
+            f"step {self.step}>"
+        )
+
+    def __len__(self) -> int:
+        return self.n_replicas
+
+    def minimize(self, max_iterations: int = 500) -> None:
+        """Minimize once for every replica before the first :meth:`run`."""
+        self._native.minimize(int(max_iterations))
+
+    def run(
+        self,
+        steps: Optional[int] = None,
+        *,
+        ps: Optional[float] = None,
+        ns: Optional[float] = None,
+    ) -> List[Trajectory]:
+        """Integrate every running replica and return the frames this call
+        recorded, one :class:`Trajectory` per replica. Length as for
+        :meth:`Simulation.run`; with none, the rest of the schedule."""
+        count = _step_count(steps, ps, ns, self.timestep)
+        if count is None:
+            count = self._native.remaining_steps()
+        first = [self._native.n_frames(r) for r in range(self.n_replicas)]
+        if count > 0:
+            self._native.advance(count)
+        return [self._frames(r, first[r], self._native.n_frames(r)) for r in range(self.n_replicas)]
+
+    def _frames(self, replica: int, start: int, stop: int) -> Trajectory:
+        indices = self._native.frame_atoms()
+        if stop <= start:
+            return Trajectory._empty(self._native.frame_atom_count, indices)
+        return Trajectory(self._native.frames(replica, start, stop), indices)
+
+    @property
+    def trajectories(self) -> List[Trajectory]:
+        """Every frame recorded so far, per replica."""
+        return [self._frames(r, 0, self._native.n_frames(r)) for r in range(self.n_replicas)]
+
+    def clear_trajectories(self) -> None:
+        self._native.clear_frames()
+
+    @property
+    def n_replicas(self) -> int:
+        return self._native.n_replicas
+
+    @property
+    def seeds(self) -> List[int]:
+        return list(self._native.seeds)
+
+    @property
+    def step(self) -> int:
+        """The step the running replicas have reached."""
+        return self._native.step
+
+    @property
+    def time(self) -> float:
+        return self.step * self.timestep / 1000.0
+
+    @property
+    def timestep(self) -> float:
+        return self._native.timestep_fs
+
+    @property
+    def remaining_steps(self) -> int:
+        return self._native.remaining_steps()
+
+    @property
+    def stopped(self) -> List[Optional[str]]:
+        """Why each replica stopped, or ``None`` while it runs."""
+        return [self._native.stopped(r) for r in range(self.n_replicas)]
+
+    def protocol(self, replica: int = 0) -> Dict[str, Any]:
+        return from_native(json.loads(self._native.protocol_json(int(replica))))
+
+    def diagnostics(self, replica: int = 0) -> Optional[Dict[str, Any]]:
+        text = self._native.diagnostics_json(int(replica))
+        return None if text is None else json.loads(text)
+
+    def positions(self, replica: int) -> np.ndarray:
+        """A replica's current coordinates, ``(n_atoms, 3)``, Å."""
+        return self._native.positions(int(replica))
+
+    def box(self, replica: int) -> Optional[np.ndarray]:
+        edges = np.array(self._native.box_angstrom(int(replica)))
+        return edges if np.all(edges > 0) else None
+
+    def checkpoint(self, replica: int) -> str:
+        """A replica's v3 runtime checkpoint (JSON), the format of a single
+        run: ``Simulation(system, checkpoint=...)`` continues it."""
+        return self._native.checkpoint_json(int(replica))
+
+    def save_checkpoint(self, replica: int, path: PathLike) -> Path:
+        path = Path(path)
+        temporary = path.with_name(path.name + ".tmp")
+        try:
+            temporary.write_text(self.checkpoint(replica))
+            temporary.replace(path)
+        except OSError as error:
+            raise GlySysIOError(f"cannot write {path}: {error}", kind="write", path=str(path)) from error
+        return path
+
+
+def _frame_selection(system: System, frame_atoms: Union[str, Sequence[int], np.ndarray]) -> Optional[List[int]]:
+    if isinstance(frame_atoms, str):
+        if frame_atoms == "all":
+            return None
+        if frame_atoms == "solute":
+            return list(range(system.n_solute_atoms))
+        raise InvalidOptionError("frame_atoms is 'all', 'solute' or an index array", kind="invalid_option")
+    return [int(i) for i in np.asarray(frame_atoms, dtype=np.int64).ravel()]
+
+
+def _step_count(steps: Optional[int], ps: Optional[float], ns: Optional[float], timestep_fs: float) -> Optional[int]:
+    given = [value is not None for value in (steps, ps, ns)]
+    if sum(given) > 1:
+        raise InvalidOptionError("give one of steps, ps or ns", kind="invalid_option")
+    if steps is not None:
+        if int(steps) < 0:
+            raise InvalidOptionError("steps must not be negative", kind="invalid_option")
+        return int(steps)
+    duration = ps if ps is not None else (None if ns is None else ns * 1000.0)
+    if duration is None:
+        return None
+    if duration < 0:
+        raise InvalidOptionError("the duration must not be negative", kind="invalid_option")
+    return int(round(duration * 1000.0 / timestep_fs))
+
+
 def _checkpoint_text(checkpoint: Union[PathLike, str]) -> str:
     if isinstance(checkpoint, str) and checkpoint.lstrip().startswith("{"):
         return checkpoint

@@ -15,6 +15,7 @@ mod errors;
 #[path = "../../glysys-md/src/gromacs.rs"]
 mod gromacs;
 mod protocol;
+mod replicas;
 mod simulation;
 mod system;
 
@@ -63,5 +64,6 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(devices, module)?)?;
     module.add_class::<system::NativeSystem>()?;
     module.add_class::<simulation::NativeSimulation>()?;
+    module.add_class::<replicas::NativeReplicaSimulation>()?;
     Ok(())
 }

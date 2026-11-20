@@ -23,7 +23,7 @@ from __future__ import annotations
 from ._native import __version__
 from ._inputs import fetch
 from ._protocol import default_protocol
-from ._simulation import Frame, Simulation, Trajectory, devices
+from ._simulation import Frame, ReplicaSimulation, Simulation, Trajectory, devices
 from ._structure import FixResult, InspectReport, fix, inspect
 from ._system import OpenMMSystem, System, load, prepare
 from .errors import (
@@ -55,6 +55,7 @@ __all__ = [
     "System",
     "OpenMMSystem",
     "Simulation",
+    "ReplicaSimulation",
     "Trajectory",
     "Frame",
     "GlySysError",

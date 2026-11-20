@@ -304,3 +304,41 @@ def test_gpu_run(solvated_glycan):
     assert np.all(np.isfinite(trajectory.coordinates))
     assert np.all(np.isfinite(trajectory.potential_energy))
     assert sim.diagnostics["adapterIdentity"]
+
+
+def test_replicas_refuse_a_protocol_without_a_batched_gpu_form(solvated_glycan):
+    """A replica batch runs on the GPU only: a CPU-only protocol is refused
+    with the reason before any device is touched."""
+    with pytest.raises(glysys.SimulationError) as refused:
+        glysys.ReplicaSimulation(solvated_glycan, replicas=2, threads=THREADS,
+                                 protocol={"dispersion_correction": True,
+                                           "langevin_discretization": "lf-middle"})
+    assert "dispersion correction" in str(refused.value)
+    with pytest.raises(glysys.InvalidOptionError):
+        glysys.ReplicaSimulation(solvated_glycan, replicas=2, seeds=[1])
+
+
+@pytest.mark.gpu
+def test_replicas_follow_their_single_runs(solvated_glycan, tmp_path):
+    """Each replica of a batch is the run of a GPU Simulation with its seed
+    (to round-off: the batch and the single run are compiled with different
+    constants), and its checkpoint continues as a single run."""
+    if not glysys.devices():
+        pytest.skip("no native GPU adapter")
+    protocol = {"langevin_discretization": "lf-middle", "dispersion_correction": False,
+                "minimization_iterations": 50}
+    replicas = glysys.ReplicaSimulation(solvated_glycan, replicas=2, seed=21, threads=THREADS,
+                                        protocol=protocol, frame_interval=10)
+    assert replicas.seeds == [21, 22]
+    trajectories = replicas.run(steps=20)
+    assert [list(t.step) for t in trajectories] == [[10, 20], [10, 20]]
+    assert replicas.stopped == [None, None]
+    assert not np.allclose(replicas.positions(0), replicas.positions(1))
+    single = glysys.Simulation(solvated_glycan, backend="gpu", seed=22, threads=THREADS,
+                               protocol=protocol, frame_interval=10)
+    single.run(steps=20)
+    assert np.max(np.abs(single.positions - replicas.positions(1))) < 1e-3
+    path = replicas.save_checkpoint(1, tmp_path / "replica1.json")
+    resumed = glysys.Simulation(solvated_glycan, backend="gpu", threads=THREADS, checkpoint=path)
+    assert resumed.step == 20
+    assert np.allclose(resumed.positions, replicas.positions(1))

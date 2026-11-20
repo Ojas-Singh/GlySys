@@ -143,10 +143,14 @@ protocol=None, mdp=None, temperature=None, timestep=None, timestep_fs=None,
 hmr=None, hmr_water=None, seed=None, frame_interval=None, frame_atoms="all",
 checkpoint=None)`
 
-- `backend="auto"` uses a GPU when one is usable and falls back to the CPU,
-  recording `sim.fallback_reason`; `"gpu"` raises `DeviceUnavailableError`
-  instead. `glysys.devices()` lists the adapters wgpu sees. `threads` is the
-  CPU thread count of this simulation.
+- `backend="auto"` uses the GPU when one is usable and the GPU engine runs
+  the protocol, else the CPU; once the run has started `sim.backend` says
+  which and `sim.fallback_reason` why. `"gpu"` raises instead of falling back:
+  `SimulationError` (kind `unsupported-model`, at construction) naming what
+  the GPU engine lacks for the protocol (e.g. Langevin with the dispersion
+  correction, Langevin NPT, restraints), `DeviceUnavailableError` without a
+  usable adapter. `glysys.devices()` lists the adapters wgpu sees. `threads`
+  is the CPU thread count of this simulation.
 - `hmr=True` (or a factor) repartitions hydrogen masses for this run, as
   `glysys-md run --hmr`, and allows `timestep_fs=4`; the water follows the
   integrator (repartitioned for the leap-frog recipe above 2 fs) unless
@@ -166,6 +170,17 @@ checkpoint=None)`
   `current_system()` is a `System` at the current coordinates and box.
 - `save_checkpoint(path)` writes a v3 runtime checkpoint (the format of
   `glysys-md`); `Simulation(system, checkpoint=path)` continues from it.
+
+`glysys.ReplicaSimulation(system, replicas=N, seeds=None, ...)` integrates N
+replicas of one system on one GPU evaluator (`glysys-md run --replicas N`,
+batched): the same protocol arguments as `Simulation`, one seed per replica
+(default `seed`, `seed + 1`, ...). `run(...)` returns one `Trajectory` per
+replica, `stopped` says why a replica stopped (the others go on), and
+`save_checkpoint(r, path)` writes replica `r`'s checkpoint, which
+`Simulation(system, checkpoint=path)` continues. Explicit-solvent protocols
+with a GPU path only (leap-frog Nose-Hoover, with Parrinello-Rahman for NPT;
+Langevin BAOAB or LF-middle NVT with reaction field); others raise
+`SimulationError`.
 
 Long calls release the GIL, so other Python threads keep running; a second
 call on the same simulation from another thread raises instead of waiting.

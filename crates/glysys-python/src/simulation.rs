@@ -18,15 +18,15 @@ use crate::errors;
 use crate::system::{NativeSystem, positions_array, with_state};
 
 /// Steps per advance, as `glysys-md` submits them.
-const GPU_EXPLICIT_BATCH_STEPS: usize = 2500;
+pub(crate) const GPU_EXPLICIT_BATCH_STEPS: usize = 2500;
 const GPU_IMPLICIT_BATCH_STEPS: usize = 2500;
 /// CPU advances are also where Ctrl-C is noticed, so they stay short.
 const CPU_BATCH_STEPS: usize = 100;
 
 /// Frames recorded so far, column by column.
 #[derive(Default)]
-struct Frames {
-    atoms: usize,
+pub(crate) struct Frames {
+    pub(crate) atoms: usize,
     step: Vec<i64>,
     time_ps: Vec<f64>,
     segment: Vec<String>,
@@ -40,11 +40,19 @@ struct Frames {
 }
 
 impl Frames {
-    fn len(&self) -> usize {
+    /// No frames yet, of `atoms` atoms each.
+    pub(crate) fn new(atoms: usize) -> Self {
+        Self {
+            atoms,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
         self.step.len()
     }
 
-    fn push(&mut self, frame: &TrajectoryFrame, selection: Option<&[usize]>) {
+    pub(crate) fn push(&mut self, frame: &TrajectoryFrame, selection: Option<&[usize]>) {
         self.step.push(frame.step as i64);
         self.time_ps.push(frame.time_ps);
         self.segment.push(frame.segment.clone());
@@ -64,11 +72,50 @@ impl Frames {
         }
     }
 
-    fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         *self = Frames {
             atoms: self.atoms,
             ..Frames::default()
         };
+    }
+
+    /// Frames `start..stop` as numpy arrays (coordinates in Å, float32).
+    pub(crate) fn to_dict<'py>(
+        &self,
+        py: Python<'py>,
+        start: usize,
+        stop: usize,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let frames = self;
+        let stop = stop.min(frames.len());
+        let start = start.min(stop);
+        let count = stop - start;
+        let atoms = frames.atoms;
+        let dict = PyDict::new(py);
+        let scalar = |values: &[f64]| values[start..stop].to_vec().into_pyarray(py);
+        dict.set_item("step", frames.step[start..stop].to_vec().into_pyarray(py))?;
+        dict.set_item("time_ps", scalar(&frames.time_ps))?;
+        dict.set_item("potential_energy", scalar(&frames.potential_energy))?;
+        dict.set_item("kinetic_energy", scalar(&frames.kinetic_energy))?;
+        dict.set_item("temperature", scalar(&frames.temperature))?;
+        dict.set_item("pressure", scalar(&frames.pressure))?;
+        dict.set_item("density", scalar(&frames.density))?;
+        dict.set_item("segment", frames.segment[start..stop].to_vec())?;
+        dict.set_item(
+            "box",
+            frames.box_angstrom[3 * start..3 * stop]
+                .to_vec()
+                .into_pyarray(py)
+                .reshape([count, 3])?,
+        )?;
+        dict.set_item(
+            "coordinates",
+            frames.coordinates[3 * atoms * start..3 * atoms * stop]
+                .to_vec()
+                .into_pyarray(py)
+                .reshape([count, atoms, 3])?,
+        )?;
+        Ok(dict)
     }
 }
 
@@ -87,7 +134,7 @@ struct Inner {
 
 /// The session runs the planned stages and then continues the last one, so
 /// `advance` can be called for any number of steps (as OpenMM's `step`).
-fn open_ended(mut protocol: SimulationProtocol) -> Result<SimulationProtocol, String> {
+pub(crate) fn open_ended(mut protocol: SimulationProtocol) -> Result<SimulationProtocol, String> {
     let max = glysys_dynamics::MAX_NATIVE_STEPS;
     if let Some(stages) = &mut protocol.stages {
         let Some((last, prefix)) = stages.split_last_mut() else {
@@ -108,7 +155,7 @@ fn open_ended(mut protocol: SimulationProtocol) -> Result<SimulationProtocol, St
 }
 
 /// Put the planned schedule back into a protocol taken from a session.
-fn with_schedule(
+pub(crate) fn with_schedule(
     mut protocol: SimulationProtocol,
     planned: &SimulationProtocol,
 ) -> SimulationProtocol {
@@ -136,7 +183,7 @@ fn preferred_batch_steps(session: &ExecutionSession) -> usize {
 
 /// Steps of the next advance: no further than the next frame or stage
 /// boundary, so every frame and stage end is committed exactly.
-fn next_advance(
+pub(crate) fn next_advance(
     protocol: &SimulationProtocol,
     current: usize,
     preferred: usize,
@@ -161,7 +208,68 @@ fn next_advance(
         .min(until_stage)
 }
 
-fn backend_preference(py: Python<'_>, backend: &str) -> PyResult<BackendPreference> {
+/// The execution options `glysys-md` uses natively (its command-line
+/// defaults), with the GPU memory policy of `gpu_memory`/`gpu_memory_mib`.
+pub(crate) fn execution_options(
+    py: Python<'_>,
+    backend: BackendPreference,
+    threads: usize,
+    gpu_memory: &str,
+    gpu_memory_mib: Option<u64>,
+) -> PyResult<ExecutionOptions> {
+    let (memory_policy, memory_budget_bytes) = match (gpu_memory, gpu_memory_mib) {
+        (_, Some(0)) => {
+            return Err(errors::invalid_option(
+                py,
+                "gpu_memory_mib must be positive",
+            ));
+        }
+        (_, Some(mib)) => (
+            MemoryPolicy::Explicit,
+            Some(mib.saturating_mul(1024 * 1024)),
+        ),
+        ("adaptive", None) => (MemoryPolicy::Adaptive, None),
+        ("low-memory" | "low_memory", None) => (MemoryPolicy::LowMemory, None),
+        (other, None) => {
+            return Err(errors::invalid_option(
+                py,
+                format!("unknown gpu_memory {other:?}; use 'adaptive' or 'low-memory'"),
+            ));
+        }
+    };
+    Ok(ExecutionOptions {
+        backend,
+        memory_policy,
+        memory_budget_bytes,
+        cpu_thread_limit: Some(threads),
+        max_submission_steps: GPU_EXPLICIT_BATCH_STEPS,
+        implicit_gpu_lanes_per_target: 16,
+        implicit_gpu_packet_steps: 32,
+        explicit_gpu_tiled_nonbonded: false,
+        explicit_gpu_neighbor_skin_angstrom: 1.5,
+        ..ExecutionOptions::default()
+    })
+}
+
+/// The thread count (default: every core) and its Rayon pool.
+pub(crate) fn simulation_pool(
+    py: Python<'_>,
+    threads: Option<usize>,
+) -> PyResult<(usize, rayon::ThreadPool)> {
+    let threads = match threads {
+        Some(0) => return Err(errors::invalid_option(py, "threads must be positive")),
+        Some(threads) => threads,
+        None => std::thread::available_parallelism().map_or(1, usize::from),
+    };
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .thread_name(|index| format!("glysys-{index}"))
+        .build()
+        .map_err(|error| errors::invalid_option(py, format!("thread pool: {error}")))?;
+    Ok((threads, pool))
+}
+
+pub(crate) fn backend_preference(py: Python<'_>, backend: &str) -> PyResult<BackendPreference> {
     match backend.to_ascii_lowercase().as_str() {
         "auto" => Ok(BackendPreference::Auto),
         "cpu" => Ok(BackendPreference::Cpu),
@@ -337,49 +445,8 @@ impl NativeSimulation {
     ) -> PyResult<Self> {
         let system = system.inner.clone();
         let backend = backend_preference(py, backend)?;
-        let threads = match threads {
-            Some(0) => return Err(errors::invalid_option(py, "threads must be positive")),
-            Some(threads) => threads,
-            None => std::thread::available_parallelism().map_or(1, usize::from),
-        };
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .thread_name(|index| format!("glysys-{index}"))
-            .build()
-            .map_err(|error| errors::invalid_option(py, format!("thread pool: {error}")))?;
-        let (memory_policy, memory_budget_bytes) = match (gpu_memory, gpu_memory_mib) {
-            (_, Some(0)) => {
-                return Err(errors::invalid_option(
-                    py,
-                    "gpu_memory_mib must be positive",
-                ));
-            }
-            (_, Some(mib)) => (
-                MemoryPolicy::Explicit,
-                Some(mib.saturating_mul(1024 * 1024)),
-            ),
-            ("adaptive", None) => (MemoryPolicy::Adaptive, None),
-            ("low-memory" | "low_memory", None) => (MemoryPolicy::LowMemory, None),
-            (other, None) => {
-                return Err(errors::invalid_option(
-                    py,
-                    format!("unknown gpu_memory {other:?}; use 'adaptive' or 'low-memory'"),
-                ));
-            }
-        };
-        // The values `glysys-md` uses natively (its command-line defaults).
-        let options = ExecutionOptions {
-            backend,
-            memory_policy,
-            memory_budget_bytes,
-            cpu_thread_limit: Some(threads),
-            max_submission_steps: GPU_EXPLICIT_BATCH_STEPS,
-            implicit_gpu_lanes_per_target: 16,
-            implicit_gpu_packet_steps: 32,
-            explicit_gpu_tiled_nonbonded: false,
-            explicit_gpu_neighbor_skin_angstrom: 1.5,
-            ..ExecutionOptions::default()
-        };
+        let (threads, pool) = simulation_pool(py, threads)?;
+        let options = execution_options(py, backend, threads, gpu_memory, gpu_memory_mib)?;
         let selection = match frame_atoms {
             Some(indices) => {
                 if let Some(bad) = indices.iter().find(|&&i| i >= system.atom_count()) {
@@ -650,37 +717,7 @@ impl NativeSimulation {
         start: usize,
         stop: usize,
     ) -> PyResult<Bound<'py, PyDict>> {
-        let inner = self.lock(py)?;
-        let frames = &inner.frames;
-        let stop = stop.min(frames.len());
-        let start = start.min(stop);
-        let count = stop - start;
-        let atoms = frames.atoms;
-        let dict = PyDict::new(py);
-        let scalar = |values: &[f64]| values[start..stop].to_vec().into_pyarray(py);
-        dict.set_item("step", frames.step[start..stop].to_vec().into_pyarray(py))?;
-        dict.set_item("time_ps", scalar(&frames.time_ps))?;
-        dict.set_item("potential_energy", scalar(&frames.potential_energy))?;
-        dict.set_item("kinetic_energy", scalar(&frames.kinetic_energy))?;
-        dict.set_item("temperature", scalar(&frames.temperature))?;
-        dict.set_item("pressure", scalar(&frames.pressure))?;
-        dict.set_item("density", scalar(&frames.density))?;
-        dict.set_item("segment", frames.segment[start..stop].to_vec())?;
-        dict.set_item(
-            "box",
-            frames.box_angstrom[3 * start..3 * stop]
-                .to_vec()
-                .into_pyarray(py)
-                .reshape([count, 3])?,
-        )?;
-        dict.set_item(
-            "coordinates",
-            frames.coordinates[3 * atoms * start..3 * atoms * stop]
-                .to_vec()
-                .into_pyarray(py)
-                .reshape([count, atoms, 3])?,
-        )?;
-        Ok(dict)
+        self.lock(py)?.frames.to_dict(py, start, stop)
     }
 
     /// Version string of the integrator model (`run.json` `modelVersion`).
