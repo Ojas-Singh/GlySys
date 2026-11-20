@@ -399,6 +399,9 @@ impl StructureFixer {
                 }
             }
             self.complete_glycans(&mut work, &mut report);
+            // A completed atom can be the glycosidic atom a linked sugar
+            // carries as its own (leaving) anomeric atom.
+            remove_duplicated_atoms(&mut work, &mut report);
         }
         if !planned.is_empty() {
             self.build_missing_residues(&mut work, planned, &mut report);
@@ -980,6 +983,12 @@ impl StructureFixer {
                     atom.origin = Origin::Input;
                 }
             }
+            // A rebuilt atom within 2.0 A of a heavy atom of another residue
+            // is a clash, unless it is the glycosidic oxygen of a linked sugar
+            // (8Y00: a xylose without O4 whose glycosidic oxygen is deposited
+            // as the next xylose's O1): then it lies on that copy, which goes
+            // as any atom deposited twice (below), and bonds the sugar's
+            // anomeric carbon.
             let clash = completion.added.iter().find_map(|name| {
                 let atom = work.residues[index].atom(name)?;
                 work.residues
@@ -989,19 +998,41 @@ impl StructureFixer {
                         *other != index
                             && !matches!(residue.kind, ResidueKind::Water | ResidueKind::Ion)
                     })
-                    .flat_map(|(_, residue)| residue.atoms.iter().map(move |a| (residue, a)))
-                    .filter(|(_, other)| {
-                        !other.is_hydrogen() && !chemistry::is_metal_element(&other.element)
-                    })
-                    .map(|(residue, other)| {
-                        (
-                            geometry::distance(atom.position, other.position),
-                            format!("{} {}", residue.label(), other.name),
-                        )
-                    })
-                    .find(|(distance, _)| *distance < CLASH)
-                    .map(|(distance, other)| {
-                        format!("{name} would lie {distance:.2} A from {other}")
+                    .find_map(|(_, residue)| {
+                        // The rebuilt atom lies on the copy of the glycosidic
+                        // oxygen a linked sugar carries: that sugar's atoms
+                        // are its bonded neighbours, not clashes.
+                        let linked = residue.kind == ResidueKind::Glycan
+                            && atom.element == "O"
+                            && work::anomeric_carbon(residue, &self.carbohydrates)
+                                .and_then(|carbon| residue.atom(&carbon))
+                                .is_some_and(|carbon| {
+                                    residue.atoms.iter().any(|oxygen| {
+                                        oxygen.element == "O"
+                                            && geometry::distance(oxygen.position, carbon.position)
+                                                < 1.7
+                                            && geometry::distance(oxygen.position, atom.position)
+                                                < crate::carbohydrate::COINCIDENT
+                                    })
+                                });
+                        if linked {
+                            return None;
+                        }
+                        residue
+                            .atoms
+                            .iter()
+                            .filter(|other| {
+                                !other.is_hydrogen() && !chemistry::is_metal_element(&other.element)
+                            })
+                            .map(|other| (other, geometry::distance(atom.position, other.position)))
+                            .find(|&(_, distance)| distance < CLASH)
+                            .map(|(other, distance)| {
+                                format!(
+                                    "{name} would lie {distance:.2} A from {} {}",
+                                    residue.label(),
+                                    other.name
+                                )
+                            })
                     })
             });
             if let Some(clash) = clash {

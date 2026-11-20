@@ -1011,3 +1011,23 @@ fn every_atom_has_the_mass_of_its_element() {
     assert!(solvated.report().waters > 0);
     check("solvated dipeptide", &solvated);
 }
+
+/// The completion guard lets the glycosidic oxygen of a linked sugar through.
+/// 8Y00's xylose A203 is deposited without O4, and the xylose E1 linked there
+/// carries the glycosidic oxygen as its own O1 (0.66 A from where O4
+/// belongs).  The rebuilt O4 lies on that copy and 1.3-1.9 A from E1's C1 and
+/// O5, its bonded neighbours, not a clash; E1's copy goes as an atom
+/// deposited twice and the pair is Xyl-beta-1,4-Xyl.
+#[test]
+fn a_rebuilt_glycosidic_oxygen_on_a_linked_sugar_is_kept() {
+    let prepared = builder(ccd(&["XYP"]), true)
+        .prepare_pdb_str(include_str!(
+            "fixtures/prepare/8y00_xylose_oxygen_on_linked_sugar.pdb"
+        ))
+        .unwrap();
+    assert_eq!(glycam_readings(&prepared), ["0XB", "4XB + ROH"]);
+    assert!(has_bond_between(&prepared, "A/4XB203/O4", "E/0XB1/C1"));
+    assert!(prepared.report().solute_charge.abs() < 1.0e-6);
+    assert!(prepared.report().warnings.iter().any(|w| matches!(w,
+        BuildWarning::DuplicateAtomRemoved(m) if m.contains("E/XYP/1 O1"))));
+}
