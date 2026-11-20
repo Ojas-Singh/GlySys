@@ -111,6 +111,12 @@ pub fn standard_atomic_weight(atomic_number: u8) -> Option<f64> {
     ELEMENTS.get(index).map(|&(_, weight)| weight)
 }
 
+/// The symbol of an element, by atomic number.
+pub(crate) fn symbol(atomic_number: u8) -> Option<&'static str> {
+    let index = usize::from(atomic_number).checked_sub(1)?;
+    ELEMENTS.get(index).map(|&(symbol, _)| symbol)
+}
+
 /// The atomic number of an element symbol (case-insensitive; D is hydrogen).
 pub(crate) fn atomic_number(symbol: &str) -> Option<u8> {
     let symbol = symbol.trim();
@@ -149,5 +155,7 @@ mod tests {
         assert_eq!(standard_atomic_weight(97), None);
         assert_eq!(atomic_number("br"), Some(35));
         assert_eq!(atomic_number("D"), Some(1));
+        assert_eq!(symbol(35), Some("Br"));
+        assert_eq!(symbol(0), None);
     }
 }

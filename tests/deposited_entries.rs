@@ -969,6 +969,14 @@ fn every_atom_has_the_mass_of_its_element() {
         (mass("I1"), mass("BR1"), mass("FB1")),
         (126.90, 79.904, 18.998)
     );
+    // system.pdb names the element (bromine was written X).
+    let elements = halogens
+        .pdb_string()
+        .lines()
+        .filter(|line| line.starts_with("HETATM"))
+        .map(|line| line[76..78].trim().to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(&elements[4..8], ["I", "C", "Br", "Br"]);
 
     let directory = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/prepare");
     let names = std::fs::read_dir(format!("{directory}/ccd"))
