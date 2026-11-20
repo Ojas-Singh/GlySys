@@ -751,6 +751,31 @@ fn impropers_follow_tleap() {
     for ((_, force), (_, expected)) in ours.iter().zip(&reference) {
         assert!((force - expected).abs() < 1.0e-6);
     }
+    // tleap keeps each improper line it uses in sorted form and gives that
+    // order to every later use: a chitotetraose built by tleap (sequence
+    // { ROH 4YB 4YB 4YB 0YB }) has its first GlcNAc N2 improper as
+    // C2N-H2N-N2-C2 (the line "C -H -Ng-Cg") and the later ones as
+    // C2N-C2-N2-H2N.
+    let glycan = SystemBuilder::new(BuildOptions {
+        add_water: false,
+        add_ions: false,
+        ..BuildOptions::default()
+    })
+    .unwrap()
+    .prepare_pdb_str(include_str!("fixtures/prepare/chitotetraose_tleap.pdb"))
+    .unwrap();
+    let mut ours = glycan
+        .dihedrals()
+        .iter()
+        .filter(|dihedral| dihedral.is_improper())
+        .map(|dihedral| dihedral.atoms())
+        .collect::<Vec<_>>();
+    ours.sort();
+    let reference = tleap_impropers(include_str!("fixtures/prepare/chitotetraose_tleap.prmtop"))
+        .into_iter()
+        .map(|(atoms, _)| atoms)
+        .collect::<Vec<_>>();
+    assert_eq!(ours, reference);
     // One improper per N-sulfated glucosamine N2.
     let gag = SystemBuilder::new(BuildOptions {
         add_water: false,

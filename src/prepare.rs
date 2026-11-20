@@ -3199,7 +3199,12 @@ fn enumerate_parameters(
     dihedrals.extend(explicit.impropers.iter().copied());
     // Impropers as tleap assigns them: for every centre and every three of
     // its neighbours (ascending index), one parameter line, and the atom
-    // order tleap writes (the energy of an improper depends on it).
+    // order tleap writes (the energy of an improper depends on it).  tleap
+    // keeps every line it uses in the unit's own parameter set in sorted
+    // form and finds later centres there first (unitio.c caches the term with
+    // iParmSetAddImproperTerm(uUnit->psParameters, ...)): the first use of a
+    // line gets the line's order, every later use the sorted form's.
+    let mut used_lines = HashSet::new();
     for center in 0..atoms.len() {
         if adjacency[center].len() < 3 || explicit.contains(center) {
             continue;
@@ -3212,17 +3217,28 @@ fn enumerate_parameters(
                         adjacency[center][second],
                         adjacency[center][third],
                     ];
-                    let Some((parameter, order, wildcard)) = parameters.amber_improper(
-                        &atoms[center].atom_type,
-                        peripheral.map(|atom| atoms[atom].atom_type.as_str()),
-                    ) else {
+                    let types = peripheral.map(|atom| atoms[atom].atom_type.as_str());
+                    let Some(found) = parameters.amber_improper(&atoms[center].atom_type, types)
+                    else {
                         continue;
+                    };
+                    let (order, line) = if used_lines.insert(found.line.clone()) {
+                        (
+                            found.order,
+                            [&found.line[0], &found.line[1], &found.line[3]].map(|v| v.clone()),
+                        )
+                    } else {
+                        parameters.amber_improper_again(&found, types)
                     };
                     let described = order.map(|slot| {
                         let atom = peripheral[slot];
-                        (atom, atoms[atom].atom_type.as_str(), atoms[atom].element)
+                        (atom, atoms[atom].atom_type.as_str())
                     });
-                    let [a1, a2, a4] = crate::forcefield::amber_improper_order(described, wildcard);
+                    let [a1, a2, a4] = crate::forcefield::amber_improper_order(
+                        described,
+                        line.each_ref().map(|value| value.as_str()),
+                    );
+                    let parameter = found.parameter;
                     dihedrals.push(Dihedral {
                         atoms: [a1, a2, center, a4],
                         force: parameter.force,

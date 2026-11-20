@@ -31,7 +31,11 @@ pub(crate) struct ParameterSet {
     angles: HashMap<[String; 3], AngleParameter>,
     dihedrals: Vec<([String; 4], TorsionParameter)>,
     pending_dihedral: Option<([String; 4], f64, f64)>,
-    impropers: Vec<([String; 4], TorsionParameter)>,
+    /// Improper lines in reading order, each with the number of the file it
+    /// was read from (a line read again replaces the earlier copy in place).
+    impropers: Vec<([String; 4], TorsionParameter, usize)>,
+    /// Files read so far.
+    files: usize,
     nonbonded: HashMap<String, (f64, f64)>,
     nonbonded_aliases: HashMap<String, String>,
 }
@@ -171,20 +175,14 @@ impl ParameterSet {
     }
 
     /// The improper torsion of a centre of type `center` bonded to atoms of
-    /// types `outer` (in ascending atom index), as tleap assigns it: one
-    /// parameter line, a specific one (no wildcard) over any with wildcards,
-    /// the last specific one read, else the first matching wildcard line (a
-    /// line read again replaces the earlier copy).  Returns the parameter and
-    /// which of `outer` go to positions 1, 2 and 4 of the parameter line, and
-    /// whether it has wildcards.  The atom order is then settled by
-    /// [`amber_improper_order`].  (The rule is OpenMM's `ordering="amber"`,
-    /// which reproduces tleap.)
-    pub(crate) fn amber_improper(
-        &self,
-        center: &str,
-        outer: [&str; 3],
-    ) -> Option<(TorsionParameter, [usize; 3], bool)> {
-        let mut found: Option<(TorsionParameter, [usize; 3], bool)> = None;
+    /// types `outer` (in ascending atom index), as tleap assigns it (LEaP
+    /// parmSet.c `zbParmSetBuildImproperTorsion`, `zbParmSetAddToImproper`):
+    /// one parameter line, the one with the fewest wildcards; among equally
+    /// specific lines the first found, searching the files from the last read
+    /// and each file in order.  Returns the line and which of `outer` go to
+    /// its positions 1, 2 and 4; the atom order is then settled by
+    /// [`amber_improper_order`].
+    pub(crate) fn amber_improper(&self, center: &str, outer: [&str; 3]) -> Option<AmberImproper> {
         const PERMUTATIONS: [[usize; 3]; 6] = [
             [0, 1, 2],
             [0, 2, 1],
@@ -193,27 +191,77 @@ impl ParameterSet {
             [2, 0, 1],
             [2, 1, 0],
         ];
-        for (pattern, parameter) in &self.impropers {
-            let wildcard = pattern.iter().any(|value| value == "X");
-            if found.is_some() && wildcard {
+        let fits = |expected: &str, actual: &str| expected == "X" || expected == actual;
+        let mut best: Option<((usize, std::cmp::Reverse<usize>, usize), AmberImproper)> = None;
+        for (position, (pattern, parameter, file)) in self.impropers.iter().enumerate() {
+            if !fits(&pattern[2], center) || pattern[2] == "X" {
                 continue;
             }
-            let fits = |expected: &str, actual: &str| expected == "X" || expected == actual;
-            if !fits(&pattern[2], center) {
-                continue;
-            }
-            if let Some(order) = PERMUTATIONS.iter().find(|order| {
+            let Some(order) = PERMUTATIONS.iter().find(|order| {
                 fits(&pattern[0], outer[order[0]])
                     && fits(&pattern[1], outer[order[1]])
                     && fits(&pattern[3], outer[order[2]])
-            }) {
-                found = Some((*parameter, *order, wildcard));
+            }) else {
+                continue;
+            };
+            let generality = pattern.iter().filter(|value| *value == "X").count();
+            let rank = (generality, std::cmp::Reverse(*file), position);
+            if best.as_ref().is_none_or(|(known, _)| rank < *known) {
+                best = Some((
+                    rank,
+                    AmberImproper {
+                        parameter: *parameter,
+                        order: *order,
+                        line: pattern.clone(),
+                    },
+                ));
             }
         }
-        found
+        best.map(|(_, found)| found)
+    }
+
+    /// The same improper as tleap writes it for a parameter line already
+    /// used in this system: tleap keeps each line it uses in the unit's own
+    /// parameter set in its sorted form (outer types in ASCII order,
+    /// wildcards first) and finds later centres there, so they take that
+    /// order (wildcard and same-type atoms by index).
+    pub(crate) fn amber_improper_again(
+        &self,
+        found: &AmberImproper,
+        outer: [&str; 3],
+    ) -> ([usize; 3], [String; 3]) {
+        let key = |value: &String| {
+            if value == "X" {
+                " ".to_string()
+            } else {
+                value.clone()
+            }
+        };
+        let mut sorted = [&found.line[0], &found.line[1], &found.line[3]];
+        sorted.sort_by_key(|value| key(value));
+        let fits = |expected: &str, actual: &str| expected == "X" || expected == actual;
+        const PERMUTATIONS: [[usize; 3]; 6] = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        let order = PERMUTATIONS
+            .iter()
+            .find(|order| {
+                fits(sorted[0], outer[order[0]])
+                    && fits(sorted[1], outer[order[1]])
+                    && fits(sorted[2], outer[order[2]])
+            })
+            .copied()
+            .unwrap_or(found.order);
+        (order, sorted.map(|value| value.clone()))
     }
 
     fn parse_legacy(&mut self, contents: &str) -> Result<()> {
+        self.files += 1;
         let blocks = split_blocks(contents);
         if blocks.len() < 5 {
             return Err(BuildError::ForceField(
@@ -249,6 +297,7 @@ impl ParameterSet {
     }
 
     fn parse_frcmod(&mut self, contents: &str) -> Result<()> {
+        self.files += 1;
         let mut section = Section::None;
         for line in contents.lines().skip(1) {
             // tleap recognizes frcmod sections by their first four letters
@@ -385,12 +434,13 @@ impl ParameterSet {
                                 phase_degrees: values[1],
                                 periodicity: values[2].abs().round() as i32,
                             },
+                            self.files,
                         );
                         // A line read again replaces the earlier copy in place.
                         match self
                             .impropers
                             .iter()
-                            .position(|(pattern, _)| pattern[..] == types[..4])
+                            .position(|(pattern, _, _)| pattern[..] == types[..4])
                         {
                             Some(index) => self.impropers[index] = entry,
                             None => self.impropers.push(entry),
@@ -485,27 +535,44 @@ fn canonical_pair(first: &str, second: &str) -> [String; 2] {
     }
 }
 
-/// tleap's atom order for an improper whose parameter line puts atoms
-/// `[a1, a2, a4]` (indices, with their types and elements) at positions 1, 2
-/// and 4 around the centre: atoms the line cannot tell apart are put in
-/// ascending index (same type for a line without wildcards; same element,
-/// and the two first positions always, for a line with wildcards).  Returns
-/// the order for positions 1, 2 and 4.
-pub(crate) fn amber_improper_order(atoms: [(usize, &str, u8); 3], wildcard: bool) -> [usize; 3] {
-    let [mut a2, mut a3, mut a4] = atoms;
-    let same = |x: &(usize, &str, u8), y: &(usize, &str, u8)| {
-        if wildcard { x.2 == y.2 } else { x.1 == y.1 }
-    };
-    if same(&a2, &a4) && a2.0 > a4.0 {
-        std::mem::swap(&mut a2, &mut a4);
+/// An improper parameter line matched to a centre (see
+/// [`ParameterSet::amber_improper`]).
+pub(crate) struct AmberImproper {
+    pub parameter: TorsionParameter,
+    /// Which outer atom goes to positions 1, 2 and 4 of the line.
+    pub order: [usize; 3],
+    pub line: [String; 4],
+}
+
+/// tleap's atom order for an improper whose parameter line (outer types
+/// `line`, positions 1, 2 and 4) holds `atoms` (index, atom type) in those
+/// positions: as LEaP's `ParmSetImproperOrderAtoms` finishes, the atoms in
+/// wildcard positions are sorted by index, then atoms of equal type.  Returns
+/// the atoms for positions 1, 2 and 4.
+pub(crate) fn amber_improper_order(atoms: [(usize, &str); 3], line: [&str; 3]) -> [usize; 3] {
+    let mut atoms = atoms;
+    for i in 0..3 {
+        if line[i] != "X" {
+            continue;
+        }
+        let best = (i + 1..3)
+            .filter(|&j| line[j] == "X")
+            .min_by_key(|&j| atoms[j].0)
+            .filter(|&j| atoms[j].0 < atoms[i].0);
+        if let Some(j) = best {
+            atoms.swap(i, j);
+        }
     }
-    if same(&a3, &a4) && a3.0 > a4.0 {
-        std::mem::swap(&mut a3, &mut a4);
+    for i in 0..3 {
+        let best = (i + 1..3)
+            .filter(|&j| atoms[j].1 == atoms[i].1)
+            .min_by_key(|&j| atoms[j].0)
+            .filter(|&j| atoms[j].0 < atoms[i].0);
+        if let Some(j) = best {
+            atoms.swap(i, j);
+        }
     }
-    if (wildcard || same(&a2, &a3)) && a2.0 > a3.0 {
-        std::mem::swap(&mut a2, &mut a3);
-    }
-    [a2.0, a3.0, a4.0]
+    atoms.map(|(index, _)| index)
 }
 
 fn best_torsions(
