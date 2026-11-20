@@ -3204,8 +3204,12 @@ fn enumerate_parameters(
     // form and finds later centres there first (unitio.c caches the term with
     // iParmSetAddImproperTerm(uUnit->psParameters, ...)): the first use of a
     // line gets the line's order, every later use the sorted form's.
+    // tleap meets the centres residue by residue, the atoms of a residue
+    // from its last to its first (in 3BC, N4 before N2).
+    let mut visit = (0..atoms.len()).collect::<Vec<_>>();
+    visit.sort_by_key(|&atom| (atoms[atom].residue, std::cmp::Reverse(atom)));
     let mut used_lines = HashSet::new();
-    for center in 0..atoms.len() {
+    for center in visit {
         if adjacency[center].len() < 3 || explicit.contains(center) {
             continue;
         }
