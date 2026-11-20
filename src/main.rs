@@ -36,6 +36,21 @@ enum MissingResiduesArg {
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
+enum ProteinFfArg {
+    Ff14sb,
+    Ff19sb,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum WaterArg {
+    Tip3p,
+    Opc,
+    Opc3,
+    Spce,
+    Tip4pew,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
 enum NamingArg {
     Pdb,
     Amber,
@@ -153,6 +168,16 @@ struct PrepareArgs {
     /// Repartition the water hydrogens too (as GROMACS' mass-repartition-factor).
     #[arg(long, requires = "hmr")]
     hmr_water: bool,
+    /// Protein force field: ff14sb (default) or ff19sb, with its
+    /// residue-specific CMAP terms (the authors recommend OPC water). An ff19SB
+    /// system is written for OpenMM, Amber and GROMACS; glysys-md refuses it.
+    #[arg(long = "protein-ff", value_enum)]
+    protein_ff: Option<ProteinFfArg>,
+    /// Water model, with the ion parameters AmberTools loads for it: tip3p
+    /// (default), opc, opc3, spce, tip4pew. Four-site models (opc, tip4pew)
+    /// carry a massless extra point; glysys-md refuses them.
+    #[arg(long, value_enum)]
+    water: Option<WaterArg>,
     #[command(flatten)]
     components: ComponentArgs,
 }
@@ -312,6 +337,21 @@ fn options(input: &InputArgs, prepare: Option<&PrepareArgs>) -> anyhow::Result<B
         }
         if prepare.hmr_water {
             options.mass_repartition_water = true;
+        }
+        if let Some(protein) = prepare.protein_ff {
+            options.protein_force_field = match protein {
+                ProteinFfArg::Ff14sb => glysys::ProteinForceField::Ff14sb,
+                ProteinFfArg::Ff19sb => glysys::ProteinForceField::Ff19sb,
+            };
+        }
+        if let Some(water) = prepare.water {
+            options.water_model = match water {
+                WaterArg::Tip3p => glysys::WaterModel::Tip3p,
+                WaterArg::Opc => glysys::WaterModel::Opc,
+                WaterArg::Opc3 => glysys::WaterModel::Opc3,
+                WaterArg::Spce => glysys::WaterModel::Spce,
+                WaterArg::Tip4pew => glysys::WaterModel::Tip4pew,
+            };
         }
         if let Some(salt) = prepare.salt {
             options.salt_molar = salt;

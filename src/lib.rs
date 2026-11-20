@@ -5,6 +5,7 @@
 
 mod amber_data;
 mod carbohydrate;
+mod cmap;
 mod ecc;
 mod error;
 mod fix;
@@ -30,8 +31,14 @@ pub use fix::{
     ReplacedResidue, ResidueAtoms, ResidueCounts, ResidueKind, StructureFixer,
 };
 pub use hmr::{DEFAULT_MASS_REPARTITION_FACTOR, HYDROGEN_MASS_AMU, MassRepartitionReport};
-pub use model::{Angle, Atom, Bond, Dihedral, ParameterizedSystem, PreparedSystem, Residue, Vec3};
-pub use options::{BuildOptions, Counterion, ForceFieldProfile, ProtonationOverrides};
+pub use model::{
+    Angle, Atom, Bond, Cmap, CmapGrid, Dihedral, ParameterizedSystem, PreparedSystem, Residue,
+    Vec3, VirtualSite,
+};
+pub use options::{
+    BuildOptions, Counterion, ForceFieldProfile, ProteinForceField, ProtonationOverrides,
+    WaterModel,
+};
 pub use prepare::SystemBuilder;
 pub use report::{BoxContact, BuildReport, GlycanReport, ResidueRef};
 pub use smirnoff::{

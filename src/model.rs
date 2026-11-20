@@ -67,7 +67,39 @@ pub struct Dihedral {
     pub(crate) scnb: f64,
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+/// A CMAP correction (ff19SB): the energy of the backbone torsions phi
+/// (atoms 0-3: C of the previous residue, N, CA, C) and psi (atoms 1-4, with
+/// N of the next residue) read from grid `grid` of [`System::cmap_grids`].
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Cmap {
+    pub(crate) atoms: [usize; 5],
+    pub(crate) grid: usize,
+}
+
+/// A CMAP grid as the Amber parameter files and topology give it: energies in
+/// kcal/mol at `resolution` x `resolution` points, phi and psi from -180
+/// degrees in steps of 360 / `resolution`, in the files' order (phi is the
+/// slower index: `values[resolution * i + j]` is at phi_i, psi_j).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CmapGrid {
+    pub(crate) title: String,
+    pub(crate) resolution: usize,
+    pub(crate) values: Vec<f64>,
+}
+
+/// A massless site placed from three atoms, as the extra point of a
+/// four-site water (OPC, TIP4P-Ew): `weights[0] x0 + weights[1] x1 +
+/// weights[2] x2` (OpenMM's `ThreeParticleAverageSite`, GROMACS'
+/// `virtual_sites3` function 1). The site carries charge only; the force on
+/// it acts on the three atoms in proportion to the weights.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct VirtualSite {
+    pub(crate) site: usize,
+    pub(crate) atoms: [usize; 3],
+    pub(crate) weights: [f64; 3],
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct System {
     pub atoms: Vec<Atom>,
     pub residues: Vec<Residue>,
@@ -85,6 +117,45 @@ pub(crate) struct System {
     pub calcium_count: usize,
     #[serde(default)]
     pub magnesium_count: usize,
+    /// CMAP corrections (ff19SB) and the grids they read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cmaps: Vec<Cmap>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cmap_grids: Vec<CmapGrid>,
+    /// Massless extra points of four-site water.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub virtual_sites: Vec<VirtualSite>,
+}
+
+/// The derived layout, with the CMAP and virtual-site fields shown only when
+/// they hold something: the dynamics checkpoints hash this text (see
+/// `BuildOptions`), so a system without them prints as it always has.
+impl std::fmt::Debug for System {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut out = f.debug_struct("System");
+        out.field("atoms", &self.atoms)
+            .field("residues", &self.residues)
+            .field("bonds", &self.bonds)
+            .field("angles", &self.angles)
+            .field("dihedrals", &self.dihedrals)
+            .field("exclusions", &self.exclusions)
+            .field("box_angstrom", &self.box_angstrom)
+            .field("component_count", &self.component_count)
+            .field("solute_atom_count", &self.solute_atom_count)
+            .field("water_residue_count", &self.water_residue_count)
+            .field("sodium_count", &self.sodium_count)
+            .field("chloride_count", &self.chloride_count)
+            .field("calcium_count", &self.calcium_count)
+            .field("magnesium_count", &self.magnesium_count);
+        if !self.cmaps.is_empty() || !self.cmap_grids.is_empty() {
+            out.field("cmaps", &self.cmaps)
+                .field("cmap_grids", &self.cmap_grids);
+        }
+        if !self.virtual_sites.is_empty() {
+            out.field("virtual_sites", &self.virtual_sites);
+        }
+        out.finish()
+    }
 }
 
 impl System {
@@ -184,6 +255,60 @@ impl ParameterizedSystem {
         &self.system.exclusions
     }
 
+    /// CMAP corrections (ff19SB backbone), empty for ff14SB.
+    pub fn cmaps(&self) -> &[Cmap] {
+        &self.system.cmaps
+    }
+
+    /// The grids [`Self::cmaps`] read.
+    pub fn cmap_grids(&self) -> &[CmapGrid] {
+        &self.system.cmap_grids
+    }
+
+    /// Massless extra points (four-site water), empty otherwise.
+    pub fn virtual_sites(&self) -> &[VirtualSite] {
+        &self.system.virtual_sites
+    }
+
+    /// Why GlySys' own dynamics engine cannot run this system, if it cannot:
+    /// it holds CMAP terms (ff19SB), virtual sites (four-site water) or water
+    /// of another model than TIP3P (built as tleap writes it, with an H-H
+    /// bond and no H-O-H angle), which the files for OpenMM, Amber and GROMACS
+    /// carry and the native integrators do not.
+    pub fn export_only_reason(&self) -> Option<String> {
+        let mut terms = Vec::new();
+        if !self.system.cmaps.is_empty() {
+            terms.push(format!("{} CMAP terms", self.system.cmaps.len()));
+        }
+        if !self.system.virtual_sites.is_empty() {
+            terms.push(format!(
+                "{} virtual sites (four-site water)",
+                self.system.virtual_sites.len()
+            ));
+        }
+        let model_waters =
+            self.system
+                .residues
+                .iter()
+                .filter(|residue| {
+                    residue.name == "WAT"
+                        && residue.atom_count == 3
+                        && self.system.bonds.iter().any(|bond| {
+                            bond.atoms == [residue.first_atom + 1, residue.first_atom + 2]
+                        })
+                })
+                .count();
+        if model_waters > 0 {
+            terms.push(format!("{model_waters} waters of a model other than TIP3P"));
+        }
+        (!terms.is_empty()).then(|| {
+            format!(
+                "this system holds {}, which GlySys' dynamics engine does not integrate: it was prepared for export; run it in OpenMM, Amber or GROMACS",
+                terms.join(" and ")
+            )
+        })
+    }
+
     pub fn box_angstrom(&self) -> [f64; 3] {
         self.system.box_angstrom
     }
@@ -239,6 +364,19 @@ impl ParameterizedSystem {
             chloride_count: 0,
             calcium_count: 0,
             magnesium_count: 0,
+            cmaps: system
+                .cmaps
+                .iter()
+                .filter(|cmap| within(&cmap.atoms))
+                .copied()
+                .collect(),
+            cmap_grids: system.cmap_grids.clone(),
+            virtual_sites: system
+                .virtual_sites
+                .iter()
+                .filter(|site| site.site < n && within(&site.atoms))
+                .copied()
+                .collect(),
         };
         let mut report = self.report.clone();
         report.options.add_water = false;
@@ -327,6 +465,30 @@ impl ParameterizedSystem {
         Ok(())
     }
 
+    /// Title line of the Amber coordinate file.
+    pub(crate) fn amber_title(&self) -> String {
+        let options = &self.report.options;
+        format!(
+            "GlySysBuilder Amber {} GLYCAM06j-1 {}",
+            options.protein_force_field.label(),
+            options.water_model.label()
+        )
+    }
+
+    /// The `[ system ]` name of the GROMACS topology.
+    pub(crate) fn gromacs_title(&self) -> String {
+        let options = &self.report.options;
+        let water = if options.water_model == crate::WaterModel::Tip3p {
+            String::new()
+        } else {
+            format!("/{}", options.water_model.label())
+        };
+        format!(
+            "GlySysBuilder solvated Amber {}/GLYCAM06j-1{water} system",
+            options.protein_force_field.label()
+        )
+    }
+
     /// Write the Amber, GROMACS, and manifest bundle atomically per file.
     pub fn write_bundle(&self, directory: impl AsRef<Path>) -> Result<()> {
         let directory = directory.as_ref();
@@ -356,11 +518,11 @@ impl ParameterizedSystem {
             ),
             (
                 "system.inpcrd",
-                crate::writers::amber::write_inpcrd(&self.system),
+                crate::writers::amber::write_inpcrd(&self.system, &self.amber_title()),
             ),
             (
                 "system.top",
-                crate::writers::gromacs::write_topology(&self.system),
+                crate::writers::gromacs::write_topology(&self.system, &self.gromacs_title()),
             ),
             (
                 "system.gro",
@@ -401,11 +563,11 @@ impl ParameterizedSystem {
             ),
             (
                 "system.inpcrd".to_string(),
-                crate::writers::amber::write_inpcrd(&self.system),
+                crate::writers::amber::write_inpcrd(&self.system, &self.amber_title()),
             ),
             (
                 "system.top".to_string(),
-                crate::writers::gromacs::write_topology(&self.system),
+                crate::writers::gromacs::write_topology(&self.system, &self.gromacs_title()),
             ),
             (
                 "system.gro".to_string(),
@@ -547,6 +709,59 @@ impl Angle {
 
     pub fn radians(&self) -> f64 {
         self.radians
+    }
+}
+
+impl Cmap {
+    pub fn atoms(&self) -> [usize; 5] {
+        self.atoms
+    }
+
+    /// Index into [`ParameterizedSystem::cmap_grids`].
+    pub fn grid(&self) -> usize {
+        self.grid
+    }
+}
+
+impl CmapGrid {
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+
+    pub fn resolution(&self) -> usize {
+        self.resolution
+    }
+
+    /// Energies in kcal/mol; `values[resolution * i + j]` is at
+    /// phi = -180 + i * 360 / resolution, psi = -180 + j * 360 / resolution
+    /// degrees.
+    pub fn values(&self) -> &[f64] {
+        &self.values
+    }
+}
+
+impl VirtualSite {
+    pub fn site(&self) -> usize {
+        self.site
+    }
+
+    pub fn atoms(&self) -> [usize; 3] {
+        self.atoms
+    }
+
+    pub fn weights(&self) -> [f64; 3] {
+        self.weights
+    }
+
+    /// The site's position from its three atoms.
+    pub fn position(&self, coordinates: &[Vec3]) -> Vec3 {
+        let [a, b, c] = self.atoms.map(|atom| coordinates[atom]);
+        let [wa, wb, wc] = self.weights;
+        Vec3 {
+            x: wa * a.x + wb * b.x + wc * c.x,
+            y: wa * a.y + wb * b.y + wc * c.y,
+            z: wa * a.z + wb * b.z + wc * c.z,
+        }
     }
 }
 

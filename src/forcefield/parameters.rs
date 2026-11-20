@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use crate::amber_data;
-use crate::{BuildError, Result};
+use crate::{BuildError, ProteinForceField, Result, WaterModel};
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct BondParameter {
@@ -24,6 +24,17 @@ pub(crate) struct TorsionParameter {
     pub scnb: f64,
 }
 
+/// A residue-specific CMAP grid (`frcmod.ff19SB`): the energy, in kcal/mol,
+/// on a `resolution` x `resolution` grid of (phi, psi) from -180 degrees in
+/// steps of 360 / `resolution`, in the order of the parameter file.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct CmapParameter {
+    pub title: String,
+    pub residues: Vec<String>,
+    pub resolution: usize,
+    pub values: Vec<f64>,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct ParameterSet {
     masses: HashMap<String, f64>,
@@ -34,6 +45,8 @@ pub(crate) struct ParameterSet {
     impropers: Vec<([String; 4], TorsionParameter)>,
     nonbonded: HashMap<String, (f64, f64)>,
     nonbonded_aliases: HashMap<String, String>,
+    /// CMAP grids in the order the parameter files define them.
+    cmaps: Vec<CmapParameter>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -45,21 +58,88 @@ enum Section {
     Dihedral,
     Improper,
     Nonbond,
+    Cmap,
+}
+
+/// The parameter files of one system, in the order tleap loads them: the
+/// protein leaprc, `leaprc.DNA.OL15` and `leaprc.RNA.OL3`, `leaprc.GLYCAM_06j-1`
+/// and the water leaprc. With ff19SB the nucleic-acid and GLYCAM files are
+/// loaded only for a system that holds such residues, as a tleap user sources
+/// them only then: loaded after ff19SB they redefine parameters ff19SB changed
+/// (`parm10.dat` and `GLYCAM_06j.dat` give the S, SH and HS Lennard-Jones
+/// parameters of parm10). With ff14SB every file is always loaded; none of
+/// them changes a parameter ff14SB uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct Stack {
+    pub protein: ProteinForceField,
+    pub water: WaterModel,
+    pub nucleic: bool,
+    pub glycam: bool,
 }
 
 impl ParameterSet {
+    /// ff14SB, OL15/OL3, GLYCAM06j-1, TIP3P and its ions.
     pub(crate) fn load() -> Result<Self> {
+        Self::load_stack(Stack {
+            protein: ProteinForceField::Ff14sb,
+            water: WaterModel::Tip3p,
+            nucleic: true,
+            glycam: true,
+        })
+    }
+
+    pub(crate) fn load_stack(stack: Stack) -> Result<Self> {
         let mut parameters = Self::default();
-        parameters.parse_legacy(amber_data::PARM10)?;
-        // OL15 only defines DNA-specific atom types (C1, C2, C7, CJ); RNA
-        // OL3 is parm10 itself.  ff14SB is applied afterwards as in tleap.
-        parameters.parse_frcmod(amber_data::DNA_OL15_FRCMOD)?;
-        parameters.parse_frcmod(amber_data::FF14SB)?;
-        parameters.parse_legacy(amber_data::GLYCAM)?;
-        parameters.parse_frcmod(amber_data::TIP3P)?;
-        parameters.parse_frcmod(amber_data::IONS_JC)?;
-        // Li/Merz 12-6 compromise (CM) set for divalent ions in TIP3P.
-        parameters.parse_frcmod(amber_data::IONS_LM)?;
+        match stack.protein {
+            ProteinForceField::Ff14sb => {
+                parameters.parse_legacy(amber_data::PARM10)?;
+                // OL15 only defines DNA-specific atom types (C1, C2, C7, CJ); RNA
+                // OL3 is parm10 itself.  ff14SB is applied afterwards as in tleap.
+                parameters.parse_frcmod(amber_data::DNA_OL15_FRCMOD)?;
+                parameters.parse_frcmod(amber_data::FF14SB)?;
+                parameters.parse_legacy(amber_data::GLYCAM)?;
+            }
+            ProteinForceField::Ff19sb => {
+                parameters.parse_legacy(amber_data::PARM19)?;
+                parameters.parse_frcmod(amber_data::FF19SB)?;
+                if stack.nucleic {
+                    // leaprc.DNA.OL15 and leaprc.RNA.OL3 both load parm10.dat.
+                    parameters.parse_legacy(amber_data::PARM10)?;
+                    parameters.parse_frcmod(amber_data::DNA_OL15_FRCMOD)?;
+                }
+                if stack.glycam {
+                    parameters.parse_legacy(amber_data::GLYCAM)?;
+                }
+            }
+        }
+        match stack.water {
+            WaterModel::Tip3p => {
+                parameters.parse_frcmod(amber_data::TIP3P)?;
+                parameters.parse_frcmod(amber_data::IONS_JC)?;
+                // Li/Merz 12-6 compromise (CM) set for divalent ions in TIP3P.
+                parameters.parse_frcmod(amber_data::IONS_LM)?;
+            }
+            WaterModel::Opc => {
+                parameters.parse_frcmod(amber_data::OPC)?;
+                // Li/Merz 12-6 for OPC: HFE set for monovalent, CM set for
+                // multivalent ions.
+                parameters.parse_frcmod(amber_data::IONS_LM_OPC)?;
+            }
+            WaterModel::Opc3 => {
+                parameters.parse_frcmod(amber_data::OPC3)?;
+                parameters.parse_frcmod(amber_data::IONS_LM_OPC3)?;
+            }
+            WaterModel::Spce => {
+                parameters.parse_frcmod(amber_data::SPCE)?;
+                parameters.parse_frcmod(amber_data::IONS_JC_SPCE)?;
+                parameters.parse_frcmod(amber_data::IONS_LM_SPCE)?;
+            }
+            WaterModel::Tip4pew => {
+                parameters.parse_frcmod(amber_data::TIP4PEW)?;
+                parameters.parse_frcmod(amber_data::IONS_JC_TIP4PEW)?;
+                parameters.parse_frcmod(amber_data::IONS_LM_TIP4PEW)?;
+            }
+        }
         for _ in 0..4 {
             let aliases = parameters.nonbonded_aliases.clone();
             for (alias, source) in aliases {
@@ -174,6 +254,19 @@ impl ParameterSet {
         best_torsions(&self.impropers, types, true)
     }
 
+    /// Every CMAP grid, in the order the parameter files define them.
+    pub(crate) fn cmaps(&self) -> &[CmapParameter] {
+        &self.cmaps
+    }
+
+    /// The CMAP grid tleap gives a residue of this name (the last one whose
+    /// residue list holds it), as an index into [`Self::cmaps`].
+    pub(crate) fn cmap_for_residue(&self, residue: &str) -> Option<usize> {
+        self.cmaps
+            .iter()
+            .rposition(|cmap| cmap.residues.iter().any(|name| name == residue))
+    }
+
     fn parse_legacy(&mut self, contents: &str) -> Result<()> {
         let blocks = split_blocks(contents);
         if blocks.len() < 5 {
@@ -211,7 +304,12 @@ impl ParameterSet {
 
     fn parse_frcmod(&mut self, contents: &str) -> Result<()> {
         let mut section = Section::None;
-        for line in contents.lines().skip(1) {
+        let mut lines = contents.lines().skip(1);
+        while let Some(line) = lines.next() {
+            if section == Section::Cmap {
+                self.parse_cmap_line(line, &mut lines)?;
+                continue;
+            }
             // tleap recognizes frcmod sections by their first four letters
             // (NONBOND, IMPROPER, DIHEDRAL, ...).
             let trimmed = line.trim();
@@ -228,6 +326,8 @@ impl ParameterSet {
                 "DIHE" => Section::Dihedral,
                 "IMPR" => Section::Improper,
                 "NONB" => Section::Nonbond,
+                // CMAP is the last section of an frcmod file (frcmod.ff19SB).
+                "CMAP" => Section::Cmap,
                 _ => {
                     if !line.trim().is_empty() {
                         self.parse_lines(section, std::iter::once(line))?;
@@ -235,6 +335,89 @@ impl ParameterSet {
                     section
                 }
             };
+        }
+        Ok(())
+    }
+
+    /// One line of an frcmod CMAP section: `%FLAG CMAP_COUNT`, `CMAP_TITLE`
+    /// (title on the next line), `CMAP_RESLIST n` (residue names on the
+    /// following lines), `CMAP_RESOLUTION r` and `CMAP_PARAMETER` (r x r
+    /// values on the following lines).
+    fn parse_cmap_line<'a>(
+        &mut self,
+        line: &'a str,
+        lines: &mut impl Iterator<Item = &'a str>,
+    ) -> Result<()> {
+        let invalid = |what: &str| BuildError::ForceField(format!("invalid CMAP section: {what}"));
+        let fields = line.split_whitespace().collect::<Vec<_>>();
+        if fields.first() != Some(&"%FLAG") {
+            return if fields.is_empty() {
+                Ok(())
+            } else {
+                Err(invalid(line))
+            };
+        }
+        match fields.get(1).copied() {
+            Some("CMAP_COUNT") => self.cmaps.push(CmapParameter {
+                title: String::new(),
+                residues: Vec::new(),
+                resolution: 0,
+                values: Vec::new(),
+            }),
+            Some("CMAP_TITLE") => {
+                let title = lines.next().ok_or_else(|| invalid("no title"))?;
+                self.cmaps
+                    .last_mut()
+                    .ok_or_else(|| invalid("title before count"))?
+                    .title = title.trim().to_string();
+            }
+            Some("CMAP_RESLIST") => {
+                let count = fields
+                    .get(2)
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .ok_or_else(|| invalid(line))?;
+                let cmap = self
+                    .cmaps
+                    .last_mut()
+                    .ok_or_else(|| invalid("residues before count"))?;
+                while cmap.residues.len() < count {
+                    let names = lines.next().ok_or_else(|| invalid("short residue list"))?;
+                    cmap.residues
+                        .extend(names.split_whitespace().map(str::to_string));
+                }
+            }
+            Some("CMAP_RESOLUTION") => {
+                let resolution = fields
+                    .get(2)
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .filter(|value| *value > 0)
+                    .ok_or_else(|| invalid(line))?;
+                self.cmaps
+                    .last_mut()
+                    .ok_or_else(|| invalid("resolution before count"))?
+                    .resolution = resolution;
+            }
+            Some("CMAP_PARAMETER") => {
+                let cmap = self
+                    .cmaps
+                    .last_mut()
+                    .ok_or_else(|| invalid("grid before count"))?;
+                let size = cmap.resolution * cmap.resolution;
+                if size == 0 {
+                    return Err(invalid("grid before resolution"));
+                }
+                while cmap.values.len() < size {
+                    let values = lines.next().ok_or_else(|| invalid("short grid"))?;
+                    for value in values.split_whitespace() {
+                        cmap.values
+                            .push(value.parse().map_err(|_| invalid(values))?);
+                    }
+                }
+                if cmap.values.len() != size {
+                    return Err(invalid("grid size"));
+                }
+            }
+            _ => return Err(invalid(line)),
         }
         Ok(())
     }
@@ -354,7 +537,7 @@ impl ParameterSet {
                         self.nonbonded.insert(atom_type, (radius, epsilon));
                     }
                 }
-                Section::None => {}
+                Section::None | Section::Cmap => {}
             }
         }
         Ok(())
@@ -526,6 +709,45 @@ mod tests {
         assert_eq!(t.len(), 1);
         assert_eq!(t[0].force, 0.7);
         assert_eq!(t[0].scee, 1.2);
+    }
+
+    #[test]
+    fn ff19sb_cmap_grids_are_read_in_file_order() {
+        let stack = |nucleic, glycam| Stack {
+            protein: ProteinForceField::Ff19sb,
+            water: WaterModel::Opc,
+            nucleic,
+            glycam,
+        };
+        let parameters = ParameterSet::load_stack(stack(false, false)).unwrap();
+        let titles = parameters
+            .cmaps()
+            .iter()
+            .map(|cmap| cmap.title.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(titles.len(), 16);
+        assert_eq!((titles[0], titles[15]), ("Gly CMAP", "ASH CMAP"));
+        assert!(
+            parameters
+                .cmaps()
+                .iter()
+                .all(|cmap| cmap.values.len() == 576)
+        );
+        assert_eq!(parameters.cmaps()[0].values[0], 0.82366);
+        let leu = parameters.cmap_for_residue("TRP").unwrap();
+        assert_eq!(parameters.cmaps()[leu].title, "Leu CMAP");
+        assert_eq!(parameters.cmap_for_residue("NLN"), None);
+        // ff19SB's sulfur, unless GLYCAM06j-1 or parm10 (OL15/OL3) follow it.
+        assert_eq!(parameters.nonbonded("S").unwrap(), (1.9825, 0.2824));
+        let glycam = ParameterSet::load_stack(stack(false, true)).unwrap();
+        assert_eq!(glycam.nonbonded("S").unwrap(), (2.0, 0.25));
+        assert_eq!(glycam.nonbonded("SH").unwrap(), (1.9825, 0.2824));
+        let nucleic = ParameterSet::load_stack(stack(true, false)).unwrap();
+        assert_eq!(nucleic.nonbonded("SH").unwrap(), (2.0, 0.25));
+        // OPC: the extra point and the Li/Merz HFE sodium for OPC.
+        assert_eq!(parameters.bond("OW", "EP").unwrap().length, 0.15939833);
+        assert_eq!(parameters.nonbonded("Na+").unwrap(), (1.467, 0.02960343));
+        assert_eq!(parameters.mass("EP", 0), 0.0);
     }
 
     #[test]

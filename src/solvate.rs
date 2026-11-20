@@ -1,10 +1,9 @@
 use std::collections::BTreeSet;
 
 use crate::forcefield::{ParameterSet, TemplateSet};
-use crate::model::{Angle, Atom, Bond, Residue, System, Vec3};
-use crate::{BuildError, BuildOptions, Counterion, Result};
+use crate::model::{Angle, Atom, Bond, Residue, System, Vec3, VirtualSite};
+use crate::{BuildError, BuildOptions, Counterion, Result, WaterModel};
 
-const TIP3P_CELL_ANGSTROM: f64 = 18.774_349;
 /// Molarity of pure water at 25 °C (997.05 g/L, 18.015 g/mol).
 const WATER_MOLAR: f64 = 55.34;
 /// An ion replaces a water at least this far from every solute atom and, by
@@ -21,6 +20,41 @@ const SEAM_OXYGEN_ANGSTROM: f64 = 2.6;
 /// molecule, and its oxygen from every hydrogen of another water (the closest
 /// such pair in the template box is 1.61 Å).
 const HYDROGEN_ANGSTROM: f64 = 1.6;
+
+/// The closest two waters may come, by the minimum image, before one of them
+/// is removed: oxygen pairs and pairs with a hydrogen. Each limit lies under
+/// the closest such pair inside the model's own box, so the template is never
+/// thinned out, only its meetings with its periodic images and with shifted
+/// copies.
+#[derive(Clone, Copy)]
+struct ClashLimits {
+    oxygen: f64,
+    hydrogen: f64,
+}
+
+impl ClashLimits {
+    /// Closest pairs inside one cell, by the minimum image (oxygen-oxygen,
+    /// pairs with a hydrogen): TIP3PBOX (and SPCBOX, the same coordinates)
+    /// 2.568 and 1.611 Å, OPCBOX 2.586 and 1.715 Å, OPC3BOX 2.530 and
+    /// 1.588 Å. TIP4PEWBOX overlaps its own image once (2.193 and 1.272 Å;
+    /// next 2.472 and 1.581 Å), and that pair is removed.
+    fn of(model: WaterModel) -> Self {
+        match model {
+            WaterModel::Tip3p | WaterModel::Spce | WaterModel::Opc => Self {
+                oxygen: WATER_OXYGEN_ANGSTROM,
+                hydrogen: HYDROGEN_ANGSTROM,
+            },
+            WaterModel::Opc3 => Self {
+                oxygen: WATER_OXYGEN_ANGSTROM,
+                hydrogen: 1.55,
+            },
+            WaterModel::Tip4pew => Self {
+                oxygen: 2.45,
+                hydrogen: 1.55,
+            },
+        }
+    }
+}
 /// Waters whose oxygen lies this close to a face of the box are next to a
 /// seam, where the tiling meets its own periodic image.
 const SEAM_ANGSTROM: f64 = 4.0;
@@ -90,26 +124,42 @@ pub(crate) fn solvate_and_ionize(
     }
     system.box_angstrom = box_lengths;
 
-    let (box_waters, rest) = templates.tip3p_box().atoms.as_chunks::<3>();
-    if !rest.is_empty()
-        || box_waters
-            .iter()
-            .any(|[o, h1, h2]| o.element != 8 || h1.element != 1 || h2.element != 1)
+    let model = options.water_model;
+    let (box_template, cell) = templates.water_box();
+    let sites = if model.has_extra_point() { 4 } else { 3 };
+    let box_waters = box_template.atoms.chunks(sites).collect::<Vec<_>>();
+    if box_template.atoms.len() % sites != 0
+        || box_waters.iter().any(|water| {
+            water[0].element != 8
+                || water[1].element != 1
+                || water[2].element != 1
+                || water.get(3).is_some_and(|site| site.element != 0)
+        })
     {
-        return Err(BuildError::ForceField(
-            "TIP3P box is not a list of O, H, H waters".into(),
-        ));
+        return Err(BuildError::ForceField(format!(
+            "{} box is not a list of O, H, H{} waters",
+            model.label(),
+            if sites == 4 { ", EP" } else { "" }
+        )));
     }
     let template = periodic_template(
         box_waters
             .iter()
-            .map(|[o, h1, h2]| [o.position, h1.position, h2.position]),
+            .map(|water| [water[0].position, water[1].position, water[2].position]),
+        cell,
     );
     let mut solute = PeriodicGrid::new(box_lengths, ION_SEPARATION_ANGSTROM);
     for (index, atom) in system.atoms[..system.solute_atom_count].iter().enumerate() {
         solute.insert(atom.position, index);
     }
-    let waters = fill_box(&template, &solute, box_lengths, options.seed);
+    let waters = fill_box(
+        &template,
+        &solute,
+        box_lengths,
+        options.seed,
+        cell,
+        ClashLimits::of(model),
+    );
 
     let solute_charge = system.atoms[..system.solute_atom_count]
         .iter()
@@ -159,12 +209,19 @@ pub(crate) fn solvate_and_ionize(
         .map(|(water, _)| *water)
         .collect::<BTreeSet<_>>();
 
+    let model_water = (model != WaterModel::Tip3p)
+        .then(|| ModelWater::new(box_waters[0], parameters))
+        .transpose()?;
     let (ow_radius, ow_epsilon) = parameters.nonbonded("OW")?;
     let (hw_radius, hw_epsilon) = parameters.nonbonded("HW")?;
     let oh = parameters.bond("OW", "HW")?;
     let hoh = parameters.angle("HW", "OW", "HW")?;
     for (water_index, water) in waters.iter().enumerate() {
         if replaced.contains(&water_index) {
+            continue;
+        }
+        if let Some(model_water) = &model_water {
+            model_water.add(system, water.positions);
             continue;
         }
         let residue_index = system.residues.len();
@@ -265,17 +322,133 @@ pub(crate) fn solvate_and_ionize(
     Ok(())
 }
 
+/// A water of a model other than TIP3P, as tleap writes it: the atoms,
+/// charges and types of the model's box, O-H, O-H and H-H bonds and no
+/// H-O-H angle, and for a four-site model the extra point, bonded to the
+/// oxygen and placed as a virtual site from O, H1 and H2.
+struct ModelWater {
+    atoms: Vec<Atom>,
+    oh: crate::forcefield::BondParameter,
+    hh: crate::forcefield::BondParameter,
+    /// O-EP bond and the weights of O, H1, H2 that place the extra point.
+    extra_point: Option<(crate::forcefield::BondParameter, [f64; 3])>,
+}
+
+impl ModelWater {
+    fn new(
+        template: &[crate::forcefield::TemplateAtom],
+        parameters: &ParameterSet,
+    ) -> Result<Self> {
+        let atoms = template
+            .iter()
+            .map(|atom| {
+                let (radius, epsilon) = parameters.nonbonded(&atom.atom_type)?;
+                Ok(Atom {
+                    name: atom.name.clone(),
+                    atom_type: atom.atom_type.clone(),
+                    element: atom.element,
+                    residue: 0,
+                    charge: atom.charge,
+                    mass: parameters.mass(&atom.atom_type, atom.element),
+                    radius,
+                    epsilon,
+                    position: atom.position,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let oh = parameters.bond(&atoms[0].atom_type, &atoms[1].atom_type)?;
+        let hh = parameters.bond(&atoms[1].atom_type, &atoms[2].atom_type)?;
+        let extra_point = atoms
+            .get(3)
+            .map(|site| -> Result<_> {
+                let oe = parameters.bond(&atoms[0].atom_type, &site.atom_type)?;
+                // The site lies on the bisector, d(O-EP) from the oxygen:
+                // OpenMM's reading of an Amber four-site water.
+                let height = (oh.length * oh.length - 0.25 * hh.length * hh.length).sqrt();
+                let weight = oe.length / height;
+                Ok((oe, [1.0 - weight, 0.5 * weight, 0.5 * weight]))
+            })
+            .transpose()?;
+        Ok(Self {
+            atoms,
+            oh,
+            hh,
+            extra_point,
+        })
+    }
+
+    fn add(&self, system: &mut System, positions: [Vec3; 3]) {
+        let residue_index = system.residues.len();
+        let first = system.atoms.len();
+        let count = self.atoms.len();
+        for (index, atom) in self.atoms.iter().enumerate() {
+            let mut atom = atom.clone();
+            atom.residue = residue_index;
+            if let Some(position) = positions.get(index) {
+                atom.position = *position;
+            }
+            system.atoms.push(atom);
+        }
+        for (pair, parameter) in [
+            ([first, first + 1], self.oh),
+            ([first, first + 2], self.oh),
+            ([first + 1, first + 2], self.hh),
+        ] {
+            system.bonds.push(Bond {
+                atoms: pair,
+                force: parameter.force,
+                length: parameter.length,
+            });
+        }
+        if let Some((oe, weights)) = self.extra_point {
+            system.bonds.push(Bond {
+                atoms: [first, first + 3],
+                force: oe.force,
+                length: oe.length,
+            });
+            let [o, h1, h2] = positions;
+            system.atoms[first + 3].position = Vec3 {
+                x: weights[0] * o.x + weights[1] * h1.x + weights[2] * h2.x,
+                y: weights[0] * o.y + weights[1] * h1.y + weights[2] * h2.y,
+                z: weights[0] * o.z + weights[1] * h1.z + weights[2] * h2.z,
+            };
+            system.virtual_sites.push(VirtualSite {
+                site: first + 3,
+                atoms: [first, first + 1, first + 2],
+                weights,
+            });
+        }
+        for atom in first..first + count {
+            system.exclusions.push(
+                (first..first + count)
+                    .filter(|other| *other != atom)
+                    .collect(),
+            );
+        }
+        system.residues.push(Residue {
+            name: "WAT".into(),
+            number: residue_index as i32 + 1,
+            insertion_code: None,
+            chain: "W".into(),
+            first_atom: first,
+            atom_count: count,
+            component: system.component_count,
+        });
+        system.component_count += 1;
+        system.water_residue_count += 1;
+    }
+}
+
 /// The template's waters, each moved by whole template lengths so that its
 /// oxygen lies in [0, length) on every axis: one period of the tiling.
-fn periodic_template(waters: impl Iterator<Item = [Vec3; 3]>) -> Vec<[Vec3; 3]> {
-    let cell = TIP3P_CELL_ANGSTROM;
+fn periodic_template(waters: impl Iterator<Item = [Vec3; 3]>, cell: [f64; 3]) -> Vec<[Vec3; 3]> {
     waters
         .map(|positions| {
             let oxygen = positions[0];
             let shift = Vec3 {
-                x: -cell * (oxygen.x / cell).floor(),
-                y: -cell * (oxygen.y / cell).floor(),
-                z: -cell * (oxygen.z / cell).floor(),
+                x: -cell[0] * (oxygen.x / cell[0]).floor(),
+                y: -cell[1] * (oxygen.y / cell[1]).floor(),
+                z: -cell[2] * (oxygen.z / cell[2]).floor(),
             };
             positions.map(|position| translate(position, shift))
         })
@@ -296,21 +469,21 @@ fn tile(
     template: &[[Vec3; 3]],
     box_lengths: [f64; 3],
     origin: [f64; 3],
+    cell: [f64; 3],
     mut visit: impl FnMut(u64, [Vec3; 3]),
 ) {
-    let cell = TIP3P_CELL_ANGSTROM;
     let tiles = |axis: usize| {
-        let first = (-origin[axis] / cell).floor() as i64;
-        let last = ((box_lengths[axis] - origin[axis]) / cell).ceil() as i64;
+        let first = (-origin[axis] / cell[axis]).floor() as i64;
+        let last = ((box_lengths[axis] - origin[axis]) / cell[axis]).ceil() as i64;
         first..last
     };
     for ix in tiles(0) {
         for iy in tiles(1) {
             for iz in tiles(2) {
                 let shift = Vec3 {
-                    x: origin[0] + ix as f64 * cell,
-                    y: origin[1] + iy as f64 * cell,
-                    z: origin[2] + iz as f64 * cell,
+                    x: origin[0] + ix as f64 * cell[0],
+                    y: origin[1] + iy as f64 * cell[1],
+                    z: origin[2] + iz as f64 * cell[2],
                 };
                 for (index, water) in template.iter().enumerate() {
                     let positions = water.map(|position| translate(position, shift));
@@ -371,6 +544,7 @@ fn water_clashes(
     atom: usize,
     own: Option<usize>,
     oxygen_limit: f64,
+    hydrogen_limit: f64,
     mut clash: impl FnMut(usize),
 ) {
     waters.visit(position, |tag, distance2| {
@@ -380,7 +554,7 @@ fn water_clashes(
         let limit = if atom == 0 && tag % 3 == 0 {
             oxygen_limit
         } else {
-            HYDROGEN_ANGSTROM
+            hydrogen_limit
         };
         if distance2 < limit * limit {
             clash(tag / 3);
@@ -406,6 +580,8 @@ fn fill_box(
     solute: &PeriodicGrid,
     box_lengths: [f64; 3],
     seed: u64,
+    cell: [f64; 3],
+    limits: ClashLimits,
 ) -> Vec<Water> {
     let mut target = 0usize;
     let mut waters = Vec::new();
@@ -413,6 +589,7 @@ fn fill_box(
         template,
         box_lengths,
         [0.0; 3],
+        cell,
         |key, positions| match solute_contact(solute, &positions) {
             SoluteContact::Oxygen => {}
             SoluteContact::Hydrogen => target += 1,
@@ -441,7 +618,8 @@ fn fill_box(
                 *position,
                 atom,
                 Some(index),
-                WATER_OXYGEN_ANGSTROM,
+                limits.oxygen,
+                limits.hydrogen,
                 |other| {
                     clashes[index].insert(other);
                 },
@@ -491,8 +669,8 @@ fn fill_box(
         if waters.len() >= target {
             break;
         }
-        let origin = R3.map(|step| (copy as f64 * step).fract() * TIP3P_CELL_ANGSTROM);
-        tile(template, box_lengths, origin, |key, positions| {
+        let origin = std::array::from_fn(|axis| (copy as f64 * R3[axis]).fract() * cell[axis]);
+        tile(template, box_lengths, origin, cell, |key, positions| {
             let oxygen = [positions[0].x, positions[0].y, positions[0].z];
             let at_seam = oxygen
                 .iter()
@@ -506,9 +684,17 @@ fn fill_box(
             };
             let mut clear = true;
             for (atom, position) in positions.iter().enumerate() {
-                water_clashes(&grid, *position, atom, None, SEAM_OXYGEN_ANGSTROM, |_| {
-                    clear = false;
-                });
+                water_clashes(
+                    &grid,
+                    *position,
+                    atom,
+                    None,
+                    SEAM_OXYGEN_ANGSTROM,
+                    limits.hydrogen,
+                    |_| {
+                        clear = false;
+                    },
+                );
             }
             if clear {
                 let index = waters.len();
@@ -621,15 +807,25 @@ pub(crate) struct BoxCheck {
 pub(crate) fn check_box(system: &System) -> Result<BoxCheck> {
     const REACH: f64 = 3.0;
     let box_lengths = system.box_angstrom;
+    // Extra points of four-site water are not atoms: they are left out.
+    let mut site = vec![false; system.atoms.len()];
+    for virtual_site in &system.virtual_sites {
+        site[virtual_site.site] = true;
+    }
     let mut grid = PeriodicGrid::new(box_lengths, REACH);
     for (index, atom) in system.atoms.iter().enumerate() {
-        grid.insert(atom.position, index);
+        if !site[index] {
+            grid.insert(atom.position, index);
+        }
     }
     let component = |atom: usize| system.residues[system.atoms[atom].residue].component;
     let solute = system.solute_atom_count;
     let mut closest: Option<(f64, usize, usize)> = None;
     let mut closest_heavy: Option<(f64, usize, usize)> = None;
     for (index, atom) in system.atoms.iter().enumerate() {
+        if site[index] {
+            continue;
+        }
         grid.visit(atom.position, |other, distance2| {
             if other <= index || distance2 >= REACH * REACH {
                 return;
@@ -1197,16 +1393,25 @@ mod tests {
         ));
     }
 
+    const TIP3P_CELL_ANGSTROM: f64 = 18.774_349;
+
     fn template() -> Vec<[Vec3; 3]> {
-        let templates = TemplateSet::load().unwrap();
-        periodic_template(
-            templates
-                .tip3p_box()
-                .atoms
-                .as_chunks::<3>()
-                .0
-                .iter()
-                .map(|[o, h1, h2]| [o.position, h1.position, h2.position]),
+        model_template(WaterModel::Tip3p).0
+    }
+
+    fn model_template(model: WaterModel) -> (Vec<[Vec3; 3]>, [f64; 3]) {
+        let templates = TemplateSet::load_for(crate::ProteinForceField::Ff14sb, model).unwrap();
+        let (water_box, cell) = templates.water_box();
+        let sites = if model.has_extra_point() { 4 } else { 3 };
+        (
+            periodic_template(
+                water_box
+                    .atoms
+                    .chunks(sites)
+                    .map(|water| [water[0].position, water[1].position, water[2].position]),
+                cell,
+            ),
+            cell,
         )
     }
 
@@ -1215,15 +1420,23 @@ mod tests {
         waters: &[Water],
         box_lengths: [f64; 3],
     ) -> Vec<(usize, usize, f64)> {
+        water_clashes_within(waters, box_lengths, ClashLimits::of(WaterModel::Tip3p))
+    }
+
+    fn water_clashes_within(
+        waters: &[Water],
+        box_lengths: [f64; 3],
+        limits: ClashLimits,
+    ) -> Vec<(usize, usize, f64)> {
         let mut clashes = Vec::new();
         for (i, first) in waters.iter().enumerate() {
             for (j, second) in waters.iter().enumerate().skip(i + 1) {
                 for (a, p) in first.positions.iter().enumerate() {
                     for (b, q) in second.positions.iter().enumerate() {
                         let limit = if a == 0 && b == 0 {
-                            WATER_OXYGEN_ANGSTROM
+                            limits.oxygen
                         } else {
-                            HYDROGEN_ANGSTROM
+                            limits.hydrogen
                         };
                         let distance = image_distance2(*p, *q, box_lengths).sqrt();
                         if distance < limit {
@@ -1242,7 +1455,14 @@ mod tests {
         let length = 2.0 * TIP3P_CELL_ANGSTROM;
         let box_lengths = [length; 3];
         let solute = PeriodicGrid::new(box_lengths, ION_SEPARATION_ANGSTROM);
-        let waters = fill_box(&template(), &solute, box_lengths, 0);
+        let waters = fill_box(
+            &template(),
+            &solute,
+            box_lengths,
+            0,
+            [TIP3P_CELL_ANGSTROM; 3],
+            ClashLimits::of(WaterModel::Tip3p),
+        );
         assert_eq!(waters.len(), 8 * 216);
         assert!(water_clashes_by_brute_force(&waters, box_lengths).is_empty());
     }
@@ -1252,7 +1472,14 @@ mod tests {
         let template = template();
         for box_lengths in [[30.0, 27.0, 25.0], [24.9, 23.4, 21.0], [41.5, 33.3, 28.8]] {
             let solute = PeriodicGrid::new(box_lengths, ION_SEPARATION_ANGSTROM);
-            let waters = fill_box(&template, &solute, box_lengths, 0);
+            let waters = fill_box(
+                &template,
+                &solute,
+                box_lengths,
+                0,
+                [TIP3P_CELL_ANGSTROM; 3],
+                ClashLimits::of(WaterModel::Tip3p),
+            );
             let clashes = water_clashes_by_brute_force(&waters, box_lengths);
             assert!(clashes.is_empty(), "{box_lengths:?}: {clashes:?}");
             // as many waters as the template holds in that volume, give or take the cut
@@ -1270,13 +1497,51 @@ mod tests {
                 .map(|water| water.tie)
                 .collect::<BTreeSet<_>>();
             assert_eq!(ties.len(), waters.len());
-            let again = fill_box(&template, &solute, box_lengths, 0);
+            let again = fill_box(
+                &template,
+                &solute,
+                box_lengths,
+                0,
+                [TIP3P_CELL_ANGSTROM; 3],
+                ClashLimits::of(WaterModel::Tip3p),
+            );
             assert!(
                 waters
                     .iter()
                     .zip(&again)
                     .all(|(a, b)| a.positions == b.positions)
             );
+        }
+    }
+
+    /// Every model's box tiles a box of two of its own cells, and a box of
+    /// another size, clear of clashes at the model's density.
+    #[test]
+    fn every_water_model_fills_its_box() {
+        for model in [
+            WaterModel::Tip3p,
+            WaterModel::Opc,
+            WaterModel::Opc3,
+            WaterModel::Spce,
+            WaterModel::Tip4pew,
+        ] {
+            let (template, cell) = model_template(model);
+            let limits = ClashLimits::of(model);
+            let box_lengths = cell.map(|length| 2.0 * length);
+            let solute = PeriodicGrid::new(box_lengths, ION_SEPARATION_ANGSTROM);
+            let waters = fill_box(&template, &solute, box_lengths, 0, cell, limits);
+            // TIP4P-Ew: the pair that overlaps its image is cleared and the
+            // seam refilled
+            assert_eq!(waters.len(), 8 * 216, "{model:?}");
+            assert!(water_clashes_within(&waters, box_lengths, limits).is_empty());
+            let box_lengths = [33.3, 29.0, 27.1];
+            let solute = PeriodicGrid::new(box_lengths, ION_SEPARATION_ANGSTROM);
+            let waters = fill_box(&template, &solute, box_lengths, 0, cell, limits);
+            let clashes = water_clashes_within(&waters, box_lengths, limits);
+            assert!(clashes.is_empty(), "{model:?}: {clashes:?}");
+            let ratio = waters.len() as f64
+                / (216.0 * box_lengths.iter().product::<f64>() / cell.iter().product::<f64>());
+            assert!((0.97..1.03).contains(&ratio), "{model:?}: {ratio:.4}");
         }
     }
 }

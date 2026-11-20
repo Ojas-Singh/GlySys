@@ -22,7 +22,15 @@ fn amber_bonds_and_angles(system: &System) -> (Vec<Bond>, Vec<Angle>) {
     for residue in &system.residues {
         let atoms = &system.atoms[residue.first_atom..residue.first_atom + residue.atom_count];
         let elements = atoms.iter().map(|atom| atom.element).collect::<Vec<_>>();
-        if residue.name == "WAT" && elements == [8, 1, 1] {
+        // Other water models are built as tleap writes them already (O-H,
+        // O-H and H-H bonds, no angle).
+        let has_hh_bond = |oxygen: usize| {
+            system
+                .bonds
+                .iter()
+                .any(|bond| bond.atoms == [oxygen + 1, oxygen + 2])
+        };
+        if residue.name == "WAT" && elements == [8, 1, 1] && !has_hh_bond(residue.first_atom) {
             let oxygen = residue.first_atom;
             water[oxygen..oxygen + 3].fill(true);
             bonds.push(Bond {
@@ -41,9 +49,9 @@ fn amber_bonds_and_angles(system: &System) -> (Vec<Bond>, Vec<Angle>) {
     (bonds, angles)
 }
 
-pub(crate) fn write_inpcrd(system: &System) -> String {
+pub(crate) fn write_inpcrd(system: &System, title: &str) -> String {
     let mut output = String::new();
-    writeln!(output, "GlySysBuilder Amber ff14SB GLYCAM06j-1 TIP3P").unwrap();
+    writeln!(output, "{title}").unwrap();
     writeln!(output, "{:>6}", system.atoms.len()).unwrap();
     let mut values = Vec::with_capacity(system.atoms.len() * 3);
     for atom in &system.atoms {
@@ -210,7 +218,8 @@ pub(crate) fn write_prmtop(system: &System) -> Result<String> {
         usize::from(has_periodic_box(system)),
         max_residue,
         0,
-        0,
+        // NUMEXTRA: extra points (four-site water)
+        system.virtual_sites.len(),
     ];
     int_section(&mut output, "POINTERS", &pointers);
     string_section(
@@ -443,7 +452,53 @@ pub(crate) fn write_prmtop(system: &System) -> Result<String> {
             ],
         );
     }
+    write_cmaps(&mut output, system);
     Ok(output)
+}
+
+/// CMAP sections as tleap writes them (`CMAP_COUNT`, `CMAP_RESOLUTION`, one
+/// `CMAP_PARAMETER_nn` per grid with its title, `CMAP_INDEX`: five one-based
+/// atom numbers and the grid number per term).
+fn write_cmaps(output: &mut String, system: &System) {
+    if system.cmaps.is_empty() {
+        return;
+    }
+    writeln!(output, "%FLAG CMAP_COUNT").unwrap();
+    writeln!(output, "%FORMAT(2I8)").unwrap();
+    writeln!(
+        output,
+        "{:>8}{:>8}",
+        system.cmaps.len(),
+        system.cmap_grids.len()
+    )
+    .unwrap();
+    writeln!(output, "%FLAG CMAP_RESOLUTION").unwrap();
+    writeln!(output, "%FORMAT(20I4)").unwrap();
+    for chunk in system.cmap_grids.chunks(20) {
+        for grid in chunk {
+            write!(output, "{:>4}", grid.resolution).unwrap();
+        }
+        writeln!(output).unwrap();
+    }
+    for (index, grid) in system.cmap_grids.iter().enumerate() {
+        writeln!(output, "%FLAG CMAP_PARAMETER_{:02}", index + 1).unwrap();
+        writeln!(output, "%COMMENT  {}", grid.title).unwrap();
+        writeln!(output, "%FORMAT(8F9.5)").unwrap();
+        for chunk in grid.values.chunks(8) {
+            for value in chunk {
+                write!(output, "{value:>9.5}").unwrap();
+            }
+            writeln!(output).unwrap();
+        }
+    }
+    writeln!(output, "%FLAG CMAP_INDEX").unwrap();
+    writeln!(output, "%FORMAT(6I8)").unwrap();
+    for cmap in &system.cmaps {
+        for atom in cmap.atoms {
+            write!(output, "{:>8}", atom + 1).unwrap();
+        }
+        writeln!(output, "{:>8}", cmap.grid + 1).unwrap();
+    }
 }
 
 fn has_periodic_box(system: &System) -> bool {

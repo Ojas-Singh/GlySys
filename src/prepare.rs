@@ -23,6 +23,9 @@ pub struct SystemBuilder {
     /// Chemical Component Dictionary definitions for small molecules.
     components: ComponentLibrary,
     small_molecules: std::sync::OnceLock<std::result::Result<ForceField, String>>,
+    /// ff19SB parameter files for a system without nucleic acids or GLYCAM
+    /// residues, indexed by (nucleic, glycam); see `forcefield::Stack`.
+    stacks: [std::sync::OnceLock<std::result::Result<ParameterSet, String>>; 4],
 }
 
 impl std::fmt::Debug for SystemBuilder {
@@ -38,8 +41,16 @@ impl std::fmt::Debug for SystemBuilder {
 impl SystemBuilder {
     pub fn new(options: BuildOptions) -> Result<Self> {
         options.validate()?;
-        let mut templates = TemplateSet::load()?;
-        let parameters = ParameterSet::load()?;
+        let mut templates =
+            TemplateSet::load_for(options.protein_force_field, options.water_model)?;
+        // ff14SB: every file tleap's leaprc files load; ff19SB: those of a
+        // glycan system (`parameters_for` picks the files of each system).
+        let parameters = ParameterSet::load_stack(crate::forcefield::Stack {
+            protein: options.protein_force_field,
+            water: options.water_model,
+            nucleic: options.protein_force_field == crate::ProteinForceField::Ff14sb,
+            glycam: true,
+        })?;
         // GLYCAM-Web's library holds entries that need parameters GlySys does
         // not ship (ring conformers typed CG/OS/OH, ammonium N3 angles); they
         // are never chosen.
@@ -52,7 +63,32 @@ impl SystemBuilder {
             carbohydrates,
             components: ComponentLibrary::new(),
             small_molecules: std::sync::OnceLock::new(),
+            stacks: Default::default(),
         })
+    }
+
+    /// The parameter files of a system with or without nucleic acids and
+    /// GLYCAM residues: the builder's own set for ff14SB (it loads them all,
+    /// as none redefines an ff14SB parameter), and for ff19SB the files tleap
+    /// loads when only the leaprc files the system needs are sourced.
+    fn parameters_for(&self, nucleic: bool, glycam: bool) -> Result<&ParameterSet> {
+        if self.options.protein_force_field == crate::ProteinForceField::Ff14sb
+            || (!nucleic && glycam)
+        {
+            return Ok(&self.parameters);
+        }
+        self.stacks[usize::from(nucleic) * 2 + usize::from(glycam)]
+            .get_or_init(|| {
+                ParameterSet::load_stack(crate::forcefield::Stack {
+                    protein: self.options.protein_force_field,
+                    water: self.options.water_model,
+                    nucleic,
+                    glycam,
+                })
+                .map_err(|error| error.to_string())
+            })
+            .as_ref()
+            .map_err(|error| BuildError::ForceField(error.clone()))
     }
 
     /// Chemical component definitions used to parameterize ligands with
@@ -150,7 +186,7 @@ impl SystemBuilder {
         }
         Ok(BuildReport {
             input_sha256: format!("{:x}", Sha256::digest(contents.as_bytes())),
-            force_field_versions: crate::report::force_field_versions(),
+            force_field_versions: crate::report::force_field_versions(&self.options),
             output_sha256: BTreeMap::new(),
             options: self.options.clone(),
             selected_model: self.options.model,
@@ -316,7 +352,7 @@ impl SystemBuilder {
         };
         let report = BuildReport {
             input_sha256,
-            force_field_versions: crate::report::force_field_versions(),
+            force_field_versions: crate::report::force_field_versions(&self.options),
             output_sha256: BTreeMap::new(),
             options: self.options.clone(),
             selected_model: self.options.model,
@@ -485,6 +521,18 @@ impl SystemBuilder {
         normalize_disulfides(&mut kept, &parsed.ssbonds);
         let terminal = protein_terminal_flags(&kept);
         let nucleic = nucleic_terminal_flags(&kept);
+        // The leaprc files a tleap user sources for these residues.
+        let glycam_layer = kept.iter().any(|residue| {
+            let name = residue.reference.name.as_str();
+            self.templates.glycan(name).is_some() || matches!(name, "NLN" | "OLS" | "OLT" | "OLP")
+        });
+        let parameters = self.parameters_for(
+            kept.iter()
+                .any(|residue| pdb::NUCLEIC_RESIDUES.contains(&residue.reference.name.as_str())),
+            glycam_layer,
+        )?;
+        let glycam_layer =
+            glycam_layer || self.options.protein_force_field == crate::ProteinForceField::Ff14sb;
         for (index, residue) in kept.iter_mut().enumerate() {
             // Amber has no 5'-phosphate terminal residues: drop the phosphate.
             if nucleic.get(&index).is_some_and(|(five, _)| *five)
@@ -526,7 +574,9 @@ impl SystemBuilder {
                     .all(|atom| template.atom(&atom.name).is_some())
             };
             let chosen = if PROTEIN_RESIDUES.contains(&name) {
-                Ok(self.templates.protein(name, n_terminal, c_terminal))
+                Ok(self
+                    .templates
+                    .protein_in_stack(name, n_terminal, c_terminal, glycam_layer))
             } else if is_nucleic {
                 let (five, three) = nucleic.get(&residue_index).copied().unwrap_or((true, true));
                 Ok(self.templates.nucleic(name, five, three))
@@ -707,7 +757,7 @@ impl SystemBuilder {
                         })?
                         .apply(template_atom.position)
                 };
-                let (radius, epsilon) = self.parameters.nonbonded(&template_atom.atom_type)?;
+                let (radius, epsilon) = parameters.nonbonded(&template_atom.atom_type)?;
                 let atom_index = atoms.len();
                 atoms.push(Atom {
                     name: template_atom.name.clone(),
@@ -715,9 +765,7 @@ impl SystemBuilder {
                     element: template_atom.element,
                     residue: residue_index,
                     charge: template_atom.charge,
-                    mass: self
-                        .parameters
-                        .mass(&template_atom.atom_type, template_atom.element),
+                    mass: parameters.mass(&template_atom.atom_type, template_atom.element),
                     radius,
                     epsilon,
                     position,
@@ -826,7 +874,8 @@ impl SystemBuilder {
             molecular_components(kept.len(), &bonds, &atoms);
         order_molecular_components(&mut atoms, &mut residues, &mut bonds, &component_by_residue);
         let (bonds, angles, dihedrals, exclusions) =
-            enumerate_parameters(&atoms, &bonds, &self.parameters, &explicit)?;
+            enumerate_parameters(&atoms, &bonds, parameters, &explicit)?;
+        let (cmaps, cmap_grids) = crate::cmap::assign(&atoms, &residues, &bonds, parameters);
         let atom_count = atoms.len();
         Ok(System {
             atoms,
@@ -843,6 +892,9 @@ impl SystemBuilder {
             chloride_count: 0,
             calcium_count: 0,
             magnesium_count: 0,
+            cmaps,
+            cmap_grids,
+            virtual_sites: Vec::new(),
         })
     }
 }
