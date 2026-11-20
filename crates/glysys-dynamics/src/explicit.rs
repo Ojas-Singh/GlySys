@@ -1365,9 +1365,11 @@ impl<'a> ExplicitSimulation<'a> {
         if (reference.components.total() - state.potential_energy).abs()
             > 1e-3 + 1e-4 * reference.components.total().abs()
         {
-            return Err(invalid(
-                "checkpoint energy does not match prepared chemistry",
-            ));
+            return Err(invalid(format!(
+                "checkpoint energy does not match prepared chemistry (checkpoint {:.4}, recomputed {:.4} kcal/mol)",
+                state.potential_energy,
+                reference.components.total()
+            )));
         }
         let degrees_of_freedom = coupling_plan.as_ref().map_or_else(
             || dof_count(system.atom_count(), &settle),
