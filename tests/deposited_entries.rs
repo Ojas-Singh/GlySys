@@ -1031,3 +1031,52 @@ fn a_rebuilt_glycosidic_oxygen_on_a_linked_sugar_is_kept() {
     assert!(prepared.report().warnings.iter().any(|w| matches!(w,
         BuildWarning::DuplicateAtomRemoved(m) if m.contains("E/XYP/1 O1"))));
 }
+
+/// The warning that supplied glycan hydrogens were kept counts the
+/// hydrogens a GLYCAM carbohydrate keeps: a methanol given with its
+/// hydrogens is a small molecule (the warning called its 4 hydrogens
+/// "glycan" hydrogens), and the hydrogens the fixer puts on a wwPDB-named
+/// GalNAc are rebuilt from the GLYCAM template, not kept; a glycan in
+/// GLYCAM naming keeps all of them.
+#[test]
+fn only_carbohydrate_hydrogens_are_reported_as_glycan_hydrogens() {
+    let glycan_hydrogens = |system: &ParameterizedSystem| {
+        system
+            .report()
+            .warnings
+            .iter()
+            .filter_map(|warning| match warning {
+                BuildWarning::InputGlycanHydrogensPreserved(message) => Some(message.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let methanol = "\
+HETATM    1  C   MOH A   1       0.737  -0.015  -0.000  1.00  0.00           C
+HETATM    2  O   MOH A   1      -0.690   0.068   0.000  1.00  0.00           O
+HETATM    3  H1  MOH A   1       1.070  -0.549   0.890  1.00  0.00           H
+HETATM    4  H2  MOH A   1       1.070  -0.549  -0.890  1.00  0.00           H
+HETATM    5  H3  MOH A   1       1.159   0.990  -0.000  1.00  0.00           H
+HETATM    6  HO  MOH A   1      -1.133  -0.792   0.000  1.00  0.00           H
+END
+";
+    let prepared = builder(ccd(&["MOH"]), false)
+        .prepare_pdb_str(methanol)
+        .unwrap();
+    assert_eq!(prepared.atom_count(), 6);
+    assert_eq!(glycan_hydrogens(&prepared), Vec::<String>::new());
+    let galnac = builder(ccd(&["NGA"]), true)
+        .prepare_pdb_str(include_str!("fixtures/prepare/1bcj_galnac_calcium.pdb"))
+        .unwrap();
+    assert_eq!(glycan_hydrogens(&galnac), Vec::<String>::new());
+    // 0YB + ROH in GLYCAM naming with all 15 hydrogens.
+    let glycam = builder(ComponentLibrary::new(), false)
+        .prepare_pdb_str(include_str!("fixtures/glycan.pdb"))
+        .unwrap();
+    assert_eq!(
+        glycan_hydrogens(&glycam),
+        [
+            "15 supplied glycan hydrogen/deuterium coordinates were retained when compatible with GLYCAM"
+        ]
+    );
+}

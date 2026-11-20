@@ -570,7 +570,6 @@ pub(crate) fn parse(contents: &str, options: &BuildOptions) -> Result<ParsedPdb>
     };
     let mut warnings = raw.warnings;
     let mut discarded_hydrogen_count = 0usize;
-    let mut preserved_glycan_hydrogen_count = 0usize;
     let mut residues = Vec::with_capacity(raw.residues.len());
     for mut residue in raw.residues {
         let protein = PROTEIN_RESIDUES.contains(&residue.reference.name.as_str());
@@ -584,7 +583,6 @@ pub(crate) fn parse(contents: &str, options: &BuildOptions) -> Result<ParsedPdb>
                     discarded_hydrogen_count += 1;
                     continue;
                 }
-                preserved_glycan_hydrogen_count += 1;
             }
             atoms.push(atom);
         }
@@ -598,11 +596,6 @@ pub(crate) fn parse(contents: &str, options: &BuildOptions) -> Result<ParsedPdb>
     if discarded_hydrogen_count != 0 {
         warnings.push(BuildWarning::InputHydrogensRebuilt(format!(
             "{discarded_hydrogen_count} protein hydrogen/deuterium atoms were discarded and rebuilt"
-        )));
-    }
-    if preserved_glycan_hydrogen_count != 0 {
-        warnings.push(BuildWarning::InputGlycanHydrogensPreserved(format!(
-            "{preserved_glycan_hydrogen_count} supplied glycan hydrogen/deuterium coordinates were retained when compatible with GLYCAM"
         )));
     }
     if residues.is_empty() {

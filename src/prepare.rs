@@ -708,6 +708,22 @@ impl SystemBuilder {
             ));
         }
         normalize_special_residues(&mut kept, &declared_bonds, protonation, warnings);
+        // Hydrogens supplied on carbohydrates (read as GLYCAM residues) keep
+        // their coordinates; those of ligands, water and nucleic acids are not
+        // glycan hydrogens.
+        let glycan_hydrogens = kept
+            .iter()
+            .filter(|residue| self.templates.glycan(&residue.reference.name).is_some())
+            .flat_map(|residue| &residue.atoms)
+            .filter(|atom| {
+                atom.element.eq_ignore_ascii_case("H") || atom.element.eq_ignore_ascii_case("D")
+            })
+            .count();
+        if glycan_hydrogens != 0 {
+            warnings.push(BuildWarning::InputGlycanHydrogensPreserved(format!(
+                "{glycan_hydrogens} supplied glycan hydrogen/deuterium coordinates were retained when compatible with GLYCAM"
+            )));
+        }
         let disulfides = disulfide_bonds(&mut kept, &parsed.ssbonds, &declared_bonds);
         let is_protein = |residue: &PdbResidue| {
             PROTEIN_RESIDUES.contains(&residue.reference.name.as_str())
