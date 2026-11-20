@@ -370,8 +370,8 @@ impl SystemBuilder {
         // An overlap is reported when the structure is prepared.
         let _ = remove_alternate_copies(&mut kept, &caps, &ions, &mut Vec::new());
         remove_duplicated_anomeric_atoms(&mut kept, &mut Vec::new());
-        let incomplete = self.incomplete_carbohydrates(&kept);
         let mut declared = declared_atom_bonds(parsed);
+        let incomplete = self.incomplete_carbohydrates(&kept, &declared);
         let mut inferred = inferred_glycosylation_links(&kept, &declared);
         let mut links = parsed.links.clone();
         resolve_carbohydrates(
@@ -391,10 +391,48 @@ impl SystemBuilder {
     /// atom it has is named in the definition: incomplete.  Such a residue is
     /// completed by the repair (`fix`, `prepare --fix`) when its ring is
     /// complete; it is never read as the smaller sugar its atoms would fit.
+    /// An atom the residue lacks because a linkage replaced it is not
+    /// missing: its neighbour in the definition is bonded to another residue
+    /// by a record or lies within bonding distance of one (1FX5's XYL, a
+    /// xylopyranose named by the code of xylitol, is linked at C1 and has no
+    /// O1; XY9 and X6Y do not flag their O1 as leaving).
     fn incomplete_carbohydrates(
         &self,
         residues: &[PdbResidue],
+        declared: &[DeclaredAtomBond],
     ) -> HashMap<pdb::ResidueKey, String> {
+        use crate::carbohydrate::{COINCIDENT, atomic_number, inter_residue_bond_limit};
+        let linked = |residue: &PdbResidue, name: &str| {
+            let here = |end: &AtomLocator| {
+                end.0 == residue.reference.chain && end.1 == residue.reference.number
+            };
+            if declared.iter().any(|(first, second)| {
+                (here(first) && first.2 == name && !here(second))
+                    || (here(second) && second.2 == name && !here(first))
+            }) {
+                return true;
+            }
+            let Some(atom) = residue.atoms.iter().find(|atom| atom.name == name) else {
+                return false;
+            };
+            let element = atomic_number(&atom.element);
+            residues
+                .iter()
+                .filter(|other| {
+                    !std::ptr::eq(*other, residue)
+                        && !pdb::is_water(&other.reference.name)
+                        && !pdb::is_free_ion(&other.reference.name)
+                })
+                .flat_map(|other| &other.atoms)
+                .any(|other| {
+                    let other_element = atomic_number(&other.element);
+                    let d2 = atom.position.distance2(other.position);
+                    other_element > 1
+                        && !is_metal_element(other_element)
+                        && d2 >= COINCIDENT * COINCIDENT
+                        && d2 < inter_residue_bond_limit(element, other_element).powi(2)
+                })
+        };
         let mut incomplete = HashMap::new();
         for residue in residues {
             let Some(component) = self.components.get(&residue.reference.name) else {
@@ -418,6 +456,18 @@ impl SystemBuilder {
                         .atoms
                         .iter()
                         .any(|present| present.name == atom.name)
+                })
+                .filter(|atom| {
+                    !component.bonds.iter().any(|bond| {
+                        let neighbour = if bond.first == atom.name {
+                            &bond.second
+                        } else if bond.second == atom.name {
+                            &bond.first
+                        } else {
+                            return false;
+                        };
+                        linked(residue, neighbour)
+                    })
                 })
                 .map(|atom| atom.name.as_str())
                 .collect::<Vec<_>>();
@@ -542,8 +592,8 @@ impl SystemBuilder {
         let ions = self.ion_residues(&mut kept);
         remove_alternate_copies(&mut kept, &caps, &ions, warnings)?;
         remove_duplicated_anomeric_atoms(&mut kept, warnings);
-        let incomplete = self.incomplete_carbohydrates(&kept);
         let mut declared_bonds = declared_atom_bonds(parsed);
+        let incomplete = self.incomplete_carbohydrates(&kept, &declared_bonds);
         let mut inferred_links = inferred_glycosylation_links(&kept, &declared_bonds);
         let mut links = parsed.links.clone();
         let carbohydrate_errors = resolve_carbohydrates(

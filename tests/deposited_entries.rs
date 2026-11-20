@@ -867,3 +867,26 @@ fn a_stretched_glycosidic_bond_is_read_as_a_bond() {
     assert!(prepared.report().warnings.iter().any(|w| matches!(w,
         BuildWarning::StretchedGlycosidicBond(m) if m.contains("1.83 A"))));
 }
+
+/// An atom a linkage replaced is not missing.  1LTE names a beta-
+/// xylopyranose XYL, the code of xylitol, whose definition does not flag O1
+/// as leaving; the residue is linked at C1 to BMA O2 and has no O1.  It was
+/// refused as incomplete; it is xylose linked at C1, by the record or, without
+/// it, by the bonding distance.
+#[test]
+fn an_anomeric_oxygen_replaced_by_a_linkage_is_not_missing() {
+    let pdb = include_str!("fixtures/prepare/1lte_xylose_named_xyl.pdb");
+    let without_record = pdb
+        .lines()
+        .filter(|line| !line.starts_with("LINK"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for input in [pdb, without_record.as_str()] {
+        let prepared = builder(ccd(&["XYL"]), false)
+            .prepare_pdb_str(input)
+            .unwrap();
+        assert_eq!(glycam_readings(&prepared), ["2MB + ROH", "0XB"]);
+        assert!(has_bond_between(&prepared, "B/2MB3/O2", "B/0XB4/C1"));
+        assert!(prepared.report().solute_charge.abs() < 1.0e-6);
+    }
+}
