@@ -820,20 +820,26 @@ impl<'b, 'a> Entry<'b, 'a> {
                 Some((*id_of_serial.get(first)?, *id_of_serial.get(second)?))
             })
             .collect::<Vec<_>>();
-        conect.extend(heterogen_bonds(&atoms));
+        // A file GlySys wrote carries its CONECT bonds (`_glysys_conect`);
+        // a deposited one leaves the bonds inside residues to the CCD.
+        if self.block.category("_glysys_conect").is_none() {
+            conect.extend(heterogen_bonds(&atoms));
+        }
         crate::glycan_view::build(&atoms, &conect, &raw.ssbonds)
     }
 }
 
-/// Covalent bonds inside HETATM residues other than water, by distance
-/// (heavy atoms under 1.95 Å, hydrogens under 1.35 Å; residues of up to 400
-/// atoms), as atom-id pairs.
+/// Covalent bonds inside HETATM residues other than water, as atom-id
+/// pairs: atoms closer than the sum of their covalent radii plus 0.40 Å
+/// (0.30 Å with a hydrogen; never under 0.40 Å; residues of up to 400 atoms).
 ///
 /// A PDB-format file lists these bonds as CONECT records (wwPDB writes them
 /// from the Chemical Component Dictionary) and crabWURCS reads CONECT bonds
 /// as declared ones, which decides some readings (an attachment through a
-/// strained residue); an mmCIF file leaves them to the dictionary. The
-/// distance rule is the one the structure fixer writes CONECT records with.
+/// strained residue: 6FCR); an mmCIF file leaves them to the dictionary. The
+/// radii keep a strained contact from becoming a bond: the 1.90 Å O1...O5
+/// contact of 1G23 G1P B 501 is no bond, the 1.95 Å CG-SE of selenomethionine
+/// is (Cordero et al., Dalton Trans. 2008, 2832).
 fn heterogen_bonds(atoms: &[ViewAtom]) -> Vec<(u64, u64)> {
     let mut residues: Vec<Vec<&ViewAtom>> = Vec::new();
     let mut index = HashMap::<(&str, i32, Option<char>, &str), usize>::new();
@@ -865,18 +871,74 @@ fn heterogen_bonds(atoms: &[ViewAtom]) -> Vec<(u64, u64)> {
                     continue;
                 }
                 let hydrogen = |atom: &ViewAtom| matches!(atom.element.as_str(), "H" | "D");
-                let limit = match (hydrogen(first), hydrogen(second)) {
+                let tolerance = match (hydrogen(first), hydrogen(second)) {
                     (true, true) => continue,
-                    (false, false) => 1.95,
-                    _ => 1.35,
+                    (false, false) => 0.40,
+                    _ => 0.30,
                 };
-                if first.position.distance2(second.position) < limit * limit {
+                let (Some(a), Some(b)) = (
+                    covalent_radius(&first.element),
+                    covalent_radius(&second.element),
+                ) else {
+                    continue;
+                };
+                let limit = a + b + tolerance;
+                let distance2 = first.position.distance2(second.position);
+                if distance2 < limit * limit && distance2 > 0.40 * 0.40 {
                     bonds.push((first.id, second.id));
                 }
             }
         }
     }
     bonds
+}
+
+/// Single-bond covalent radius in Å (Cordero et al. 2008; carbon sp3).
+fn covalent_radius(element: &str) -> Option<f64> {
+    Some(match element {
+        "H" | "D" => 0.31,
+        "B" => 0.84,
+        "C" => 0.76,
+        "N" => 0.71,
+        "O" => 0.66,
+        "F" => 0.57,
+        "SI" => 1.11,
+        "P" => 1.07,
+        "S" => 1.05,
+        "CL" => 1.02,
+        "AS" => 1.19,
+        "SE" => 1.20,
+        "BR" => 1.20,
+        "I" => 1.39,
+        "LI" => 1.28,
+        "NA" => 1.66,
+        "MG" => 1.41,
+        "AL" => 1.21,
+        "K" => 2.03,
+        "CA" => 1.76,
+        "V" => 1.53,
+        "CR" => 1.39,
+        "MN" => 1.39,
+        "FE" => 1.32,
+        "CO" => 1.26,
+        "NI" => 1.24,
+        "CU" => 1.32,
+        "ZN" => 1.22,
+        "MO" => 1.54,
+        "RU" => 1.46,
+        "RH" => 1.42,
+        "PD" => 1.39,
+        "AG" => 1.45,
+        "CD" => 1.44,
+        "W" => 1.62,
+        "RE" => 1.51,
+        "OS" => 1.44,
+        "IR" => 1.41,
+        "PT" => 1.36,
+        "AU" => 1.36,
+        "HG" => 1.32,
+        _ => return None,
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
