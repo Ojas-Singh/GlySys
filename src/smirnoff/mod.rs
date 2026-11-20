@@ -655,6 +655,54 @@ mod tests {
         m
     }
 
+    /// AM1-BCC types a four-connected phosphorus as 42 whether or not it
+    /// has a double bond (antechamber's ATOMTYPE_BCC.DEF), so a phosphonium
+    /// has its C-P corrections (9G1 failed: "no AM1-BCC bond correction for
+    /// C16-P10").
+    #[test]
+    fn a_phosphonium_has_bond_charge_corrections() {
+        let directions = [
+            [1.0, 1.0, 1.0],
+            [1.0, -1.0, -1.0],
+            [-1.0, 1.0, -1.0],
+            [-1.0, -1.0, 1.0],
+        ];
+        let mut elements = vec![15];
+        let mut bonds = Vec::new();
+        let mut positions = vec![[0.0; 3]];
+        for direction in directions {
+            let unit = direction.map(|v: f64| v / 3f64.sqrt());
+            let carbon = elements.len();
+            elements.push(6);
+            bonds.push((0, carbon, 1));
+            positions.push(unit.map(|v| 1.80 * v));
+            // Three hydrogens staggered around the C-P axis.
+            for other in directions.iter().filter(|other| **other != direction) {
+                let away = [
+                    unit[0] - other[0] / 3f64.sqrt() / 3.0,
+                    unit[1] - other[1] / 3f64.sqrt() / 3.0,
+                    unit[2] - other[2] / 3f64.sqrt() / 3.0,
+                ];
+                let length = (away[0].powi(2) + away[1].powi(2) + away[2].powi(2)).sqrt();
+                bonds.push((carbon, elements.len(), 1));
+                elements.push(1);
+                positions.push([
+                    1.80 * unit[0] + 1.09 * away[0] / length,
+                    1.80 * unit[1] + 1.09 * away[1] / length,
+                    1.80 * unit[2] + 1.09 * away[2] / length,
+                ]);
+            }
+        }
+        let mut m = molecule(&elements, &bonds);
+        for (atom, position) in m.atoms.iter_mut().zip(positions) {
+            atom.position = position;
+        }
+        m.atoms[0].formal_charge = 1;
+        let charges = ForceField::sage().unwrap().am1bcc_charges(&m).unwrap();
+        let total: f64 = charges.iter().sum();
+        assert!((total - 1.0).abs() < 1e-6, "{total}");
+    }
+
     #[test]
     fn sage_parameterizes_ethanol_completely() {
         let ff = ForceField::sage().unwrap();

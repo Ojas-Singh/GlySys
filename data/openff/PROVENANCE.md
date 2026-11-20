@@ -22,7 +22,10 @@ commit dad79f5a785b7013c0366d13efb1990f603ebd4a; MIT licence, Copyright (c)
 2020 Simon Boothroyd), converted to SMIRKS by `scripts/data/convert_am1bcc.py`.
 The conversion reproduces openff-recharge's `original-am1-bcc.json` exactly
 and additionally enables its phosphorus atom types and delocalized P-O / S-O
-corrections for ionized phosphates and sulfates.
+corrections for ionized phosphates and sulfates. Phosphorus type 42 follows
+antechamber's `ATOMTYPE_BCC.DEF` (any four-connected P, or a three-connected
+P with a double bond), so a phosphonium P+ is typed; openff-recharge's
+commented-out definition required a double bond for four-connected P too.
 
 ## AM1 parameters (`src/smirnoff/am1.rs`)
 

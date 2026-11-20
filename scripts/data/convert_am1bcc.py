@@ -25,7 +25,9 @@ atom_codes = {
     "33": "[#8X1$(*=[#6r]@[#7r,#8r]):1]", "32": "[#8X1$(*=[#6X3]-[#8X2]):1]", "31": "[#8X1,#8X2:1]",
 }
 if WITH_P:
-    atom_codes["42"] = "[#15X3$(*=[*]),#15X4$(*=[*]):1]"
+    # antechamber's ATOMTYPE_BCC.DEF: type 42 is any four-connected P, or a
+    # three-connected P with a double bond (a phosphonium P+ is 42 too).
+    atom_codes["42"] = "[#15X4,#15X3$(*=[*]):1]"
     atom_codes["41"] = "[#15X2,#15X3:1]"
 atom_codes.update({
     "53": "[#16X4:1]", "52": "[#16X3:1]", "51": "[#16X1,#16X2:1]", "61": "[#14X4:1]",
