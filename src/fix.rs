@@ -885,8 +885,9 @@ impl StructureFixer {
         }
     }
 
-    /// A protein residue at a chain end deposited with fewer than three heavy
-    /// atoms (a C-terminal residue of which only N was seen, 1HKD THR B49)
+    /// A polymer residue at a chain end deposited with fewer than three heavy
+    /// atoms (a C-terminal residue of which only N was seen, 1HKD THR B49; a
+    /// 5' nucleotide of which only O3' was seen, 3BSE DC A2)
     /// cannot be placed: completing it needs three atoms to superpose its
     /// template on, or a chain neighbour on both sides.  It is removed, like
     /// the unobserved residues beyond it, and its neighbour becomes the
@@ -900,7 +901,7 @@ impl StructureFixer {
                 .iter()
                 .filter(|atom| !atom.is_hydrogen())
                 .count();
-            if residue.kind == ResidueKind::Protein
+            if residue.is_polymer()
                 && !residue.is_cap()
                 && heavy < 3
                 && (residue.prev.is_none() || residue.next.is_none())
