@@ -248,10 +248,13 @@ struct Snapshot {
     rebuilds: u64,
 }
 
+/// `temperatures`: reference temperatures of replicas that do not run at
+/// the coupling's (leap-frog only).
 async fn evaluator(
     context: &GpuContext,
     setup: &Setup,
     starts: &[Start],
+    temperatures: &[(u32, [f64; 2])],
 ) -> (ResidentPbc, Vec<glysys_gpu::pbc::EnergyResult>) {
     let mut packing = PbcPacking::new(system(), CUTOFF, SKIN).unwrap();
     packing.pair_list_splits = SPLITS;
@@ -286,6 +289,10 @@ async fn evaluator(
             .unwrap();
     }
     let energies = gpu.energy_and_forces_replicas(true).await.unwrap();
+    for &(replica, kelvin) in temperatures {
+        gpu.set_replica_reference_temperatures(replica, kelvin)
+            .unwrap();
+    }
     if setup.coupling.is_some() {
         for (replica, start) in starts.iter().enumerate() {
             gpu.set_replica_leapfrog_variables(
@@ -308,8 +315,17 @@ async fn run(
     starts: &[Start],
     packets: &[usize],
 ) -> Vec<Vec<Result<Snapshot, String>>> {
+    run_at(setup, starts, packets, &[]).await
+}
+
+async fn run_at(
+    setup: &Setup,
+    starts: &[Start],
+    packets: &[usize],
+    temperatures: &[(u32, [f64; 2])],
+) -> Vec<Vec<Result<Snapshot, String>>> {
     let context = GpuContext::new(GpuContextOptions::default()).await.unwrap();
-    let (gpu, _) = evaluator(&context, setup, starts).await;
+    let (gpu, _) = evaluator(&context, setup, starts, temperatures).await;
     let mut done = 0usize;
     let mut out = Vec::new();
     for &steps in packets {
@@ -471,6 +487,46 @@ fn a_replica_neither_sees_nor_changes_the_others() {
         let error = clashing[0][1].as_ref().expect_err("the clash fails");
         assert!(error.starts_with("GPU execution failed: "), "{error}");
         eprintln!("the clashing replica reports: {error}");
+    });
+}
+
+/// A replica of a batch may run at its own temperature (the basis of replica
+/// exchange): with 350 K set for replica 1 it follows a single run whose
+/// coupling is at 350 K bit for bit, and replica 0 still its 300 K run.
+#[test]
+fn a_replica_runs_at_its_own_temperature() {
+    let _guard = gpu_test_guard();
+    let integrator = Integrator::Leapfrog(Ensemble::Nvt);
+    let (setup, starts) = starts(ElectrostaticsModel::Pme, integrator, &[11, 12]);
+    let mut hot = Setup {
+        coupling: setup.coupling.clone(),
+        backend: setup.backend.clone(),
+        ..setup
+    };
+    let coupling = hot.coupling.as_mut().unwrap();
+    // as `TemperatureGroup::inverse_mass` gives it for a 350 K group
+    let period = 0.5 / std::f64::consts::TAU;
+    coupling.reference_temperature_k = [350.0; 2];
+    coupling.inverse_q = [1.0 / (period * period * 350.0); 2];
+    let packets = [50, 150];
+    pollster::block_on(async {
+        let batch = run_at(&setup, &starts, &packets, &[(1, [350.0; 2])]).await;
+        let cold = run(&setup, &starts[..1], &packets).await;
+        let warm = run(&hot, &starts[1..], &packets).await;
+        for packet in 0..packets.len() {
+            assert!(batch[packet][0].as_ref().unwrap() == cold[packet][0].as_ref().unwrap());
+            assert!(batch[packet][1].as_ref().unwrap() == warm[packet][0].as_ref().unwrap());
+        }
+        // and the 350 K replica's thermostat pushes the other way
+        let xi = |s: &Result<Snapshot, String>| {
+            s.as_ref().unwrap().variables.unwrap().thermostat_position[0]
+        };
+        assert!(
+            xi(&batch[1][1]) < xi(&batch[1][0]),
+            "{} {}",
+            xi(&batch[1][1]),
+            xi(&batch[1][0])
+        );
     });
 }
 

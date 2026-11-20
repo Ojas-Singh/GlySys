@@ -40,6 +40,17 @@ checkpoint envelopes, raw pre-runtime state records, and worker messages are
 rejected with a migration error; there is one writer and no compatibility
 decoder in the runtime.
 
+`ReplicaBatchSession` runs R replicas of one explicit-solvent system and
+protocol (apart from the seed) on one batched resident evaluator, every
+dispatch covering all of them (`docs/batched-replicas.md`). Each replica has
+its own host state, diagnostics and checkpoints in the format of a single
+session, so a replica's checkpoint resumes in either kind of session; a
+replica whose device status word reports a failure stops alone and keeps its
+last good state. `batch_unsupported_reason` says why a protocol cannot run
+batched, and `ReplicaBatchSession::max_replicas` how many replicas of a
+system one evaluator takes on a device (its buffer and binding limits; a
+browser's are smaller than native ones).
+
 Native `glysys-md` is a command adapter around `ExecutionSession`. The browser
 worker owns one context for its active job, passes that handle through
 preparation/hydration/dynamics, and releases it when the job ends. The worker
