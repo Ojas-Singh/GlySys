@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+Since 0.1.2: carbohydrates are read from their atoms and GLYCAM-Web's
+residues are added; solvated boxes are clear of clashes and the Amber files
+hold TIP3P as tleap writes it; the Langevin integrators hold the bath
+temperature with constrained solutes; GPU runs no longer stop on stale
+readbacks; hydrogen mass repartitioning allows 4 fs steps; the GPU PME mesh
+is the CPU's; and a Python package.
+
+### Solvation and the Amber files
+
 Solvated boxes are clear of clashes by the minimum image and start at the
 water template's density, and the Amber files hold TIP3P as tleap writes it
 and can be read by sander. Measured on 25 boxes (the dipeptide, 1CRN, the two
@@ -58,6 +67,8 @@ Output changes (every solvated system changes):
   unchanged. `benchmarks/glysys_water.py` gives the OpenMM parity scripts
   GlySys' water from either kind of prmtop.
 
+### Carbohydrates
+
 Carbohydrates are read from their atoms, and GLYCAM-Web's residues are added.
 On the 2,542 reference lectin-glycan sites of SugarGLIDER, `inspect` now
 parameterizes 91.8% with GLYCAM (0.1.2: 48.0%), 99.3% with `prepare --fix`.
@@ -106,7 +117,7 @@ Output changes:
   TIP3P; protein residues are not scaled (a `charge_scaling` warning lists
   them).
 
-### Changes
+Changes:
 
 - `src/carbohydrate.rs`: carbohydrate identification by induced subgraph
   match, stereocentre configuration, linkage form and aglycone/substituent
@@ -124,7 +135,8 @@ Output changes:
 - Removed: the reducing-O1 splitter that moved any atom named O1 (a ketose's
   C1 hydroxyl) into `ROH`.
 
-### Dynamics fixes
+
+### Dynamics
 
 - Explicit-water BAOAB (the Langevin method; CPU and GPU) ran a constrained
   solute cold: its half-step SHAKE corrected the X-H bonds along the drifted
@@ -141,16 +153,45 @@ Output changes:
   with that step's box scaling undone (the barostat scales the coordinates
   after the constraints), so a GPU batch may end on such a step while the
   box compresses fast.
-- The GPU tile engine flags an energy or force beyond the range of its
-  fixed-point sums (2^31 kcal/mol) instead of returning a clamped or wrapped
-  value; GPU-scored minimisation of a freshly solvated box ended at
-  1e11-1e14 kcal/mol because of it.
-- GPU readbacks wait for the submitted work before copying: on the GB10 a
-  snapshot copied right behind a BAOAB batch of a 7,743-atom box now and
-  then held velocities off their constraints (every water), and the run
-  stopped.
 - `glysys-md` observables report the temperature its frames report
   (`ExecutionSession::reported_kinetic_energy`).
+- Implicit-solvent BAOAB (CPU and GPU) reports the temperature of the middle
+  of its step as well (`CpuSimulation::reported_kinetic_energy`); a stiff
+  harmonic mode at omega dt/2 = 0.3 read 272.5 K from the stored velocities,
+  299.5 K now, in a 300 K bath.
+- LF-middle Langevin takes NPT stages with the Monte Carlo barostat (explicit
+  solvent, reaction field, on the CPU), OpenMM's usual NPT pairing. The
+  dipeptide in 2,394 atoms (9 Å, dispersion correction, 300 K, 1 bar, a move
+  every 25 steps) settles at 0.9993 ± 0.0014 g/mL over 200 ps; OpenMM
+  8.6.1's LangevinMiddleIntegrator with its MonteCarloBarostat and the same
+  model gives 0.9981 ± 0.0006 g/mL over 1 ns.
+- The preparation minimiser moves no atom more than 0.1 Å per steepest-descent
+  trial (GROMACS' default `emstep`), nor any coordinate more than 0.1 Å in an
+  L-BFGS line search along a steepest-descent direction
+  (`LbfgsConfig::max_coordinate_step`). Its trials moved atoms by 0.01-0.1
+  times their gradient, several Å out of the strongest contacts of a
+  clash-free box, and reached 5.4e4-2.9e12 kcal/mol on 20 solvated boxes
+  (dipeptide, 1CRN, two GOTW glycans, 8-15 Å padding); now -46,000 to
+  -2,080 kcal/mol, at most 259 above the start, with final energies within
+  -0.35% and +0.19% of before after 500 iterations, for 20-40% more
+  evaluations.
+- Checkpoints written by earlier builds resume again: the dynamics
+  checkpoints hash the `Debug` text of their system, and the new report and
+  option fields (box contacts, density, hydrogen mass repartitioning) are left
+  out of it while they hold the values an earlier build had.
+- Energy conservation, measured (100 ps NVE at 2 fs, dipeptide in 2,394 atoms,
+  9 Å cutoff): velocity Verlet with reaction field gains 0.015 kT per ns and
+  degree of freedom, OpenMM 0.012 (Reference) and 0.017 (CPU, mixed) from
+  the same state; that is the unswitched cutoff, in either engine. The
+  leap-frog integrator with PME conserves energy (+0.0001 kT/ns/DOF with one
+  centre-of-mass group, -0.001 without removal; OpenMM PME +0.00004), but
+  the GOTW recipe removes the centre-of-mass motion of the water and of the
+  solute separately (`comm-grps`), every 100 steps, and in NVE each removal
+  takes the solute's centre-of-mass kinetic energy out of the system:
+  -1.54 kT/ns/DOF on this box, and -0.196 on the 16,273-atom glycan box on
+  the GPU, which gains +0.0078 with one group (OpenMM on that box: +0.030 in
+  single and +0.0005 in mixed precision). GROMACS does the same; use one
+  group to test energy conservation.
 
 ### Hydrogen mass repartitioning and 4 fs steps
 
@@ -167,18 +208,26 @@ Output changes:
 - Protocols take `massRepartitionFactor` and `massRepartitionWater`; the
   session repartitions its system before it builds an integrator, on a new
   run and on a resume, and the integrators refuse a system whose masses
-  differ. `glysys-md run --hmr [FACTOR] [--hmr-water] [--timestep-fs DT]`
-  sets them for a new run, and `resolve-mdp` maps GROMACS'
+  differ. `glysys-md run --hmr [FACTOR] [--hmr-water [true|false]]
+  [--timestep-fs DT]` sets them for a new run, and `resolve-mdp` maps GROMACS'
   `mass-repartition-factor` (water included, as GROMACS applies it).
 - Explicit-solvent protocols may ask for up to 4 fs; the engine allows more
   than 2 fs only for a box with constrained bonds to hydrogen whose hydrogens
   outside rigid water carry at least 3.024 Da. The GPU LF-middle integrator
   takes 4 fs. Implicit solvent stays at 2 fs.
-- `glysys-md` notes when a leap-frog Nose–Hoover run above 2 fs keeps
-  1.008 Da water hydrogens: on the glycan box at 4 fs such water translates
-  at 298.1 K and rotates at 301.8 K (299.6 K and 300.3 K at 2 fs), and the
-  box is 0.1% denser than at 2 fs; with the water repartitioned too the two
-  are 299.5 K and 300.5 K.
+- With the leap-frog Nose–Hoover recipe above 2 fs, water whose hydrogens
+  keep 1.008 Da runs cold: on the glycan box at 4 fs it translates at
+  298.1 K and rotates at 301.8 K (299.6 K and 300.3 K at 2 fs), and the box
+  is 0.1% denser than at 2 fs; with the water repartitioned too the two are
+  299.5 K and 300.5 K. `glysys-md run --hmr` therefore repartitions the water
+  too for that integrator above 2 fs (GROMACS' rule) and leaves it alone
+  otherwise (ParmEd's rule, which `prepare --hmr` keeps); `--hmr-water
+  true|false` decides it explicitly, and `glysys-md` notes a leap-frog run
+  above 2 fs with 1.008 Da water hydrogens.
+- BAOAB holds the bath at 4 fs as at 2 fs with the BAOAB fix above (GOTW
+  example box, 8,097 atoms, reaction field, 20 ps after 10 ps): reported
+  299.8 K (CPU) and 299.0 K (GPU) at 2 fs, 299.9 K (CPU) and 299.3 K
+  (GPU) at 4 fs with `--hmr`.
 
 ### GPU engine
 
@@ -194,6 +243,23 @@ Output changes:
   process on one GPU device.
 - The GPU stage profile writes timestamps between the dispatches of one pass
   and keeps per-step stage times (`take_gpu_stage_samples_us`).
+- GPU readbacks record the transfer-to-host barrier wgpu 26 leaves out
+  (`make_copies_host_visible`, Vulkan). Without it the host now and then read
+  part or all of a snapshot from the staging buffer's previous contents: runs
+  stopped with one water 0.5-2.2 Å off its geometry or every water's
+  velocities off their constraints, while the device state was right. On the
+  GB10 with other jobs on it: 6 of 30 example-box runs stopped without the
+  barrier, none of 30 with it; a buffer stamped and read 20,000 times showed
+  8 and 9 stale reads without it, 2 with the wait for the queue the
+  readbacks did before (now removed), none with it.
+- The tile engines flag an energy or force beyond the range of their
+  fixed-point sums (2^31 kcal/mol) instead of returning a clamped or wrapped
+  value: the explicit engine through its status word (GPU-scored
+  minimisation of a freshly solvated box ended at 1e11-1e14 kcal/mol because
+  of it), the implicit one through the LF-middle batch status.
+- Metal on Apple targets and DX12 next to Vulkan on Windows (wgpu features);
+  Linux keeps Vulkan alone. Compile-checked for aarch64-apple-darwin and
+  x86_64-pc-windows-gnu, not run.
 
 ### Python package
 
@@ -206,6 +272,11 @@ Output changes:
   `.mdp` recipes, numpy frames, v3 checkpoints) and `devices()`. Errors are
   Python exceptions with the residue at fault; long calls release the GIL.
   See `docs/python.md`.
+- `prepare(hmr=..., hmr_water=...)` and `Simulation(hmr=..., hmr_water=...,
+  timestep_fs=...)` as `prepare --hmr` and `glysys-md run --hmr`;
+  `System.to_openmm(water="glysys")` gives GlySys' own water terms (H-O-H
+  angle, no H-H spring) for comparisons with the GlySys energy, since the
+  prmtop now holds TIP3P as tleap writes it.
 
 ## 0.1.2 - 2026-10-15
 

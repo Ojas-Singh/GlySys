@@ -92,8 +92,11 @@ terminal atoms scaled and its central atom taking the rest. Water stays TIP3P
 (prosECCo75 uses the CHARMM TIP3P), and protein residues are not scaled.
 
 `glysys-md` is the native session adapter; it does not require WASM or a
-browser. `--threads` is per process, so a Slurm replica should receive only
-the CPUs in its allocation. The default GPU policy is adaptive and queries
+browser. The GPU engine uses Vulkan on Linux and Windows, Metal on macOS and
+DX12 on Windows; it has been run and measured through Vulkan only (the GPUs
+named below), the Metal and DX12 builds are compile-checked. `--threads` is
+per process, so a Slurm replica should receive only the CPUs in its
+allocation. The default GPU policy is adaptive and queries
 legal wgpu limits; `--gpu-memory low-memory` restores the historical 256 MiB
 cap, while `--gpu-memory-mib N` sets an explicit aggregate budget. `devices`
 prints adapter type, features, and limits so a Vulkan device can be audited
@@ -101,13 +104,15 @@ before a benchmark.
 
 Explicit periodic dynamics runs with reaction-field or smooth particle-mesh
 Ewald (PME) electrostatics, on the CPU and on the GPU. Three integrators are
-available:
-velocity Verlet / BAOAB Langevin with the Monte Carlo barostat, OpenMM's
-LF-middle Langevin scheme (constant volume), and the leap-frog integrator of
-GROMACS' `md` with Nose–Hoover temperature coupling per group and isotropic
-Parrinello–Rahman pressure coupling. The last one runs the GOTW recipe as its
-GROMACS parameter files state it, on CPU threads or on one GPU
-(`--backend vulkan`):
+available: velocity Verlet / BAOAB Langevin, OpenMM's LF-middle Langevin
+scheme, both with the Monte Carlo barostat for constant pressure (reaction
+field, on the CPU; on the GPU they run at constant volume), and the leap-frog
+integrator of GROMACS' `md` with Nose–Hoover temperature coupling per group
+and isotropic Parrinello–Rahman pressure coupling. (LF-middle with the Monte
+Carlo barostat gives the dipeptide box 0.9993 ± 0.0014 g/mL, OpenMM's
+LangevinMiddle integrator with its barostat and the same reaction field
+0.9981 ± 0.0006 g/mL.) The last one runs the GOTW recipe as its GROMACS
+parameter files state it, on CPU threads or on one GPU (`--backend vulkan`):
 
 ```console
 glysys-md run --input prepared --output replica-01 --backend cpu --threads 8 \
@@ -210,7 +215,11 @@ A box prepared without it can be run with repartitioned masses:
 `glysys-md run --hmr --timestep-fs 4`, `massRepartitionFactor` (and
 `massRepartitionWater`) in a protocol, or `mass-repartition-factor` in a
 GROMACS parameter file, which `resolve-mdp` maps with water included, as
-GROMACS applies it. The session applies the protocol's repartitioning to
+GROMACS applies it. `glysys-md run --hmr` takes the water too when the
+protocol is the leap-frog Nose–Hoover recipe above 2 fs (GROMACS' rule, see
+below why) and leaves it alone otherwise (ParmEd's rule, which `prepare
+--hmr` keeps for the files other engines read); `--hmr-water true|false`
+decides it either way. The session applies the protocol's repartitioning to
 its system before it builds an integrator, on the CPU and the GPU and again
 when it resumes from the checkpoint, so constraints, kinetic energy, the
 checkpoint and the dry solute files of `--trajectory-atoms solute` all carry
@@ -250,11 +259,12 @@ residues, four GLYCAM-Web conformers in boxes of 16,216 to 18,149 atoms),
   water translates at 298.1 K and rotates at 301.8 K (2 fs: 299.6 K and
   300.3 K). With the water repartitioned too, as GROMACS does, the two are
   299.5 K and 300.5 K and a 515 ps NPT run has the 2 fs density
-  (1.0087 g/mL on the conformer whose 2 fs density is 1.0087). `glysys-md`
-  prints a note for a leap-frog run above 2 fs with 1.008 Da water
-  hydrogens. OpenMM's LangevinMiddle integrator with its Monte Carlo
-  barostat on the same box gives 1.0084 g/mL at 2 fs and 1.0089 g/mL at
-  4 fs with its own repartitioning.
+  (1.0087 g/mL on the conformer whose 2 fs density is 1.0087). Hence the
+  water rule of `glysys-md run --hmr` above; `glysys-md` notes a leap-frog
+  run above 2 fs that keeps 1.008 Da water hydrogens (a box prepared with
+  `--hmr`, or `--hmr-water false`). OpenMM's LangevinMiddle integrator with
+  its Monte Carlo barostat on the same box gives 1.0084 g/mL at 2 fs and
+  1.0089 g/mL at 4 fs with its own repartitioning.
 - The glycan's 29 glycosidic torsions over the four 1 ns runs of each step:
   Jensen–Shannon divergence between 2 fs and 4 fs 0.024 on average (largest
   0.124), against 0.078 and 0.085 between two halves of the runs of one
@@ -266,30 +276,34 @@ residues, four GLYCAM-Web conformers in boxes of 16,216 to 18,149 atoms),
   masses, left a chair for 1 ps).
 - LF-middle Langevin (1CRN, GPU, reaction field, 200 ps NVT): 300.5 K and
   301.1 K, potential energy -36,579.5 and -36,577.0 kcal/mol (block errors
-  11 and 12). BAOAB with the Monte Carlo barostat (dipeptide, CPU, 200 ps
-  NPT): 0.9993 and 0.9992 g/mL. BAOAB reports the kinetic temperature of its
-  full-step velocities, 296.5 K at 2 fs and 292.5 K at 4 fs, and its
-  configuration is colder than LF-middle's at either step (glycan box,
-  constant volume, 30 to 54 ps: water translation 297.2 K at 2 fs and
-  295.9 K at 4 fs, against 299.7 K with LF-middle); LF-middle and the
-  leap-frog recipe are the integrators for 4 fs.
-- Energy in NVE, after NVT and NPT equilibration (drift of potential plus
-  kinetic energy from a linear fit, per ns and degree of freedom): GOTW
-  leap-frog on the glycan box on the GPU -0.21 kT at 2 fs (500 ps) and
-  -0.11 kT at 4 fs (368 ps); on the dipeptide on the CPU -1.54 and
-  -0.81 kT (200 ps); velocity Verlet with reaction field on the dipeptide
-  on the CPU -1.00 and -1.39 kT. Every run loses energy at 2 fs already;
-  at 4 fs the leap-frog runs lose half as much per nanosecond (half as many
-  steps) and velocity Verlet 39% more.
-- Throughput, with the 2 fs and 4 fs windows alternated while the machine
-  carried a load average of 87-114 and the GPU was 88-95% busy with other
-  jobs before each window (`glysys-md benchmark`, medians of three GPU and
-  two CPU windows): GOTW recipe on the glycan box (16,273 atoms) 71.8 and
-  137.4 ns/day on the GPU, 4.8 and 9.2 ns/day on 8 CPU threads; 1CRN with
-  LF-middle and reaction field 130.2 and 232.8 ns/day on the GPU, 6.8 and
-  12.0 ns/day on 8 threads. On the GPU the pair list is rebuilt every 3.7
-  steps at 4 fs and every 6.6 to 7.0 steps at 2 fs; a skin of 1 to 3 Å
-  (every 2.3 to 8.7 steps) kept the 4 fs rate within 124 to 143 ns/day.
+  11 and 12). BAOAB (GOTW example box, 8,097 atoms, reaction field, 20 ps
+  after 10 ps, seed 1) reports 299.8 K on the CPU and 299.0 K on the GPU
+  at 2 fs, 299.9 K and 299.3 K at 4 fs with `--hmr`; the temperature of its
+  stored, end-of-step velocities is lower by the (omega dt/2)^2 of each mode,
+  2.0 K at 2 fs and 7.5-7.6 K at 4 fs. (Before the BAOAB fix of this release
+  its constrained solute ran cold at either step.)
+- Energy in NVE (100 ps at 2 fs, the dipeptide in 2,394 atoms, 9 Å cutoff,
+  drift of potential plus kinetic energy from a linear fit, per ns and degree
+  of freedom): velocity Verlet with reaction field +0.015 kT, OpenMM from the
+  same state +0.012 (Reference) and +0.017 (CPU), the effect of the
+  unswitched cutoff in either engine; the leap-frog integrator with PME
+  +0.0001 kT with one centre-of-mass group and -0.001 kT without removal
+  (OpenMM +0.00004). The GOTW recipe removes the centre-of-mass motion of the
+  water and of the solute separately every 100 steps, and in NVE each removal
+  takes the solute's centre-of-mass kinetic energy out: -1.54 kT on this box,
+  half as much per nanosecond at 4 fs, where the same 100 steps take twice as
+  long. On the GPU (glycan box, 16,273 atoms, PME, 100 ps) the recipe loses
+  0.196 kT and one group gains 0.0078 kT, the cost of single-precision
+  integration: OpenMM on that box gains 0.030 kT in single and 0.0005 kT in
+  mixed precision.
+- Throughput: 4 fs with `--hmr` against 2 fs, the two alternated with
+  `glysys-md benchmark` while other users' jobs kept the machine and the GPU
+  busy (GPU 88-95% before each window, so absolute rates are not given):
+  1.91 times the 2 fs rate for the GOTW recipe on the glycan box (16,273
+  atoms) on the GPU and 1.92 on 8 CPU threads, 1.79 and 1.76 for 1CRN with
+  LF-middle and reaction field. On the GPU the pair list is rebuilt every 3.7
+  steps at 4 fs and every 6.6 to 7.0 steps at 2 fs; skins of 1 to 3 Å (every
+  2.3 to 8.7 steps) gave no gain.
 
 ## 1CRN dynamics qualification
 
@@ -490,8 +504,11 @@ trajectory = sim.run(ps=10)                    # trajectory.coordinates: (frames
 handoff = system.to_openmm()                   # openmm System, Topology, positions
 ```
 
-Build it from a checkout with `maturin develop --release` (wheels are not
-published yet). See [`docs/python.md`](docs/python.md).
+`prepare(hmr=True)` and `Simulation(system, hmr=True, timestep_fs=4)`
+repartition hydrogen masses as `prepare --hmr` and `glysys-md run --hmr` do,
+and `to_openmm(water="glysys")` gives OpenMM GlySys' own water terms for
+energy comparisons. Build it from a checkout with `maturin develop --release`
+(wheels are not published yet). See [`docs/python.md`](docs/python.md).
 
 ## Rust API
 

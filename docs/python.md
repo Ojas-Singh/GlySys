@@ -120,20 +120,31 @@ sim.context.setPositions(handoff.positions)
 
 `nonbonded_method="rf"` builds OpenMM's `CutoffPeriodic` as GlySys's own
 reaction field (dielectric 78.5, no switching, no dispersion correction);
-other keyword arguments go to `AmberPrmtopFile.createSystem`. The test suite
-checks that OpenMM's Reference platform gives the GlySys energies and forces
-of the written prmtop in vacuum, with reaction field and with PME.
+other keyword arguments go to `AmberPrmtopFile.createSystem`. The prmtop holds
+TIP3P as tleap writes it (O-H and H-H bonds, no H-O-H angle), so a rigid water
+gets tleap's H-H distance (1.5136 Å) and a flexible one an H-H spring;
+`water="glysys"` gives every water GlySys' own terms instead (the H-O-H angle,
+no H-H spring, and for rigid water the 1.51390 Å of GlySys' SETTLE). The test
+suite checks that OpenMM's Reference platform gives the GlySys energies and
+forces of the written prmtop, with GlySys' water, in vacuum, with reaction
+field and with PME.
 
 ## Simulations
 
 `glysys.Simulation(system_or_bundle_directory, backend="auto", threads=None,
-protocol=None, mdp=None, temperature=None, timestep=None, seed=None,
-frame_interval=None, frame_atoms="all", checkpoint=None)`
+protocol=None, mdp=None, temperature=None, timestep=None, timestep_fs=None,
+hmr=None, hmr_water=None, seed=None, frame_interval=None, frame_atoms="all",
+checkpoint=None)`
 
 - `backend="auto"` uses a GPU when one is usable and falls back to the CPU,
   recording `sim.fallback_reason`; `"gpu"` raises `DeviceUnavailableError`
   instead. `glysys.devices()` lists the adapters wgpu sees. `threads` is the
   CPU thread count of this simulation.
+- `hmr=True` (or a factor) repartitions hydrogen masses for this run, as
+  `glysys-md run --hmr`, and allows `timestep_fs=4`; the water follows the
+  integrator (repartitioned for the leap-frog recipe above 2 fs) unless
+  `hmr_water` says. `glysys.prepare(..., hmr=True)` writes repartitioned
+  masses into the system itself (water left alone unless `hmr_water=True`).
 - The protocol is what `glysys-md run` infers (`glysys.default_protocol(system)`
   shows it); `protocol={...}` replaces fields (snake_case or the camelCase of
   protocol JSON), and `mdp=[...]` reads GROMACS files of the GOTW recipe as
