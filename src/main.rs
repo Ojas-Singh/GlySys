@@ -174,8 +174,9 @@ struct PrepareArgs {
     #[arg(long = "protein-ff", value_enum)]
     protein_ff: Option<ProteinFfArg>,
     /// Water model, with the ion parameters AmberTools loads for it: tip3p
-    /// (default), opc, opc3, spce, tip4pew. Four-site models (opc, tip4pew)
-    /// carry a massless extra point; glysys-md refuses them.
+    /// (default), opc, opc3, spce, tip4pew (opc and tip4pew carry a massless
+    /// extra point). A model other than TIP3P is written for OpenMM, Amber and
+    /// GROMACS; glysys-md refuses it.
     #[arg(long, value_enum)]
     water: Option<WaterArg>,
     #[command(flatten)]
