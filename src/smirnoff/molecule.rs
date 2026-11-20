@@ -286,9 +286,13 @@ impl Molecule {
         (distance, parent)
     }
 
-    /// MDL aromaticity: six-membered rings of C/N whose atoms each carry one
-    /// double bond inside the same fused six-ring system and no exocyclic
-    /// double bond.  Five-membered heterocycles are not aromatic.
+    /// MDL aromaticity as RDKit applies it (`AROMATICITY_MDL`, which the
+    /// OpenFF toolkit uses with SMIRNOFF force fields): six-membered rings of
+    /// C/N whose atoms each carry exactly one double bond, inside the ring or
+    /// to an atom of a fused ring (a ring bond: the benzo ring of
+    /// 2H-indazole), but not to an atom outside the rings (quinones and
+    /// pyridones are not aromatic).  Five-membered heterocycles are not
+    /// aromatic.
     fn perceive_mdl_aromaticity(&mut self, rings: &[Vec<usize>]) {
         let six = rings
             .iter()
@@ -350,7 +354,7 @@ impl Molecule {
                 .iter()
                 .filter(|(_, bond)| self.bonds[*bond].order == 2)
                 .collect::<Vec<_>>();
-            doubles.len() == 1 && system.contains(&doubles[0].0)
+            doubles.len() == 1 && (system.contains(&doubles[0].0) || self.ring_bond[doubles[0].1])
         })
     }
 }
