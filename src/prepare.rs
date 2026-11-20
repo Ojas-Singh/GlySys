@@ -2320,9 +2320,21 @@ fn glycosyl(residue: &PdbResidue) -> bool {
 /// type, which agrees with the standard atomic weight to the rounding of the
 /// Amber files (<= 0.031 %, Zn 65.4), or the standard atomic weight itself
 /// for small molecules.  A missing mass (F, Br and I in small molecules were
-/// given 0) would reach every topology the system is written to.
+/// given 0) would reach every topology the system is written to. The
+/// massless extra points of four-site water (OPC, TIP4P-Ew) are virtual
+/// sites, not atoms with a missing mass.
 fn check_masses(system: &System) -> Result<()> {
-    for atom in &system.atoms {
+    let sites = system
+        .virtual_sites
+        .iter()
+        .map(|site| site.site)
+        .collect::<HashSet<_>>();
+    for (index, atom) in system.atoms.iter().enumerate() {
+        // The extra point of a four-site water is a massless virtual site
+        // (element 0); it carries charge only.
+        if sites.contains(&index) && atom.element == 0 && atom.mass == 0.0 {
+            continue;
+        }
         let standard = crate::elements::standard_atomic_weight(atom.element);
         let agrees =
             standard.is_some_and(|standard| (atom.mass - standard).abs() <= 1.0e-3 * standard);
