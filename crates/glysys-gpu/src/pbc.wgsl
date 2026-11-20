@@ -77,6 +77,26 @@ const FIXED_NEIGHBOR_ROW_WIDTH: u32 = 640u;
 // water k, in amu A^2, in out[2n + k].x (the leap-frog reduction divides by
 // dt^2). Arms are relative positions at the start of the step.
 override CONSTRAINT_VIRIAL: bool = false;
+
+// Batched replicas (docs/batched-replicas.md), for the integrator kernels the
+// tiled engine runs (the CSR and fixed-row neighbor and pair kernels are
+// single-system): the replica of a workgroup is its z index, and each
+// per-replica buffer holds the replicas one after another at these strides
+// (elements). One system: REPLICAS = 1 and the replica is the constant 0.
+override REPLICAS: u32 = 1u;
+override SYS_STRIDE: u32 = 0u;
+override AUX_STRIDE: u32 = 0u;
+override OUT_STRIDE: u32 = 0u;
+override BCOORDS_STRIDE: u32 = 0u;
+override STATE_STRIDE: u32 = 0u;
+
+var<private> replica: u32;
+fn enter(z: u32) { replica = select(0u, z, REPLICAS > 1u); }
+fn sys_at(k: u32) -> u32 { return replica * SYS_STRIDE + k; }
+fn aux_at(k: u32) -> u32 { return replica * AUX_STRIDE + k; }
+fn out_at(k: u32) -> u32 { return replica * OUT_STRIDE + k; }
+fn bc_at(k: u32) -> u32 { return replica * BCOORDS_STRIDE + k; }
+fn state_at(k: u32) -> u32 { return replica * STATE_STRIDE + k; }
 // A dense protein interior can legitimately have more than 512 atoms within
 // the Verlet radius at a 9 A cutoff.  Keep a bounded local gather, but leave
 // enough headroom for those valid systems; the resident host still reports a
@@ -719,19 +739,20 @@ fn clear_meta(@builtin(global_invocation_id) id: vec3<u32>) {
 
 @compute @workgroup_size(64)
 fn integrate_first(@builtin(global_invocation_id) id: vec3<u32>) {
+  enter(id.z);
   let i = id.x;
   let n = n_atoms();
   if (i >= n) { return; }
   let dt = config.dynamic_.z;
-  let mass = max(sys[2u * i].w, 1e-12);
-  var velocity = state[i].xyz;
-  velocity += -0.5 * dt * ACCEL / mass * out[n + i].xyz;
-  let old_position = sys[2u * i + 1u].xyz;
-  let position = sys[2u * i + 1u].xyz + velocity * dt;
-  state[i] = vec4<f32>(velocity, state[i].w);
-  state[n + i] = vec4<f32>(old_position, 0.0);
-  out[5u * n + i] = vec4<f32>(old_position, 0.0);
-  sys[2u * i + 1u] = vec4<f32>(position, 0.0);
+  let mass = max(sys[sys_at(2u * i)].w, 1e-12);
+  var velocity = state[state_at(i)].xyz;
+  velocity += -0.5 * dt * ACCEL / mass * out[out_at(n + i)].xyz;
+  let old_position = sys[sys_at(2u * i + 1u)].xyz;
+  let position = sys[sys_at(2u * i + 1u)].xyz + velocity * dt;
+  state[state_at(i)] = vec4<f32>(velocity, state[state_at(i)].w);
+  state[state_at(n + i)] = vec4<f32>(old_position, 0.0);
+  out[out_at(5u * n + i)] = vec4<f32>(old_position, 0.0);
+  sys[sys_at(2u * i + 1u)] = vec4<f32>(position, 0.0);
 }
 
 // First A/2 drift for the resident BAOAB Langevin path. The constrained
@@ -739,18 +760,19 @@ fn integrate_first(@builtin(global_invocation_id) id: vec3<u32>) {
 // (2 for a half-step) when applying its position impulse to velocities.
 @compute @workgroup_size(64)
 fn integrate_first_half(@builtin(global_invocation_id) id: vec3<u32>) {
+  enter(id.z);
   let i = id.x;
   let n = n_atoms();
   if (i >= n) { return; }
   let dt = config.dynamic_.z;
-  let mass = max(sys[2u * i].w, 1e-12);
-  var velocity = state[i].xyz;
-  velocity += -0.5 * dt * ACCEL / mass * out[n + i].xyz;
-  let old_position = sys[2u * i + 1u].xyz;
+  let mass = max(sys[sys_at(2u * i)].w, 1e-12);
+  var velocity = state[state_at(i)].xyz;
+  velocity += -0.5 * dt * ACCEL / mass * out[out_at(n + i)].xyz;
+  let old_position = sys[sys_at(2u * i + 1u)].xyz;
   let position = old_position + velocity * (0.5 * dt);
-  state[i] = vec4<f32>(velocity, state[i].w);
-  state[n + i] = vec4<f32>(old_position, 0.0);
-  sys[2u * i + 1u] = vec4<f32>(position, 0.0);
+  state[state_at(i)] = vec4<f32>(velocity, state[state_at(i)].w);
+  state[state_at(n + i)] = vec4<f32>(old_position, 0.0);
+  sys[sys_at(2u * i + 1u)] = vec4<f32>(position, 0.0);
 }
 
 // Stateful per-atom OU thermostat. The evolving state word is the only
@@ -758,17 +780,18 @@ fn integrate_first_half(@builtin(global_invocation_id) id: vec3<u32>) {
 // a host-side random upload each step.
 @compute @workgroup_size(64)
 fn langevin_ou(@builtin(global_invocation_id) id: vec3<u32>) {
+  enter(id.z);
   let i = id.x;
   let n = n_atoms();
   if (i >= n) { return; }
   let friction = max(config.dynamic_.w, 0.0);
   let dt = config.dynamic_.z;
   let decay = exp(-friction * dt);
-  let mass = max(sys[2u * i].w, 1e-12);
+  let mass = max(sys[sys_at(2u * i)].w, 1e-12);
   let sigma = sqrt(max((1.0 - decay * decay) * 0.00198720425864083
       * config.thermo.x * ACCEL / mass, 0.0));
-  let random = rng_normal3(bitcast<u32>(state[i].w));
-  state[i] = vec4<f32>(decay * state[i].xyz + sigma * random.xyz, random.w);
+  let random = rng_normal3(bitcast<u32>(state[state_at(i)].w));
+  state[state_at(i)] = vec4<f32>(decay * state[state_at(i)].xyz + sigma * random.xyz, random.w);
 }
 
 // Second A/2 drift after the OU thermostat. It replaces the old position in
@@ -776,27 +799,30 @@ fn langevin_ou(@builtin(global_invocation_id) id: vec3<u32>) {
 // impulse as on the first half-step.
 @compute @workgroup_size(64)
 fn integrate_second_half(@builtin(global_invocation_id) id: vec3<u32>) {
+  enter(id.z);
   let i = id.x;
   let n = n_atoms();
   if (i >= n) { return; }
   let dt = config.dynamic_.z;
-  let old_position = sys[2u * i + 1u].xyz;
-  let position = old_position + state[i].xyz * (0.5 * dt);
-  state[n + i] = vec4<f32>(old_position, 0.0);
-  sys[2u * i + 1u] = vec4<f32>(position, 0.0);
+  let old_position = sys[sys_at(2u * i + 1u)].xyz;
+  let position = old_position + state[state_at(i)].xyz * (0.5 * dt);
+  state[state_at(n + i)] = vec4<f32>(old_position, 0.0);
+  sys[sys_at(2u * i + 1u)] = vec4<f32>(position, 0.0);
 }
 
 @compute @workgroup_size(64)
 fn refresh_bonded_coords(@builtin(global_invocation_id) id: vec3<u32>) {
+  enter(id.z);
   let i = id.x;
   if (i >= n_atoms()) { return; }
-  let anchor = u32(bitcast<u32>(bcoords[i].w));
-  let relative = sys[2u * i + 1u].xyz - sys[2u * anchor + 1u].xyz;
-  bcoords[i] = vec4<f32>(relative, bcoords[i].w);
+  let anchor = u32(bitcast<u32>(bcoords[bc_at(i)].w));
+  let relative = sys[sys_at(2u * i + 1u)].xyz - sys[sys_at(2u * anchor + 1u)].xyz;
+  bcoords[bc_at(i)] = vec4<f32>(relative, bcoords[bc_at(i)].w);
 }
 
 @compute @workgroup_size(64)
 fn settle(@builtin(global_invocation_id) id: vec3<u32>) {
+  enter(id.z);
   let n = n_atoms();
   let water_base = config.counts.x + 2u * config.counts.y + 2u * config.counts.z;
   let component_offset = bitcast<u32>(config.misc.w);
@@ -814,12 +840,12 @@ fn settle(@builtin(global_invocation_id) id: vec3<u32>) {
       for (var local = 0u; local < component_bonds; local++) {
         let t = bonded[component_base + local];
         let a = u32(t.x); let b = u32(t.y);
-        let d = sys[2u * a + 1u].xyz - sys[2u * b + 1u].xyz;
+        let d = sys[sys_at(2u * a + 1u)].xyz - sys[sys_at(2u * b + 1u)].xyz;
         let r = max(length(d), 1e-12);
         let relative_residual = abs(r - t.z) / max(t.z, 1e-8);
         if (relative_residual < 1e-7) { continue; }
-        let ia = 1.0 / max(sys[2u * a].w, 1e-12);
-        let ib = 1.0 / max(sys[2u * b].w, 1e-12);
+        let ia = 1.0 / max(sys[sys_at(2u * a)].w, 1e-12);
+        let ib = 1.0 / max(sys[sys_at(2u * b)].w, 1e-12);
         var da: vec3<f32>;
         var db: vec3<f32>;
         {
@@ -830,10 +856,10 @@ fn settle(@builtin(global_invocation_id) id: vec3<u32>) {
           // bond instead, which shortens every turn of an X-H bond and
           // drained the solute's kinetic energy (a glycan ran 60-70 K
           // colder than its water).
-          let old_direction = state[n + a].xyz - state[n + b].xyz;
+          let old_direction = state[state_at(n + a)].xyz - state[state_at(n + b)].xyz;
           let projection = dot(d, old_direction);
           if (abs(projection) < 1e-12) {
-            atomicStore(&aux[status_idx()], 0x50000000u | (min(id.x, 0xfffu) << 16u));
+            atomicStore(&aux[aux_at(status_idx())], 0x50000000u | (min(id.x, 0xfffu) << 16u));
             return;
           }
           let delta = 0.5 * (t.z * t.z - dot(d, d))
@@ -842,15 +868,15 @@ fn settle(@builtin(global_invocation_id) id: vec3<u32>) {
           db = -delta * ib * old_direction;
           constraint_virial += delta * dot(old_direction, old_direction);
         }
-        sys[2u * a + 1u] = vec4<f32>(sys[2u * a + 1u].xyz + da, 0.0);
-        sys[2u * b + 1u] = vec4<f32>(sys[2u * b + 1u].xyz + db, 0.0);
-        state[a] = vec4<f32>(state[a].xyz + da * inv_dt, state[a].w);
-        state[b] = vec4<f32>(state[b].xyz + db * inv_dt, state[b].w);
+        sys[sys_at(2u * a + 1u)] = vec4<f32>(sys[sys_at(2u * a + 1u)].xyz + da, 0.0);
+        sys[sys_at(2u * b + 1u)] = vec4<f32>(sys[sys_at(2u * b + 1u)].xyz + db, 0.0);
+        state[state_at(a)] = vec4<f32>(state[state_at(a)].xyz + da * inv_dt, state[state_at(a)].w);
+        state[state_at(b)] = vec4<f32>(state[state_at(b)].xyz + db * inv_dt, state[state_at(b)].w);
       }
       var max_relative_residual = 0.0;
       for (var local = 0u; local < component_bonds; local++) {
         let t = bonded[component_base + local];
-        let d = sys[2u * u32(t.x) + 1u].xyz - sys[2u * u32(t.y) + 1u].xyz;
+        let d = sys[sys_at(2u * u32(t.x) + 1u)].xyz - sys[sys_at(2u * u32(t.y) + 1u)].xyz;
         max_relative_residual = max(
             max_relative_residual,
             abs(length(d) - t.z) / max(t.z, 1e-8));
@@ -859,15 +885,15 @@ fn settle(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     for (var local = 0u; local < component_bonds; local++) {
       let t = bonded[component_base + local];
-      let d = sys[2u * u32(t.x) + 1u].xyz - sys[2u * u32(t.y) + 1u].xyz;
+      let d = sys[sys_at(2u * u32(t.x) + 1u)].xyz - sys[sys_at(2u * u32(t.y) + 1u)].xyz;
       let residual = abs(length(d) - t.z) / max(t.z, 1e-8);
       if (residual > 2e-5) {
         let encoded_residual = u32(clamp(residual * 1000000.0, 0.0, 65535.0));
-        atomicStore(&aux[status_idx()], 0x50000000u | (min(id.x, 0xfffu) << 16u) | encoded_residual);
+        atomicStore(&aux[aux_at(status_idx())], 0x50000000u | (min(id.x, 0xfffu) << 16u) | encoded_residual);
       }
     }
   }
-  if (CONSTRAINT_VIRIAL && id.x < n) { out[2u * n + id.x] = vec4<f32>(constraint_virial, 0.0, 0.0, 0.0); }
+  if (CONSTRAINT_VIRIAL && id.x < n) { out[out_at(2u * n + id.x)] = vec4<f32>(constraint_virial, 0.0, 0.0, 0.0); }
   if (id.x >= u32(config.dynamic_.x)) { return; }
 
   let head = bonded[water_base + 2u * id.x];
@@ -877,8 +903,8 @@ fn settle(@builtin(global_invocation_id) id: vec3<u32>) {
   let dhh = geom.y;
   let mo = geom.z; let mh1 = geom.w; let mh2 = geom.w;
   let total = mo + mh1 + mh2;
-  let old_o = state[n + o].xyz; let old_1 = state[n + h1].xyz; let old_2 = state[n + h2].xyz;
-  let qo = sys[2u * o + 1u].xyz; let q1 = sys[2u * h1 + 1u].xyz; let q2 = sys[2u * h2 + 1u].xyz;
+  let old_o = state[state_at(n + o)].xyz; let old_1 = state[state_at(n + h1)].xyz; let old_2 = state[state_at(n + h2)].xyz;
+  let qo = sys[sys_at(2u * o + 1u)].xyz; let q1 = sys[sys_at(2u * h1 + 1u)].xyz; let q2 = sys[sys_at(2u * h2 + 1u)].xyz;
   let xp0 = qo - old_o;
   let xp1 = q1 - old_1;
   let xp2 = q2 - old_2;
@@ -926,12 +952,12 @@ fn settle(@builtin(global_invocation_id) id: vec3<u32>) {
   let al2be2 = alpha * alpha + beta * beta;
   let theta_root = al2be2 - gamma * gamma;
   if (abs(sinphi) >= 1.0 || abs(sinpsi) >= 1.0 || al2be2 <= 0.0 || theta_root < 0.0) {
-    atomicStore(&aux[status_idx()], 1u);
+    atomicStore(&aux[aux_at(status_idx())], 1u);
     return;
   }
   let sintheta = (alpha * gamma - beta * sqrt(theta_root)) / al2be2;
   if (abs(sintheta) >= 1.0) {
-    atomicStore(&aux[status_idx()], 1u);
+    atomicStore(&aux[aux_at(status_idx())], 1u);
     return;
   }
   let costheta = sqrt(max(1.0 - sintheta * sintheta, 0.0));
@@ -943,37 +969,39 @@ fn settle(@builtin(global_invocation_id) id: vec3<u32>) {
   let xc3 = unproject(xc3d, x_axis, y_axis, z_axis);
   let d_o = xa3 - xa1; let d_1 = xb3 - xb1; let d_2 = xc3 - xc1;
   let inv_dt = config.thermo.y / max(config.dynamic_.z, 1e-12);
-  sys[2u * o + 1u] = vec4<f32>(qo + d_o, 0.0);
-  sys[2u * h1 + 1u] = vec4<f32>(q1 + d_1, 0.0);
-  sys[2u * h2 + 1u] = vec4<f32>(q2 + d_2, 0.0);
-  let final_oh1 = distance(sys[2u * o + 1u].xyz, sys[2u * h1 + 1u].xyz);
-  let final_oh2 = distance(sys[2u * o + 1u].xyz, sys[2u * h2 + 1u].xyz);
-  let final_hh = distance(sys[2u * h1 + 1u].xyz, sys[2u * h2 + 1u].xyz);
+  sys[sys_at(2u * o + 1u)] = vec4<f32>(qo + d_o, 0.0);
+  sys[sys_at(2u * h1 + 1u)] = vec4<f32>(q1 + d_1, 0.0);
+  sys[sys_at(2u * h2 + 1u)] = vec4<f32>(q2 + d_2, 0.0);
+  let final_oh1 = distance(sys[sys_at(2u * o + 1u)].xyz, sys[sys_at(2u * h1 + 1u)].xyz);
+  let final_oh2 = distance(sys[sys_at(2u * o + 1u)].xyz, sys[sys_at(2u * h2 + 1u)].xyz);
+  let final_hh = distance(sys[sys_at(2u * h1 + 1u)].xyz, sys[sys_at(2u * h2 + 1u)].xyz);
   if (max(max(abs(final_oh1 - doh), abs(final_oh2 - doh)) / max(doh, 1e-8),
       abs(final_hh - dhh) / max(dhh, 1e-8)) > 2e-5) {
-    atomicStore(&aux[status_idx()], 7u);
+    atomicStore(&aux[aux_at(status_idx())], 7u);
   }
-  state[o] = vec4<f32>(state[o].xyz + d_o * inv_dt, state[o].w);
-  state[h1] = vec4<f32>(state[h1].xyz + d_1 * inv_dt, state[h1].w);
-  state[h2] = vec4<f32>(state[h2].xyz + d_2 * inv_dt, state[h2].w);
+  state[state_at(o)] = vec4<f32>(state[state_at(o)].xyz + d_o * inv_dt, state[state_at(o)].w);
+  state[state_at(h1)] = vec4<f32>(state[state_at(h1)].xyz + d_1 * inv_dt, state[state_at(h1)].w);
+  state[state_at(h2)] = vec4<f32>(state[state_at(h2)].xyz + d_2 * inv_dt, state[state_at(h2)].w);
   if (CONSTRAINT_VIRIAL) {
     // The oxygen is the arm's origin, so only the hydrogens contribute.
     constraint_virial += mh1 * dot(d_1, xb0) + mh2 * dot(d_2, xc0);
-    out[2u * n + id.x] = vec4<f32>(constraint_virial, 0.0, 0.0, 0.0);
+    out[out_at(2u * n + id.x)] = vec4<f32>(constraint_virial, 0.0, 0.0, 0.0);
   }
 }
 
 @compute @workgroup_size(64)
 fn kick_second(@builtin(global_invocation_id) id: vec3<u32>) {
+  enter(id.z);
   let i = id.x;
   if (i >= n_atoms()) { return; }
   let dt = config.dynamic_.z;
-  let mass = max(sys[2u * i].w, 1e-12);
-  state[i] = vec4<f32>(state[i].xyz - 0.5 * dt * ACCEL / mass * out[n_atoms() + i].xyz, state[i].w);
+  let mass = max(sys[sys_at(2u * i)].w, 1e-12);
+  state[state_at(i)] = vec4<f32>(state[state_at(i)].xyz - 0.5 * dt * ACCEL / mass * out[out_at(n_atoms() + i)].xyz, state[state_at(i)].w);
 }
 
 @compute @workgroup_size(64)
 fn rattle(@builtin(global_invocation_id) id: vec3<u32>) {
+  enter(id.z);
   let n = n_atoms();
   let water_base = config.counts.x + 2u * config.counts.y + 2u * config.counts.z;
   let component_offset = bitcast<u32>(config.misc.w);
@@ -988,25 +1016,25 @@ fn rattle(@builtin(global_invocation_id) id: vec3<u32>) {
         let a = u32(t.x); let b = u32(t.y);
         // Solute endpoints share a molecule-centered frame. Avoid subtracting
         // their large lab-frame coordinates in f32 during the velocity solve.
-        let d = bcoords[a].xyz - bcoords[b].xyz;
+        let d = bcoords[bc_at(a)].xyz - bcoords[bc_at(b)].xyz;
         let r = max(length(d), 1e-12);
-        let rel = state[a].xyz - state[b].xyz;
+        let rel = state[state_at(a)].xyz - state[state_at(b)].xyz;
         let rv = dot(rel, d) / r;
         let velocity_scale = max(length(rel), 1.0);
         if (abs(rv) < 1e-5 * velocity_scale) { continue; }
-        let ia = 1.0 / max(sys[2u * a].w, 1e-12);
-        let ib = 1.0 / max(sys[2u * b].w, 1e-12);
+        let ia = 1.0 / max(sys[sys_at(2u * a)].w, 1e-12);
+        let ib = 1.0 / max(sys[sys_at(2u * b)].w, 1e-12);
         let lambda = rv / (r * (ia + ib));
-        state[a] = vec4<f32>(state[a].xyz - lambda * ia * d, state[a].w);
-        state[b] = vec4<f32>(state[b].xyz + lambda * ib * d, state[b].w);
+        state[state_at(a)] = vec4<f32>(state[state_at(a)].xyz - lambda * ia * d, state[state_at(a)].w);
+        state[state_at(b)] = vec4<f32>(state[state_at(b)].xyz + lambda * ib * d, state[state_at(b)].w);
       }
       var max_relative_velocity_residual = 0.0;
       for (var local = 0u; local < component_bonds; local++) {
         let t = bonded[component_base + local];
         let a = u32(t.x); let b = u32(t.y);
-        let d = bcoords[a].xyz - bcoords[b].xyz;
+        let d = bcoords[bc_at(a)].xyz - bcoords[bc_at(b)].xyz;
         let r = max(length(d), 1e-12);
-        let relative_velocity = state[a].xyz - state[b].xyz;
+        let relative_velocity = state[state_at(a)].xyz - state[state_at(b)].xyz;
         let velocity_scale = max(length(relative_velocity), 1.0);
         max_relative_velocity_residual = max(
             max_relative_velocity_residual,
@@ -1017,13 +1045,13 @@ fn rattle(@builtin(global_invocation_id) id: vec3<u32>) {
     for (var local = 0u; local < component_bonds; local++) {
       let t = bonded[component_base + local];
       let a = u32(t.x); let b = u32(t.y);
-      let d = bcoords[a].xyz - bcoords[b].xyz;
+      let d = bcoords[bc_at(a)].xyz - bcoords[bc_at(b)].xyz;
       let r = max(length(d), 1e-12);
-      let residual = abs(dot(state[a].xyz - state[b].xyz, d)) / r;
-      let velocity_scale = max(length(state[a].xyz - state[b].xyz), 1.0);
+      let residual = abs(dot(state[state_at(a)].xyz - state[state_at(b)].xyz, d)) / r;
+      let velocity_scale = max(length(state[state_at(a)].xyz - state[state_at(b)].xyz), 1.0);
       if (residual > 5e-5 * velocity_scale) {
         let encoded_residual = u32(clamp(residual * 1000000.0, 0.0, 65535.0));
-        atomicStore(&aux[status_idx()], 0x60000000u | (min(id.x, 0xfffu) << 16u) | encoded_residual);
+        atomicStore(&aux[aux_at(status_idx())], 0x60000000u | (min(id.x, 0xfffu) << 16u) | encoded_residual);
       }
     }
   }
@@ -1033,12 +1061,12 @@ fn rattle(@builtin(global_invocation_id) id: vec3<u32>) {
   // Closed-form three-mass RATTLE velocity solve. This is the same
   // mathematical system as settle_velocity_triangle in the CPU reference;
   // keeping it analytic avoids iterative, order-dependent water projection.
-  let pa = sys[2u * a + 1u].xyz;
-  let pb = sys[2u * b + 1u].xyz;
-  let pc = sys[2u * c + 1u].xyz;
-  let va = state[a].xyz;
-  let vb = state[b].xyz;
-  let vc = state[c].xyz;
+  let pa = sys[sys_at(2u * a + 1u)].xyz;
+  let pb = sys[sys_at(2u * b + 1u)].xyz;
+  let pc = sys[sys_at(2u * c + 1u)].xyz;
+  let va = state[state_at(a)].xyz;
+  let vb = state[state_at(b)].xyz;
+  let vc = state[state_at(c)].xyz;
   let eab = unit(pb - pa);
   let ebc = unit(pc - pb);
   let eca = unit(pa - pc);
@@ -1051,9 +1079,9 @@ fn rattle(@builtin(global_invocation_id) id: vec3<u32>) {
   let s2a = max(1.0 - ca * ca, 0.0);
   let s2b = max(1.0 - cb * cb, 0.0);
   let s2c = max(1.0 - cc * cc, 0.0);
-  let ma = max(sys[2u * a].w, 1e-12);
-  let mb = max(sys[2u * b].w, 1e-12);
-  let mc = max(sys[2u * c].w, 1e-12);
+  let ma = max(sys[sys_at(2u * a)].w, 1e-12);
+  let mb = max(sys[sys_at(2u * b)].w, 1e-12);
+  let mc = max(sys[sys_at(2u * c)].w, 1e-12);
   let mabc_inv = 1.0 / (ma * mb * mc);
   let denom = (((s2a * mb + s2b * ma) * mc
       + (s2a * mb * mb + 2.0 * (ca * cb * cc + 1.0) * ma * mb + s2b * ma * ma))
@@ -1070,15 +1098,15 @@ fn rattle(@builtin(global_invocation_id) id: vec3<u32>) {
   let va_new = va + (eab * tab - eca * tca) / ma;
   let vb_new = vb + (ebc * tbc - eab * tab) / mb;
   let vc_new = vc + (eca * tca - ebc * tbc) / mc;
-  state[a] = vec4<f32>(va_new, state[a].w);
-  state[b] = vec4<f32>(vb_new, state[b].w);
-  state[c] = vec4<f32>(vc_new, state[c].w);
+  state[state_at(a)] = vec4<f32>(va_new, state[state_at(a)].w);
+  state[state_at(b)] = vec4<f32>(vb_new, state[state_at(b)].w);
+  state[state_at(c)] = vec4<f32>(vc_new, state[state_at(c)].w);
   let r_ab = pb - pa; let r_bc = pc - pb; let r_ca = pa - pc;
   let v_ab = vb_new - va_new; let v_bc = vc_new - vb_new; let v_ca = va_new - vc_new;
   if (max(max(abs(dot(v_ab, r_ab)) / max(length(r_ab), 1e-8),
       abs(dot(v_bc, r_bc)) / max(length(r_bc), 1e-8)),
       abs(dot(v_ca, r_ca)) / max(length(r_ca), 1e-8)) > 5e-4) {
-    atomicStore(&aux[status_idx()], 8u);
+    atomicStore(&aux[aux_at(status_idx())], 8u);
   }
 }
 
@@ -1230,62 +1258,67 @@ fn reduce(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_ind
 // Produce the two NVT scalars without exporting O(N) coordinates or
 // velocities. This runs only at explicitly requested observation boundaries.
 @compute @workgroup_size(1)
-fn reduce_dynamics_scalars() {
+fn reduce_dynamics_scalars(@builtin(workgroup_id) group: vec3<u32>) {
+  enter(group.z);
   let n = n_atoms();
-  var potential = out[4u * n].x + out[4u * n].y;
+  var potential = out[out_at(4u * n)].x + out[out_at(4u * n)].y;
   var kinetic = 0.0;
   var potential_compensation = 0.0;
   var kinetic_compensation = 0.0;
   for (var i = 0u; i < n; i++) {
-    let bonded = out[3u * n + i];
+    let bonded = out[out_at(3u * n + i)];
     let bonded_value = bonded.x + bonded.y + bonded.z + bonded.w;
     let potential_y = bonded_value - potential_compensation;
     let potential_next = potential + potential_y;
     potential_compensation = (potential_next - potential) - potential_y;
     potential = potential_next;
 
-    let velocity = state[i].xyz;
-    let mass = max(sys[2u * i].w, 1e-12);
+    let velocity = state[state_at(i)].xyz;
+    let mass = max(sys[sys_at(2u * i)].w, 1e-12);
     let kinetic_value = mass * dot(velocity, velocity) / (2.0 * 418.4);
     let kinetic_y = kinetic_value - kinetic_compensation;
     let kinetic_next = kinetic + kinetic_y;
     kinetic_compensation = (kinetic_next - kinetic) - kinetic_y;
     kinetic = kinetic_next;
   }
-  out[4u * n + 2u] = vec4<f32>(potential, kinetic, 0.0, 0.0);
+  out[out_at(4u * n + 2u)] = vec4<f32>(potential, kinetic, 0.0, 0.0);
 }
 
 // LF-middle kernels are deliberately separate from the legacy BAOAB path so
 // its force-kick and velocity-centering conventions cannot be conflated.
 @compute @workgroup_size(64)
 fn lf_full_kick(@builtin(global_invocation_id) id: vec3<u32>) {
+  enter(id.z);
   let i = id.x;
   let n = n_atoms();
   if (i >= n) { return; }
   let dt = config.dynamic_.z;
-  let mass = max(sys[2u * i].w, 1e-12);
-  state[i] = vec4<f32>(state[i].xyz - dt * ACCEL / mass * out[n + i].xyz, state[i].w);
+  let mass = max(sys[sys_at(2u * i)].w, 1e-12);
+  state[state_at(i)] = vec4<f32>(state[state_at(i)].xyz - dt * ACCEL / mass * out[out_at(n + i)].xyz, state[state_at(i)].w);
 }
 
 @compute @workgroup_size(64)
 fn lf_first_half_drift(@builtin(global_invocation_id) id: vec3<u32>) {
+  enter(id.z);
   let i = id.x;
   if (i >= n_atoms()) { return; }
-  let old_position = sys[2u * i + 1u].xyz;
-  sys[2u * i + 1u] = vec4<f32>(old_position + 0.5 * config.dynamic_.z * state[i].xyz, 0.0);
+  let old_position = sys[sys_at(2u * i + 1u)].xyz;
+  sys[sys_at(2u * i + 1u)] = vec4<f32>(old_position + 0.5 * config.dynamic_.z * state[state_at(i)].xyz, 0.0);
 }
 
 @compute @workgroup_size(64)
 fn lf_save_start(@builtin(global_invocation_id) id: vec3<u32>) {
+  enter(id.z);
   let i = id.x;
   if (i >= n_atoms()) { return; }
-  state[n_atoms() + i] = vec4<f32>(sys[2u * i + 1u].xyz, 0.0);
+  state[state_at(n_atoms() + i)] = vec4<f32>(sys[sys_at(2u * i + 1u)].xyz, 0.0);
 }
 
 @compute @workgroup_size(64)
 fn lf_second_half_drift(@builtin(global_invocation_id) id: vec3<u32>) {
+  enter(id.z);
   let i = id.x;
   if (i >= n_atoms()) { return; }
-  let position = sys[2u * i + 1u].xyz + 0.5 * config.dynamic_.z * state[i].xyz;
-  sys[2u * i + 1u] = vec4<f32>(position, 0.0);
+  let position = sys[sys_at(2u * i + 1u)].xyz + 0.5 * config.dynamic_.z * state[state_at(i)].xyz;
+  sys[sys_at(2u * i + 1u)] = vec4<f32>(position, 0.0);
 }

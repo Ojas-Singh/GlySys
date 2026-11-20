@@ -1,0 +1,510 @@
+//! Batched replicas (docs/batched-replicas.md): one resident evaluator holds
+//! several replicas of one system, every dispatch covering all of them.
+//! Replica r of a batch must be bitwise the same as that replica run alone
+//! with the same pair-kernel splits (the arithmetic of each replica is
+//! unchanged), and no replica may change another, whatever state it is in.
+use glysys::{BuildOptions, ParameterizedSystem, SystemBuilder, Vec3};
+use glysys_dynamics::coupling::CouplingPlan;
+use glysys_dynamics::explicit::{ExplicitSimulation, pme_parameters, rf_backend};
+use glysys_dynamics::{
+    ConstraintModel, ElectrostaticsModel, Ensemble, LangevinDiscretization, PressureCoupling,
+    SimulationProtocol, SimulationStage, SolventModel, Thermostat, ThermostatGroup,
+};
+use glysys_energy::pbc::NonbondedElectrostatics;
+use glysys_gpu::pbc::{PbcKernel, PbcPacking, ResidentPbc};
+use glysys_gpu::pbc_leapfrog::{LeapfrogCoupling, LeapfrogVariables};
+use glysys_gpu::{GpuContext, GpuContextOptions};
+use std::sync::{Mutex, OnceLock};
+
+const CUTOFF: f64 = 6.0;
+const SKIN: f64 = 1.5;
+/// Workgroups per block of the pair kernel, the same alone and batched (the
+/// automatic choice counts the blocks of every replica).
+const SPLITS: u32 = 3;
+
+static GPU_TEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn gpu_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    GPU_TEST_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn system() -> &'static ParameterizedSystem {
+    static SYSTEM: OnceLock<ParameterizedSystem> = OnceLock::new();
+    SYSTEM.get_or_init(|| {
+        SystemBuilder::new(BuildOptions {
+            add_water: true,
+            add_ions: false,
+            padding_angstrom: 9.0,
+            ..Default::default()
+        })
+        .unwrap()
+        .prepare_pdb_str(include_str!("../../../tests/fixtures/dipeptide.pdb"))
+        .unwrap()
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Integrator {
+    /// Leap-frog with Nose-Hoover (and Parrinello-Rahman in NPT).
+    Leapfrog(Ensemble),
+    /// Langevin LF-middle NVT.
+    LfMiddle,
+}
+
+fn protocol(
+    electrostatics: ElectrostaticsModel,
+    integrator: Integrator,
+    seed: u64,
+) -> SimulationProtocol {
+    let group = |name: &str| ThermostatGroup {
+        name: name.into(),
+        tau_ps: 0.5,
+        reference_temperature_k: 300.0,
+    };
+    let ensemble = match integrator {
+        Integrator::Leapfrog(ensemble) => ensemble,
+        Integrator::LfMiddle => Ensemble::Nvt,
+    };
+    let base = SimulationProtocol {
+        temperature_k: 300.0,
+        timestep_fs: 2.0,
+        solvent: SolventModel::Explicit,
+        constraints: ConstraintModel::Settle,
+        electrostatics,
+        cutoff_angstrom: Some(CUTOFF),
+        equilibration_steps: 0,
+        production_steps: 10_000,
+        equilibration_ensemble: ensemble,
+        production_ensemble: ensemble,
+        stages: Some(vec![SimulationStage {
+            id: "production".into(),
+            ensemble,
+            steps: 10_000,
+            barostat_adaptation: false,
+        }]),
+        pme_grid: Some([32, 32, 32]),
+        minimization_iterations: 100,
+        save_every: 1_000_000,
+        seed,
+        ..SimulationProtocol::default()
+    };
+    match integrator {
+        Integrator::Leapfrog(_) => SimulationProtocol {
+            thermostat: Thermostat::NoseHoover,
+            pressure_coupling: if ensemble == Ensemble::Npt {
+                PressureCoupling::ParrinelloRahman
+            } else {
+                PressureCoupling::None
+            },
+            dispersion_correction: true,
+            thermostat_groups: vec![group("WAT"), group("System_&_!WAT")],
+            pressure_tau_ps: Some(2.0),
+            pressure_compressibility_bar_inverse: vec![4.5e-5],
+            com_mode: Some("linear".into()),
+            com_groups: vec!["WAT".into(), "System_&_!WAT".into()],
+            // short intervals, so a short run meets every kind of step
+            temperature_coupling_interval: Some(5),
+            pressure_coupling_interval: Some(4),
+            com_removal_interval: Some(10),
+            ..base
+        },
+        Integrator::LfMiddle => SimulationProtocol {
+            thermostat: Thermostat::Langevin,
+            langevin_discretization: LangevinDiscretization::LfMiddle,
+            friction_per_ps: 1.0,
+            rf_dielectric: Some(78.5),
+            pressure_coupling: PressureCoupling::None,
+            ..base
+        },
+    }
+}
+
+fn coupling(
+    plan: &CouplingPlan,
+    masses: &[f64],
+    ensemble: Ensemble,
+    tail: f64,
+) -> LeapfrogCoupling {
+    let mut group_bits = plan.group_of_atom.clone();
+    let mut com_mass = [0.0; 2];
+    for (index, group) in plan.com_groups.iter().enumerate() {
+        for &atom in group {
+            group_bits[atom] |= (index as u32) << 1;
+            com_mass[index] += masses[atom];
+        }
+    }
+    LeapfrogCoupling {
+        group_bits,
+        molecule_anchor: Vec::new(),
+        inverse_q: [0, 1].map(|g| plan.groups[g].inverse_mass()),
+        reference_temperature_k: [0, 1].map(|g| plan.groups[g].reference_temperature_k),
+        degrees_of_freedom: [0, 1].map(|g| plan.groups[g].degrees_of_freedom),
+        com_mass,
+        timestep_ps: 0.002,
+        thermostat: ensemble != Ensemble::Nve,
+        barostat: ensemble == Ensemble::Npt,
+        temperature_interval: plan.temperature_interval,
+        pressure_interval: plan.pressure_interval,
+        com_interval: plan.com_interval,
+        barostat_coefficient: 4.0 * std::f64::consts::PI.powi(2) * plan.compressibility_per_bar
+            / (3.0 * plan.pressure_tau_ps * plan.pressure_tau_ps),
+        reference_pressure_bar: plan.reference_pressure_bar,
+        dispersion_pressure_coefficient: tail,
+        box_change_allowance: 0.05,
+    }
+}
+
+/// The starting state of one replica.
+#[derive(Clone)]
+struct Start {
+    coordinates: Vec<Vec3>,
+    velocities: Vec<Vec3>,
+    rng: Vec<u32>,
+    box_angstrom: [f64; 3],
+}
+
+struct Setup {
+    electrostatics: ElectrostaticsModel,
+    integrator: Integrator,
+    backend: NonbondedElectrostatics,
+    coupling: Option<LeapfrogCoupling>,
+}
+
+/// The CPU engine's minimised, constrained start for each seed.
+fn starts(
+    electrostatics: ElectrostaticsModel,
+    integrator: Integrator,
+    seeds: &[u64],
+) -> (Setup, Vec<Start>) {
+    let system = system();
+    let mut setup = None;
+    let starts = seeds
+        .iter()
+        .map(|&seed| {
+            let protocol = protocol(electrostatics, integrator, seed);
+            let cpu = ExplicitSimulation::new(system, protocol.clone()).unwrap();
+            if setup.is_none() {
+                let backend = match electrostatics {
+                    ElectrostaticsModel::Pme => {
+                        let p = pme_parameters(system, &protocol).unwrap();
+                        NonbondedElectrostatics::Pme {
+                            alpha_per_angstrom: p.alpha_per_angstrom,
+                            grid: p.grid,
+                            interpolation_order: p.interpolation_order,
+                        }
+                    }
+                    ElectrostaticsModel::ReactionField => {
+                        let rf = rf_backend(&protocol).unwrap();
+                        NonbondedElectrostatics::ReactionField {
+                            cutoff_angstrom: rf.cutoff_angstrom,
+                            solvent_dielectric: rf.solvent_dielectric,
+                        }
+                    }
+                };
+                let coupling = match integrator {
+                    Integrator::Leapfrog(ensemble) => Some(coupling(
+                        cpu.coupling_plan().unwrap(),
+                        cpu.masses(),
+                        ensemble,
+                        cpu.dispersion_pressure_coefficient(),
+                    )),
+                    Integrator::LfMiddle => None,
+                };
+                setup = Some(Setup {
+                    electrostatics,
+                    integrator,
+                    backend,
+                    coupling,
+                });
+            }
+            Start {
+                coordinates: cpu.state.coordinates.clone(),
+                velocities: cpu.state.velocities.clone(),
+                rng: cpu
+                    .state
+                    .resident_rng
+                    .as_ref()
+                    .map(|rng| rng.words.clone())
+                    .unwrap_or_else(|| vec![0x9E37_79B9; system.atom_count()]),
+                box_angstrom: cpu.state.box_angstrom,
+            }
+        })
+        .collect();
+    (setup.unwrap(), starts)
+}
+
+/// A replica's state after an advance, as the host reads it back.
+#[derive(Clone, Debug, PartialEq)]
+struct Snapshot {
+    coordinates: Vec<Vec3>,
+    velocities: Vec<Vec3>,
+    rng: Vec<u32>,
+    variables: Option<LeapfrogVariables>,
+    potential: f64,
+    virial: Option<f64>,
+    rebuilds: u64,
+}
+
+async fn evaluator(
+    context: &GpuContext,
+    setup: &Setup,
+    starts: &[Start],
+) -> (ResidentPbc, Vec<glysys_gpu::pbc::EnergyResult>) {
+    let mut packing = PbcPacking::new(system(), CUTOFF, SKIN).unwrap();
+    packing.pair_list_splits = SPLITS;
+    if setup.integrator == Integrator::Leapfrog(Ensemble::Npt) {
+        packing.tile_density_headroom = 1.4;
+    }
+    let mut gpu = if starts.len() == 1 {
+        ResidentPbc::with_context_kernel(
+            context,
+            &packing,
+            &setup.backend,
+            1 << 20,
+            PbcKernel::Tiles,
+        )
+        .await
+        .unwrap()
+    } else {
+        ResidentPbc::with_context_replicas(context, &packing, &setup.backend, starts.len() as u32)
+            .await
+            .unwrap()
+    };
+    if let Some(coupling) = &setup.coupling {
+        gpu.configure_leapfrog(coupling.clone()).await.unwrap();
+    } else {
+        gpu.set_timestep(0.002).unwrap();
+    }
+    for (replica, start) in starts.iter().enumerate() {
+        let box_xyz = start.box_angstrom.map(|v| v as f32);
+        gpu.upload_replica(replica as u32, &start.coordinates, box_xyz, true)
+            .unwrap();
+        gpu.set_replica_velocities_with_rng(replica as u32, &start.velocities, &start.rng)
+            .unwrap();
+    }
+    let energies = gpu.energy_and_forces_replicas(true).await.unwrap();
+    if setup.coupling.is_some() {
+        for (replica, start) in starts.iter().enumerate() {
+            gpu.set_replica_leapfrog_variables(
+                replica as u32,
+                &LeapfrogVariables {
+                    box_angstrom: start.box_angstrom,
+                    ..LeapfrogVariables::default()
+                },
+            )
+            .unwrap();
+        }
+    }
+    (gpu, energies)
+}
+
+/// Advance in packets of the given sizes, reading every replica back after
+/// each: per packet, per replica, its snapshot or its error.
+async fn run(
+    setup: &Setup,
+    starts: &[Start],
+    packets: &[usize],
+) -> Vec<Vec<Result<Snapshot, String>>> {
+    let context = GpuContext::new(GpuContextOptions::default()).await.unwrap();
+    let (gpu, _) = evaluator(&context, setup, starts).await;
+    let mut done = 0usize;
+    let mut out = Vec::new();
+    for &steps in packets {
+        match setup.integrator {
+            Integrator::Leapfrog(_) => gpu
+                .dynamics_steps_leapfrog(done as u64, steps)
+                .await
+                .unwrap(),
+            Integrator::LfMiddle => gpu
+                .dynamics_steps_lf_middle(steps, 300.0, 1.0)
+                .await
+                .unwrap(),
+        }
+        done += steps;
+        let (variables, boxes): (Vec<Option<LeapfrogVariables>>, Vec<[f32; 3]>) =
+            if setup.coupling.is_some() {
+                gpu.read_leapfrog_variables_replicas()
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|v| (Some(v), v.box_angstrom.map(|b| b as f32)))
+                    .unzip()
+            } else {
+                starts
+                    .iter()
+                    .map(|s| (None, s.box_angstrom.map(|b| b as f32)))
+                    .unzip()
+            };
+        let snapshots = gpu.read_dynamics_snapshots(&boxes).await.unwrap();
+        out.push(
+            snapshots
+                .into_iter()
+                .zip(variables)
+                .map(|(snapshot, variables)| {
+                    snapshot
+                        .map(|(state, energy)| Snapshot {
+                            coordinates: state.coordinates,
+                            velocities: state.velocities,
+                            rng: state.rng_words,
+                            variables,
+                            potential: energy.lj
+                                + energy.rf
+                                + energy.bonds
+                                + energy.angles
+                                + energy.proper_torsions
+                                + energy.improper_torsions,
+                            virial: energy.virial,
+                            rebuilds: state.neighbor_rebuild_count,
+                        })
+                        .map_err(|error| error.to_string())
+                })
+                .collect(),
+        );
+    }
+    out
+}
+
+/// Packets that cross thermostat, barostat, COM-removal, wrap (every 100
+/// steps), resort (every 64) and pair-list rebuild steps.
+const PACKETS: [usize; 4] = [1, 36, 50, 113];
+
+fn replicas_match_their_single_runs(electrostatics: ElectrostaticsModel, integrator: Integrator) {
+    let _guard = gpu_test_guard();
+    let (setup, starts) = starts(electrostatics, integrator, &[11, 12, 13]);
+    pollster::block_on(async {
+        let batch = run(&setup, &starts, &PACKETS).await;
+        for (replica, start) in starts.iter().enumerate() {
+            let alone = run(&setup, std::slice::from_ref(start), &PACKETS).await;
+            for (packet, (batched, single)) in batch.iter().zip(&alone).enumerate() {
+                let single = single[0].as_ref().expect("the replica alone runs");
+                let batched = batched[replica].as_ref().expect("the batched replica runs");
+                assert!(
+                    single == batched,
+                    "{:?} {:?}: replica {replica} after packet {packet} differs from its single run",
+                    setup.electrostatics,
+                    setup.integrator
+                );
+            }
+            // the replicas really are different trajectories
+            if replica > 0 {
+                let a = batch[3][0].as_ref().unwrap();
+                let b = batch[3][replica].as_ref().unwrap();
+                assert!(a.coordinates != b.coordinates);
+            }
+        }
+        // the run met pair-list rebuilds
+        assert!(batch[3][0].as_ref().unwrap().rebuilds > 1);
+        if setup.integrator == Integrator::Leapfrog(Ensemble::Npt) {
+            // and the boxes diverged, replica by replica
+            let boxes: Vec<[f64; 3]> = batch[3]
+                .iter()
+                .map(|s| s.as_ref().unwrap().variables.unwrap().box_angstrom)
+                .collect();
+            assert!(boxes[0] != boxes[1] && boxes[1] != boxes[2], "{boxes:?}");
+        }
+    });
+}
+
+#[test]
+fn pme_npt_leapfrog_replicas_match_their_single_runs_bitwise() {
+    replicas_match_their_single_runs(
+        ElectrostaticsModel::Pme,
+        Integrator::Leapfrog(Ensemble::Npt),
+    );
+}
+
+#[test]
+fn reaction_field_nvt_leapfrog_replicas_match_their_single_runs_bitwise() {
+    replicas_match_their_single_runs(
+        ElectrostaticsModel::ReactionField,
+        Integrator::Leapfrog(Ensemble::Nvt),
+    );
+}
+
+#[test]
+fn lf_middle_replicas_match_their_single_runs_bitwise() {
+    replicas_match_their_single_runs(ElectrostaticsModel::ReactionField, Integrator::LfMiddle);
+}
+
+/// Replicas 0 and 2 of a batch are the same whatever replica 1 does: started
+/// from another state; from one with two atoms 0.01 A apart, which fails at
+/// once (its status word names the reason; a session would stop there, the
+/// test runs on); or from one with a non-finite position, which every kernel
+/// then meets in that replica on every step.
+#[test]
+fn a_replica_neither_sees_nor_changes_the_others() {
+    let _guard = gpu_test_guard();
+    let integrator = Integrator::Leapfrog(Ensemble::Npt);
+    let (setup, starts) = starts(ElectrostaticsModel::Pme, integrator, &[11, 12, 13, 21]);
+    let mut clash = starts[1].clone();
+    clash.coordinates[1] = clash.coordinates[0];
+    clash.coordinates[1].x += 0.01;
+    let mut nonfinite = starts[1].clone();
+    nonfinite.coordinates[5].y = f64::NAN;
+    pollster::block_on(async {
+        let reference = run(&setup, &starts[..3], &PACKETS).await;
+        let with = |replica: &Start| [starts[0].clone(), replica.clone(), starts[2].clone()];
+        let other = run(&setup, &with(&starts[3]), &PACKETS).await;
+        let clashing = run(&setup, &with(&clash), &PACKETS).await;
+        let broken = run(&setup, &with(&nonfinite), &PACKETS).await;
+        for packet in 0..PACKETS.len() {
+            for replica in [0, 2] {
+                let expected = reference[packet][replica].as_ref().unwrap();
+                for (label, run) in [("other", &other), ("clash", &clashing), ("nan", &broken)] {
+                    assert!(
+                        run[packet][replica].as_ref().unwrap() == expected,
+                        "{label}: replica {replica} changed in packet {packet}"
+                    );
+                }
+            }
+            assert!(other[packet][1].as_ref().unwrap() != reference[packet][1].as_ref().unwrap());
+            // whichever kernel met the NaN last: a force or an energy
+            let error = broken[packet][1].as_ref().expect_err("the replica fails");
+            assert!(
+                error.contains("not finite") || error.contains("fixed-point"),
+                "{error}"
+            );
+        }
+        let error = clashing[0][1].as_ref().expect_err("the clash fails");
+        assert!(error.starts_with("GPU execution failed: "), "{error}");
+        eprintln!("the clashing replica reports: {error}");
+    });
+}
+
+/// The device's limits bound the batch: a request beyond them is refused
+/// with a capacity error, not a broken evaluator.
+#[test]
+fn a_batch_beyond_the_device_limits_is_refused() {
+    let _guard = gpu_test_guard();
+    let (setup, _) = starts(
+        ElectrostaticsModel::Pme,
+        Integrator::Leapfrog(Ensemble::Npt),
+        &[11],
+    );
+    pollster::block_on(async {
+        let context = GpuContext::new(GpuContextOptions::default()).await.unwrap();
+        let packing = PbcPacking::new(system(), CUTOFF, SKIN).unwrap();
+        let most =
+            ResidentPbc::max_batch_replicas(context.limits(), &packing, &setup.backend).unwrap();
+        assert!(
+            (2..=glysys_gpu::pbc::MAX_REPLICAS).contains(&most),
+            "{most}"
+        );
+        let refused = ResidentPbc::with_context_replicas(
+            &context,
+            &packing,
+            &setup.backend,
+            glysys_gpu::pbc::MAX_REPLICAS + 1,
+        )
+        .await;
+        assert!(matches!(refused, Err(glysys_gpu::device::Error::Capacity)));
+        // a tighter (browser-like) limit takes fewer
+        let mut limits = context.limits().clone();
+        limits.max_storage_buffer_binding_size = 1 << 20;
+        let few = ResidentPbc::max_batch_replicas(&limits, &packing, &setup.backend).unwrap();
+        assert!(few < most, "{few} of {most}");
+    });
+}

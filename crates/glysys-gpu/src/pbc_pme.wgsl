@@ -46,8 +46,10 @@
 
 struct PmeConfig {
   grid: vec4<u32>, // Kx, Ky, Kz, atoms
-  box_: vec4<f32>, // Lx, Ly, Lz in A (byte offset 16), Ewald alpha in 1/A
+  box_: vec4<f32>, // unused (boxes below), unused, unused, Ewald alpha in 1/A
   rows: vec4<u32>, // mesh rows Ky Kz, complex x lines (rows + 1) / 2; spare
+  // Lx, Ly, Lz in A of every replica of a batch (from byte offset 48).
+  boxes: array<vec4<f32>, MAX_REPLICAS>,
 }
 
 @group(0) @binding(0) var<uniform> pc: PmeConfig;
@@ -75,6 +77,27 @@ struct PmeConfig {
 
 override COMPUTE_ENERGY: bool = false;
 override INVERSE: bool = false;
+
+// Batched replicas (docs/batched-replicas.md): the replica of a workgroup is
+// its z index, and each per-replica buffer holds the replicas one after
+// another at these strides (elements). One system: REPLICAS = 1 and the
+// replica is the constant 0.
+override REPLICAS: u32 = 1u;
+override SYS_STRIDE: u32 = 0u;
+override MESH_STRIDE: u32 = 0u;
+override SPECTRUM_STRIDE: u32 = 0u;
+override GRAD_STRIDE: u32 = 0u;
+override ACC_STRIDE: u32 = 0u;
+const MAX_REPLICAS: u32 = 256u;
+
+var<private> replica: u32;
+fn enter(z: u32) { replica = select(0u, z, REPLICAS > 1u); }
+fn sys_at(k: u32) -> u32 { return replica * SYS_STRIDE + k; }
+fn mesh_at(k: u32) -> u32 { return replica * MESH_STRIDE + k; }
+fn spectrum_at(k: u32) -> u32 { return replica * SPECTRUM_STRIDE + k; }
+fn grad_at(k: u32) -> u32 { return replica * GRAD_STRIDE + k; }
+fn acc_at(k: u32) -> u32 { return replica * ACC_STRIDE + k; }
+fn box_lengths() -> vec3<f32> { return pc.boxes[replica].xyz; }
 
 const COULOMB: f32 = 332.063713299;
 const PI: f32 = 3.14159265358979;
@@ -104,10 +127,10 @@ fn fixed_from_f32(v: f32) -> vec2<u32> {
 fn acc_add(word: u32, v: f32) {
   if (v == 0.0) { return; }
   let x = fixed_from_f32(v);
-  let old = atomicAdd(&acc[word], x.x);
+  let old = atomicAdd(&acc[acc_at(word)], x.x);
   let carry = select(0u, 1u, old + x.x < old);
   let hi = x.y + carry;
-  if (hi != 0u) { atomicAdd(&acc[word + 1u], hi); }
+  if (hi != 0u) { atomicAdd(&acc[acc_at(word) + 1u], hi); }
 }
 
 // Energy slots of the tile engine: 1 electrostatics, 3 virial.
@@ -137,7 +160,7 @@ fn spline(p: vec3<f32>) -> Spline {
   // origin of the unshifted frame, as on the CPU and in GROMACS. (Half a box
   // is a whole number of mesh cells only on an even mesh, and the spline's
   // interpolation error depends on where the atoms sit between mesh points.)
-  let scaled = p / pc.box_.xyz + vec3<f32>(0.5);
+  let scaled = p / box_lengths() + vec3<f32>(0.5);
   var u = (scaled - floor(scaled)) * points;
   // A fraction that rounds to one is mesh point zero.
   u = select(vec3<f32>(0.0), u, u < points);
@@ -177,10 +200,11 @@ fn wrap(v: u32, points: u32) -> u32 { return select(v, v - points, v >= points);
 
 @compute @workgroup_size(64)
 fn spread(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+  enter(group.z);
   let i = wide_index(group) * 16u + (lid >> 2u);
   if (i >= n_atoms()) { return; }
-  let q = sys[2u * i].x;
-  let p = sys[2u * i + 1u].xyz;
+  let q = sys[sys_at(2u * i)].x;
+  let p = sys[sys_at(2u * i + 1u)].xyz;
   if (!usable(q, p)) { return; }
   let s = spline(p);
   let grid = pc.grid.xyz;
@@ -193,7 +217,7 @@ fn spread(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_ind
     for (var jz = 0u; jz < 4u; jz++) {
       let z = wrap(s.cell.z + jz, grid.z);
       let value = i32(round(wxy * s.tz[jz]));
-      atomicAdd(&charge_mesh[(y * grid.z + z) * grid.x + x], bitcast<u32>(value));
+      atomicAdd(&charge_mesh[mesh_at((y * grid.z + z) * grid.x + x)], bitcast<u32>(value));
     }
   }
 }
@@ -417,6 +441,7 @@ fn fft_stages(lid: u32, points: u32, count: u32, start: u32, direction: f32) -> 
 // row pairs: a contiguous block of the charge mesh.
 @compute @workgroup_size(64)
 fn fft_x_forward(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+  enter(group.z);
   let points = pc.grid.x;
   let rows = pc.rows.x;
   let lines = lines_per_group(points, pc.rows.y);
@@ -433,11 +458,11 @@ fn fft_x_forward(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocat
     var value = vec2<f32>(0.0);
     if (ra < rows) {
       let at = ra * points + x;
-      value.x = MESH_UNIT * f32(bitcast<i32>(charge_words[at]));
-      charge_words[at] = 0u;
+      value.x = MESH_UNIT * f32(bitcast<i32>(charge_words[mesh_at(at)]));
+      charge_words[mesh_at(at)] = 0u;
       if (ra + 1u < rows) {
-        value.y = MESH_UNIT * f32(bitcast<i32>(charge_words[at + points]));
-        charge_words[at + points] = 0u;
+        value.y = MESH_UNIT * f32(bitcast<i32>(charge_words[mesh_at(at + points)]));
+        charge_words[mesh_at(at + points)] = 0u;
       }
     }
     line[e] = value;
@@ -462,7 +487,7 @@ fn fft_x_forward(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocat
     let value = select(direct + mirror, vec2<f32>(odd.y, -odd.x), (zr & 1u) != 0u);
     let y = row / pc.grid.z;
     let z = row - y * pc.grid.z;
-    spectrum[(k * pc.grid.y + y) * pc.grid.z + z] = 0.5 * value;
+    spectrum[spectrum_at((k * pc.grid.y + y) * pc.grid.z + z)] = 0.5 * value;
   }
 }
 
@@ -470,6 +495,7 @@ fn fft_x_forward(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocat
 // consecutive z, and its lanes take neighbouring z.
 @compute @workgroup_size(64)
 fn fft_y(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+  enter(group.z);
   let points = pc.grid.y;
   let stride = pc.grid.z;
   let lines = lines_per_group(points, stride);
@@ -481,7 +507,7 @@ fn fft_y(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_inde
     let y = i / lines;
     let l = i - y * lines;
     var value = vec2<f32>(0.0);
-    if (l < valid) { value = spectrum[base + y * stride + l]; }
+    if (l < valid) { value = spectrum[spectrum_at(base + y * stride + l)]; }
     line[l * points + y] = value;
   }
   load_turns(lid, pc.grid.x, points);
@@ -490,7 +516,7 @@ fn fft_y(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_inde
   for (var i = lid; i < count; i += 64u) {
     let y = i / lines;
     let l = i - y * lines;
-    if (l < valid) { spectrum[base + y * stride + l] = line[done + l * points + y]; }
+    if (l < valid) { spectrum[spectrum_at(base + y * stride + l)] = line[done + l * points + y]; }
   }
 }
 
@@ -517,14 +543,14 @@ fn convolve_z(group: vec3<u32>, lid: u32) -> vec2<f32> {
   let base = (group.y * pc.grid.y + first_ky) * points;
   for (var e = lid; e < count; e += 64u) {
     var value = vec2<f32>(0.0);
-    if (e < valid) { value = spectrum[base + e]; }
+    if (e < valid) { value = spectrum[spectrum_at(base + e)]; }
     line[e] = value;
   }
   load_turns(lid, pc.grid.x + pc.grid.y, points);
   workgroupBarrier();
   let done = fft_stages(lid, points, count, 0u, 1.0);
 
-  let lengths = pc.box_.xyz;
+  let lengths = box_lengths();
   let factor = PI * PI / (pc.box_.w * pc.box_.w);
   let mx = f32(group.y) / lengths.x;
   let prefactor = COULOMB / (PI * lengths.x * lengths.y * lengths.z) * moduli[group.y];
@@ -552,7 +578,7 @@ fn convolve_z(group: vec3<u32>, lid: u32) -> vec2<f32> {
   }
   workgroupBarrier();
   let back = fft_stages(lid, points, count, done, -1.0);
-  for (var e = lid; e < valid; e += 64u) { spectrum[base + e] = line[back + e]; }
+  for (var e = lid; e < valid; e += 64u) { spectrum[spectrum_at(base + e)] = line[back + e]; }
 
   if (COMPUTE_ENERGY) {
     sums[lid] = total;
@@ -569,6 +595,7 @@ fn convolve_z(group: vec3<u32>, lid: u32) -> vec2<f32> {
 // The force-only pipeline: `acc` is not among its bindings.
 @compute @workgroup_size(64)
 fn fft_z(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+  enter(group.z);
   convolve_z(group, lid);
 }
 
@@ -577,6 +604,7 @@ fn fft_z(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_inde
 // cleared by the kernel that publishes them, not here.
 @compute @workgroup_size(64)
 fn fft_z_energy(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+  enter(group.z);
   let total = convolve_z(group, lid);
   if (lid == 0u) {
     acc_add(energy_word(1u), total.x);
@@ -590,6 +618,7 @@ fn fft_z_energy(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocati
 // and the imaginary part as row 2j + 1 of the potential.
 @compute @workgroup_size(64)
 fn fft_x_inverse(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+  enter(group.z);
   let points = pc.grid.x;
   let rows = pc.rows.x;
   let lines = lines_per_group(points, pc.rows.y);
@@ -607,12 +636,12 @@ fn fft_x_inverse(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocat
     if (ra < rows) {
       let y = ra / pc.grid.z;
       let z = ra - y * pc.grid.z;
-      a = spectrum[(k * pc.grid.y + y) * pc.grid.z + z];
+      a = spectrum[spectrum_at((k * pc.grid.y + y) * pc.grid.z + z)];
       if (ra + 1u < rows) {
         // z + 1, or z = 0 of the next y: the next row either way.
         let y1 = (ra + 1u) / pc.grid.z;
         let z1 = ra + 1u - y1 * pc.grid.z;
-        b = spectrum[(k * pc.grid.y + y1) * pc.grid.z + z1];
+        b = spectrum[spectrum_at((k * pc.grid.y + y1) * pc.grid.z + z1)];
       }
     }
     line[l * points + k] = vec2<f32>(a.x - b.y, a.y + b.x);
@@ -629,8 +658,8 @@ fn fft_x_inverse(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocat
     let ra = row0 + 2u * l;
     if (ra >= rows) { continue; }
     let value = line[done + e];
-    potential[ra * points + x] = value.x;
-    if (ra + 1u < rows) { potential[(ra + 1u) * points + x] = value.y; }
+    potential[mesh_at(ra * points + x)] = value.x;
+    if (ra + 1u < rows) { potential[mesh_at((ra + 1u) * points + x)] = value.y; }
   }
 }
 
@@ -645,12 +674,13 @@ var<workgroup> parts: array<vec4<f32>, 64>;
 
 @compute @workgroup_size(64)
 fn gather(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+  enter(group.z);
   let i = wide_index(group) * 16u + (lid >> 2u);
   var part = vec3<f32>(0.0);
   var valid = false;
   if (i < n_atoms()) {
-    let q = sys[2u * i].x;
-    let p = sys[2u * i + 1u].xyz;
+    let q = sys[sys_at(2u * i)].x;
+    let p = sys[sys_at(2u * i + 1u)].xyz;
     if (usable(q, p)) {
       valid = true;
       let s = spline(p);
@@ -666,19 +696,19 @@ fn gather(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_ind
         var slope = 0.0;
         for (var jz = 0u; jz < 4u; jz++) {
           let z = wrap(s.cell.z + jz, grid.z);
-          let phi = potential[(y * grid.z + z) * grid.x + x];
+          let phi = potential[mesh_at((y * grid.z + z) * grid.x + x)];
           value += s.tz[jz] * phi;
           slope += s.dz[jz] * phi;
         }
         sum += vec3<f32>(s.ty[jy] * value, s.dy[jy] * value, s.ty[jy] * slope);
       }
-      part = q * vec3<f32>(grid) / pc.box_.xyz * vec3<f32>(s.dx[jx], s.tx[jx], s.tx[jx]) * sum;
+      part = q * vec3<f32>(grid) / box_lengths() * vec3<f32>(s.dx[jx], s.tx[jx], s.tx[jx]) * sum;
     }
   }
   parts[lid] = vec4<f32>(part, 0.0);
   workgroupBarrier();
   if (valid && (lid & 3u) == 0u) {
     let g = ((parts[lid].xyz + parts[lid + 1u].xyz) + parts[lid + 2u].xyz) + parts[lid + 3u].xyz;
-    pair_grad[i] = vec4<f32>(pair_grad[i].xyz + g, 0.0);
+    pair_grad[grad_at(i)] = vec4<f32>(pair_grad[grad_at(i)].xyz + g, 0.0);
   }
 }
