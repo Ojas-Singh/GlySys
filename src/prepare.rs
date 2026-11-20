@@ -177,11 +177,11 @@ impl SystemBuilder {
         let input_sha256 = format!("{:x}", Sha256::digest(contents.as_bytes()));
         if self.options.repair {
             let (repaired, note) = self.repair(contents)?;
-            // The repaired file holds only the selected model and altloc,
-            // named as the fixer named them (mmCIF output: author fields).
+            // The repaired file holds only the selected model and altloc.
             let mut options = self.options.clone();
             options.model = 1;
             options.altloc = None;
+            // It names residues as the fixer named them (mmCIF: author fields).
             options.mmcif_identifiers = crate::MmcifIdentifiers::Auth;
             let structure = crate::read_pdb_str(&repaired, &options)?;
             let mut prepared = self.prepare_structure_with_hash(&structure, input_sha256)?;
