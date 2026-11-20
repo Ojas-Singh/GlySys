@@ -245,7 +245,7 @@ def tool_glysys(work, source, args):
 
 
 TOOLS = {"amber": tool_amber, "openmm": tool_openmm, "gromacs": tool_gromacs, "glysys": tool_glysys}
-READS_MMCIF = {"openmm": True, "amber": False, "gromacs": False, "glysys": False}
+READS_MMCIF = {"openmm": True, "amber": False, "gromacs": False, "glysys": True}
 
 
 def run_one(job):

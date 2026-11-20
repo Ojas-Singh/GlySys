@@ -12,8 +12,10 @@ and are not among the 30 original cases are taken. The 30 original cases are
 added, so the set is 30 + 10 x per-category.
 
 Both tools run their full repair exactly as benchmarks/fixer does: GlySys
-`glysysbuilder fix` (defaults: pH 7, all missing residues, modified residues
-replaced, water and heterogens kept) and PDBFixer via
+`glysysbuilder fix` (defaults: pH 7, modified residues replaced, water and
+heterogens kept; missing residues: `internal` by default since the D28
+change, `--glysys-args "--missing-residues all"` models terminal tails too,
+as PDBFixer and the original benchmark do) and PDBFixer via
 benchmarks/fixer/pdbfixer_reference.py (findMissingResidues,
 replaceNonstandardResidues, addMissingAtoms, addMissingHydrogens(7.0)), here
 in a local Python with OpenMM 8.6.1 / PDBFixer 1.12 instead of the Cookbook
@@ -222,7 +224,7 @@ def run_case(job):
     pdb = gzip.decompress(path.read_bytes()).decode("utf-8", errors="replace")
     row = {**case, "input": evaluate(pdb), "input_clashscore": clashscore(args["probe"], pdb)}
     keep = Path(args["out"]) / "outputs"
-    for tool in ("pdbfixer", "glysys"):
+    for tool in args.get("tools") or ("pdbfixer", "glysys"):
         if tool == "pdbfixer":
             script = (FIXER / "pdbfixer_reference.py").read_text()
             code, out, err, seconds = run([args["python"], "-c", script], stdin=json.dumps({"mode": "fix", "pdb": pdb}),
@@ -237,16 +239,22 @@ def run_case(job):
                 source, output, report = Path(tmp, "in.pdb"), Path(tmp, "out.pdb"), Path(tmp, "report.json")
                 source.write_text(pdb)
                 code, out, err, seconds = run([args["glysys"], "fix", str(source), "--output", str(output), "--report",
-                                               str(report), "--ccd-cache", args["ccd_cache"], "--offline"], timeout=args["timeout"])
+                                               str(report), "--ccd-cache", args["ccd_cache"], "--offline"]
+                                              + list(args.get("glysys_args") or []), timeout=args["timeout"])
                 if code == 0 and output.exists():
                     result = {"ok": True, "pdb": output.read_text(), "seconds": round(seconds, 3)}
+                elif code == 0 and output.with_suffix(".cif").exists():
+                    # PDB format cannot hold the repaired structure: GlySys wrote mmCIF, which the PDB-text scorers
+                    # (evaluate, probe) cannot read; the repair counts, its scores are left out.
+                    result = {"ok": True, "output_format": "mmcif", "seconds": round(seconds, 3),
+                              "notice": (out.strip() + " " + err.strip()).strip()[-600:]}
                 else:
                     lines = [l for l in err.splitlines() if l.startswith("Error:")]
                     result = {"ok": False, "error": (lines[-1] if lines else (err.strip().splitlines() or [f"exit {code}"])[-1])[:600],
                               "panic": "panicked at" in err}
                 result["wall_seconds"] = round(seconds, 3)
         entry = {k: v for k, v in result.items() if k != "pdb"}
-        if result.get("ok"):
+        if result.get("ok") and "pdb" in result:
             entry["output"] = evaluate(result["pdb"])
             entry["clashscore"] = clashscore(args["probe"], result["pdb"])
             entry["x_h_lengths"] = hydrogen_bond_lengths(result["pdb"])
@@ -264,7 +272,8 @@ def run_all(args):
     results = out / "results.jsonl"
     done = {json.loads(l)["id"] for l in results.read_text().splitlines()} if results.exists() else set()
     shared = {"cache": args.cache, "out": str(out), "glysys": args.glysys, "ccd_cache": args.ccd_cache,
-              "python": args.python, "probe": args.probe, "timeout": args.timeout}
+              "python": args.python, "probe": args.probe, "timeout": args.timeout,
+              "glysys_args": args.glysys_args.split() if args.glysys_args else [], "tools": args.tools}
     todo = [case for case in cases if case["id"] not in done]
     with ProcessPoolExecutor(max_workers=args.workers) as pool, results.open("a") as sink:
         futures = [pool.submit(run_case, (case, shared)) for case in todo]
@@ -333,6 +342,9 @@ def rescore(args):
 def summarize(args):
     cases = json.loads(Path(args.sample).read_text())
     rows = [json.loads(l) for l in (Path(args.out) / "results.jsonl").read_text().splitlines() if l.strip()]
+    for r in rows:  # a run limited by --tools
+        for tool in ("pdbfixer", "glysys"):
+            r.setdefault(tool, {"ok": False, "error": "not run (--tools)"})
     lines = ["# Structure repair on the extended set: GlySys `fix` vs PDBFixer", "",
              f"{len(rows)} of {len(cases['cases'])} cases finished. Category queries matched: {cases['matching']}", ""]
     lines += ["| category | n | PDBFixer ok | GlySys ok | both ok | clashscore median (input / PDBFixer / GlySys, both ok) | "
@@ -407,6 +419,8 @@ def main():
     r.add_argument("--probe", required=True)
     r.add_argument("--workers", type=int, default=3)
     r.add_argument("--timeout", type=float, default=900)
+    r.add_argument("--glysys-args", default="", help="extra options for `glysysbuilder fix`, e.g. '--missing-residues all'")
+    r.add_argument("--tools", nargs="+", choices=["pdbfixer", "glysys"], help="run only these tools (default both)")
     m = sub.add_parser("summarize")
     m.add_argument("--sample", required=True)
     m.add_argument("--out", required=True)
