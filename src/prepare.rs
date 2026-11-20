@@ -3069,6 +3069,9 @@ fn enumerate_parameters(
         }
     }
     dihedrals.extend(explicit.impropers.iter().copied());
+    // Impropers as tleap assigns them: for every centre and every three of
+    // its neighbours (ascending index), one parameter line, and the atom
+    // order tleap writes (the energy of an improper depends on it).
     for center in 0..atoms.len() {
         if adjacency[center].len() < 3 || explicit.contains(center) {
             continue;
@@ -3081,24 +3084,26 @@ fn enumerate_parameters(
                         adjacency[center][second],
                         adjacency[center][third],
                     ];
-                    if let Some(parameter_terms) = parameters.improper([
-                        &atoms[peripheral[0]].atom_type,
-                        &atoms[peripheral[1]].atom_type,
+                    let Some((parameter, order, wildcard)) = parameters.amber_improper(
                         &atoms[center].atom_type,
-                        &atoms[peripheral[2]].atom_type,
-                    ]) {
-                        for parameter in parameter_terms {
-                            dihedrals.push(Dihedral {
-                                atoms: [peripheral[0], peripheral[1], center, peripheral[2]],
-                                force: parameter.force,
-                                periodicity: parameter.periodicity,
-                                phase: parameter.phase_degrees.to_radians(),
-                                improper: true,
-                                scee: parameter.scee,
-                                scnb: parameter.scnb,
-                            });
-                        }
-                    }
+                        peripheral.map(|atom| atoms[atom].atom_type.as_str()),
+                    ) else {
+                        continue;
+                    };
+                    let described = order.map(|slot| {
+                        let atom = peripheral[slot];
+                        (atom, atoms[atom].atom_type.as_str(), atoms[atom].element)
+                    });
+                    let [a1, a2, a4] = crate::forcefield::amber_improper_order(described, wildcard);
+                    dihedrals.push(Dihedral {
+                        atoms: [a1, a2, center, a4],
+                        force: parameter.force,
+                        periodicity: parameter.periodicity,
+                        phase: parameter.phase_degrees.to_radians(),
+                        improper: true,
+                        scee: parameter.scee,
+                        scnb: parameter.scnb,
+                    });
                 }
             }
         }

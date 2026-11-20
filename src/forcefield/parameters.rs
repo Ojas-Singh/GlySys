@@ -170,8 +170,47 @@ impl ParameterSet {
         })
     }
 
-    pub(crate) fn improper(&self, types: [&str; 4]) -> Option<Vec<TorsionParameter>> {
-        best_torsions(&self.impropers, types, true)
+    /// The improper torsion of a centre of type `center` bonded to atoms of
+    /// types `outer` (in ascending atom index), as tleap assigns it: one
+    /// parameter line, a specific one (no wildcard) over any with wildcards,
+    /// the last specific one read, else the first matching wildcard line (a
+    /// line read again replaces the earlier copy).  Returns the parameter and
+    /// which of `outer` go to positions 1, 2 and 4 of the parameter line, and
+    /// whether it has wildcards.  The atom order is then settled by
+    /// [`amber_improper_order`].  (The rule is OpenMM's `ordering="amber"`,
+    /// which reproduces tleap.)
+    pub(crate) fn amber_improper(
+        &self,
+        center: &str,
+        outer: [&str; 3],
+    ) -> Option<(TorsionParameter, [usize; 3], bool)> {
+        let mut found: Option<(TorsionParameter, [usize; 3], bool)> = None;
+        const PERMUTATIONS: [[usize; 3]; 6] = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        for (pattern, parameter) in &self.impropers {
+            let wildcard = pattern.iter().any(|value| value == "X");
+            if found.is_some() && wildcard {
+                continue;
+            }
+            let fits = |expected: &str, actual: &str| expected == "X" || expected == actual;
+            if !fits(&pattern[2], center) {
+                continue;
+            }
+            if let Some(order) = PERMUTATIONS.iter().find(|order| {
+                fits(&pattern[0], outer[order[0]])
+                    && fits(&pattern[1], outer[order[1]])
+                    && fits(&pattern[3], outer[order[2]])
+            }) {
+                found = Some((*parameter, *order, wildcard));
+            }
+        }
+        found
     }
 
     fn parse_legacy(&mut self, contents: &str) -> Result<()> {
@@ -332,7 +371,7 @@ impl ParameterSet {
                     if let Some((types, values)) = parse_typed_values(line, 4)
                         && values.len() >= 3
                     {
-                        self.impropers.push((
+                        let entry = (
                             [
                                 types[0].clone(),
                                 types[1].clone(),
@@ -346,7 +385,16 @@ impl ParameterSet {
                                 phase_degrees: values[1],
                                 periodicity: values[2].abs().round() as i32,
                             },
-                        ));
+                        );
+                        // A line read again replaces the earlier copy in place.
+                        match self
+                            .impropers
+                            .iter()
+                            .position(|(pattern, _)| pattern[..] == types[..4])
+                        {
+                            Some(index) => self.impropers[index] = entry,
+                            None => self.impropers.push(entry),
+                        }
                     }
                 }
                 Section::Nonbond => {
@@ -435,6 +483,29 @@ fn canonical_pair(first: &str, second: &str) -> [String; 2] {
     } else {
         [second.to_string(), first.to_string()]
     }
+}
+
+/// tleap's atom order for an improper whose parameter line puts atoms
+/// `[a1, a2, a4]` (indices, with their types and elements) at positions 1, 2
+/// and 4 around the centre: atoms the line cannot tell apart are put in
+/// ascending index (same type for a line without wildcards; same element,
+/// and the two first positions always, for a line with wildcards).  Returns
+/// the order for positions 1, 2 and 4.
+pub(crate) fn amber_improper_order(atoms: [(usize, &str, u8); 3], wildcard: bool) -> [usize; 3] {
+    let [mut a2, mut a3, mut a4] = atoms;
+    let same = |x: &(usize, &str, u8), y: &(usize, &str, u8)| {
+        if wildcard { x.2 == y.2 } else { x.1 == y.1 }
+    };
+    if same(&a2, &a4) && a2.0 > a4.0 {
+        std::mem::swap(&mut a2, &mut a4);
+    }
+    if same(&a3, &a4) && a3.0 > a4.0 {
+        std::mem::swap(&mut a3, &mut a4);
+    }
+    if (wildcard || same(&a2, &a3)) && a2.0 > a3.0 {
+        std::mem::swap(&mut a2, &mut a3);
+    }
+    [a2.0, a3.0, a4.0]
 }
 
 fn best_torsions(

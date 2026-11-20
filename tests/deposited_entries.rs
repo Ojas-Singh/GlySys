@@ -637,3 +637,108 @@ fn alternates_split_over_two_residues_keep_one_copy() {
         .to_string();
     assert!(error.contains("overlap"), "{error}");
 }
+
+/// Improper torsions of a tleap prmtop: (atoms in written order, force).
+fn tleap_impropers(prmtop: &str) -> Vec<([usize; 4], f64)> {
+    let section = |name: &str| -> Vec<f64> {
+        let mut lines = prmtop
+            .lines()
+            .skip_while(|line| !line.starts_with(&format!("%FLAG {name}")))
+            .skip(2);
+        let mut values = Vec::new();
+        for line in lines.by_ref() {
+            if line.starts_with('%') {
+                break;
+            }
+            let width = if name.starts_with("DIHEDRALS") { 8 } else { 16 };
+            for chunk in line.as_bytes().chunks(width) {
+                let text = std::str::from_utf8(chunk).unwrap().trim();
+                if !text.is_empty() {
+                    values.push(text.parse::<f64>().unwrap());
+                }
+            }
+        }
+        values
+    };
+    let forces = section("DIHEDRAL_FORCE_CONSTANT");
+    let mut impropers = Vec::new();
+    for flag in ["DIHEDRALS_INC_HYDROGEN", "DIHEDRALS_WITHOUT_HYDROGEN"] {
+        for term in section(flag).chunks(5) {
+            if term[3] < 0.0 {
+                let atom = |value: f64| (value.abs() / 3.0) as usize;
+                impropers.push((
+                    [atom(term[0]), atom(term[1]), atom(term[2]), atom(term[3])],
+                    forces[term[4] as usize - 1],
+                ));
+            }
+        }
+    }
+    impropers.sort_by(|a, b| a.0.cmp(&b.0));
+    impropers
+}
+
+/// D8 and D17: impropers as tleap writes them.  tleap (LEaP parmSet.c)
+/// takes one parameter line per centre and puts the atoms in that line's
+/// order, wildcard and same-type atoms in ascending index; GlySys used its
+/// own neighbour order (backbone C as CA-O-C-N instead of CA-N-C-O), which
+/// changes the improper energy, and wrote an improper once per matching line
+/// (GlcNS N2 matches "S -Cg-Ng-H" and "Cg-S -Ng-H": written twice).
+#[test]
+fn impropers_follow_tleap() {
+    let prepared = SystemBuilder::new(BuildOptions {
+        add_water: false,
+        add_ions: false,
+        ..BuildOptions::default()
+    })
+    .unwrap()
+    .prepare_pdb_str(include_str!("fixtures/dipeptide.pdb"))
+    .unwrap();
+    let mut ours = prepared
+        .dihedrals()
+        .iter()
+        .filter(|dihedral| dihedral.is_improper())
+        .map(|dihedral| (dihedral.atoms(), dihedral.force()))
+        .collect::<Vec<_>>();
+    ours.sort_by(|a, b| a.0.cmp(&b.0));
+    let reference = tleap_impropers(include_str!("fixtures/dipeptide.prmtop"));
+    assert!(reference.len() >= 3, "{reference:?}");
+    assert_eq!(
+        ours.iter().map(|(atoms, _)| *atoms).collect::<Vec<_>>(),
+        reference
+            .iter()
+            .map(|(atoms, _)| *atoms)
+            .collect::<Vec<_>>()
+    );
+    for ((_, force), (_, expected)) in ours.iter().zip(&reference) {
+        assert!((force - expected).abs() < 1.0e-6);
+    }
+    // One improper per N-sulfated glucosamine N2.
+    let gag = SystemBuilder::new(BuildOptions {
+        add_water: false,
+        add_ions: false,
+        ..BuildOptions::default()
+    })
+    .unwrap()
+    .prepare_pdb_str(include_str!("fixtures/sulfated_gag_with_cap.pdb"))
+    .unwrap();
+    let sulfamates = gag
+        .residues()
+        .iter()
+        .filter(|residue| matches!(residue.name(), "QYS" | "VYS"))
+        .count();
+    let n2 = gag
+        .dihedrals()
+        .iter()
+        .filter(|dihedral| {
+            let center = dihedral.atoms()[2];
+            dihedral.is_improper()
+                && gag.atoms()[center].name() == "N2"
+                && matches!(
+                    gag.residues()[gag.atoms()[center].residue_index()].name(),
+                    "QYS" | "VYS"
+                )
+        })
+        .count();
+    assert!(sulfamates >= 2);
+    assert_eq!(n2, sulfamates);
+}
