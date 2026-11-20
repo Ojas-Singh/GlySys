@@ -333,7 +333,7 @@ def rescore(args):
             entry = {"id": row["id"]}
             for tool in ("pdbfixer", "glysys"):
                 path = out / "outputs" / tool / f"{row['id']}.pdb.gz"
-                if row[tool].get("ok") and path.exists():
+                if row.get(tool, {}).get("ok") and path.exists():
                     entry[tool] = clashscore(args.probe, normalize_xh(gzip.decompress(path.read_bytes()).decode()))
             sink.write(json.dumps(entry) + "\n")
             sink.flush()
