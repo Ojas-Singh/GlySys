@@ -22,7 +22,7 @@ prepare: `glysysbuilder prepare ID.pdb|ID.cif --fix -o DIR/ID/prep --ccd-cache C
 default: TIP3P, 12 A padding, 0.15 M NaCl, ff14SB + GLYCAM06j-1 + Sage), timed with /usr/bin/time.
 md: `glysys-md run --input DIR/ID/prep --output DIR/ID/md-TAG --gromacs-mdp ... --backend B --threads T
 --trajectory dcd --trajectory-atoms solute`, timed. openmm: the written system.prmtop/inpcrd in OpenMM (PME 9 A,
-HBonds constraints, LangevinMiddle 300 K, 2 fs, CPU platform): energy, 1,000-iteration minimization, then --ps of
+HBonds constraints, LangevinMiddle 300 K, 2 fs, CPU platform unless --platform): energy, 1,000-iteration minimization, then --ps of
 dynamics; energies, temperature, finite coordinates. grompp: `gmx grompp` on system.gro/system.top with a 2 fs
 PME/h-bonds md mdp, -maxwarn 0.
 """
@@ -265,7 +265,7 @@ def openmm_run(a):
         result = d / "openmm.json"
         if result.exists() or not (d / "prep" / "system.prmtop").exists():
             continue
-        row = {"platform": "CPU", "threads": a.threads}
+        row = {"platform": a.platform, "threads": a.threads if a.platform == "CPU" else None}
         t0 = time.time()
         try:
             prmtop = app.AmberPrmtopFile(str(d / "prep" / "system.prmtop"))
@@ -273,8 +273,9 @@ def openmm_run(a):
             system = prmtop.createSystem(nonbondedMethod=app.PME, nonbondedCutoff=0.9 * unit.nanometer,
                                          constraints=app.HBonds, rigidWater=True)
             integrator = openmm.LangevinMiddleIntegrator(300 * unit.kelvin, 1 / unit.picosecond, 0.002 * unit.picoseconds)
-            platform = openmm.Platform.getPlatformByName("CPU")
-            sim = app.Simulation(prmtop.topology, system, integrator, platform, {"Threads": str(a.threads)})
+            platform = openmm.Platform.getPlatformByName(a.platform)
+            properties = {"Threads": str(a.threads)} if a.platform == "CPU" else {"Precision": "mixed"}
+            sim = app.Simulation(prmtop.topology, system, integrator, platform, properties)
             sim.context.setPositions(inpcrd.positions)
             if inpcrd.boxVectors is not None:
                 sim.context.setPeriodicBoxVectors(*inpcrd.boxVectors)
@@ -429,6 +430,7 @@ def main():
         if name == "openmm":
             q.add_argument("--ps", type=float, default=1.0)
             q.add_argument("--threads", type=int, default=8)
+            q.add_argument("--platform", default="CPU", help="OpenMM platform (CPU, CUDA, OpenCL, Reference)")
         if name == "grompp":
             q.add_argument("--gmx", required=True)
     a = p.parse_args()
