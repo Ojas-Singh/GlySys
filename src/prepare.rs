@@ -2034,6 +2034,25 @@ fn apply_substituent_charges(
     }
 }
 
+/// A residue that can glycosylate a protein: its C1 bonds a ring (ether)
+/// oxygen, which also bonds another carbon of the residue.  (A ligand with a
+/// methyl carbon named C1 next to an Asn, 8C7F MPD, is not a glycan.)
+fn glycosyl(residue: &PdbResidue) -> bool {
+    let bonded = |a: Vec3, b: Vec3| a.distance2(b) < 1.7 * 1.7;
+    let Some(c1) = residue.atoms.iter().find(|atom| atom.name == "C1") else {
+        return false;
+    };
+    residue.atoms.iter().any(|oxygen| {
+        oxygen.element == "O"
+            && bonded(oxygen.position, c1.position)
+            && residue.atoms.iter().any(|carbon| {
+                carbon.element == "C"
+                    && carbon.name != "C1"
+                    && bonded(oxygen.position, carbon.position)
+            })
+    })
+}
+
 /// Protein-glycan bonds present in the coordinates but not declared by
 /// LINK/CONECT records (common in older entries).
 fn inferred_glycosylation_links(
@@ -2064,7 +2083,7 @@ fn inferred_glycosylation_links(
             continue;
         }
         for sugar in residues {
-            if PROTEIN_RESIDUES.contains(&sugar.reference.name.as_str()) {
+            if PROTEIN_RESIDUES.contains(&sugar.reference.name.as_str()) || !glycosyl(sugar) {
                 continue;
             }
             // Bonded geometry, or a reducing-end sugar (no O1, C1 otherwise
