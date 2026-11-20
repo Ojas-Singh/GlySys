@@ -578,11 +578,13 @@ pub(crate) fn parse(contents: &str, options: &BuildOptions) -> Result<ParsedPdb>
         }
         let mut atoms = Vec::with_capacity(residue.atoms.len());
         for atom in residue.atoms {
-            if atom.element.eq_ignore_ascii_case("H") || atom.element.eq_ignore_ascii_case("D") {
-                if protein {
-                    discarded_hydrogen_count += 1;
-                    continue;
-                }
+            // Protein hydrogens are rebuilt from the templates.
+            if protein
+                && (atom.element.eq_ignore_ascii_case("H")
+                    || atom.element.eq_ignore_ascii_case("D"))
+            {
+                discarded_hydrogen_count += 1;
+                continue;
             }
             atoms.push(atom);
         }
