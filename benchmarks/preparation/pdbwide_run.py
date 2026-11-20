@@ -9,7 +9,11 @@ table, and GlySys prepares it from the raw file:
 
     glysysbuilder prepare ID.pdb --fix --no-water -o OUT --ccd-cache CCD --offline
 
-(`--solvated` drops `--no-water` to time the whole path.) With `--cif-dir`,
+(`--solvated` drops `--no-water` to time the whole path; `--two-step-fix OPTIONS`
+runs `glysysbuilder fix ... OPTIONS` and then `prepare` without `--fix` on the
+repaired file, e.g. to model terminal tails with `--missing-residues all`,
+which `prepare --fix` never does; times and memory are summed / maxed over
+both steps.) With `--cif-dir`,
 an entry without a PDB-format file is prepared from its PDBx/mmCIF file
 (`ID.cif.gz` in that directory, downloaded when absent) with the same
 command, and its row says `"format": "mmcif"`; without it such entries are
@@ -196,6 +200,35 @@ def parse_manifest(manifest, saccharides):
     }
 
 
+def timed(command, work, timeout):
+    """Run under /usr/bin/time: (exit code or None on timeout, stdout, stderr, wall s, {cpu, rss, note})."""
+    timing = work / "time.txt"
+    if timing.exists():
+        timing.unlink()
+    full = ["/usr/bin/time", "-f", "%e %U %S %M", "-o", str(timing)] + command
+    t0 = time.time()
+    process = subprocess.Popen(full, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+    try:
+        stdout, stderr = process.communicate(timeout=timeout)
+        code = process.returncode
+    except subprocess.TimeoutExpired:
+        os.killpg(process.pid, signal.SIGKILL)  # the whole group: `time` and glysysbuilder
+        process.communicate()
+        code, stdout, stderr = None, "", ""
+    seconds = time.time() - t0
+    usage = {}
+    if timing.exists():
+        parts = timing.read_text().split()
+        try:
+            usage["rss"] = int(parts[-1])
+            usage["cpu"] = float(parts[-3]) + float(parts[-2])
+        except (ValueError, IndexError):
+            pass
+        if "signal" in timing.read_text():
+            usage["note"] = timing.read_text().strip()[:200]
+    return code, stdout, stderr, seconds, usage
+
+
 def run_entry(job):
     pdb_id, args = job
     row = {"id": pdb_id}
@@ -224,33 +257,55 @@ def run_entry(job):
         source = work / f"{pdb_id}.{suffix}"
         source.write_text(text)
         out = work / "out"
-        command = [args["glysys"], "prepare", str(source), "--fix", "-o", str(out),
-                   "--ccd-cache", args["ccd_cache"], "--offline"]
-        if not args["solvated"]:
-            command.append("--no-water")
-        timing = work / "time.txt"
-        full = ["/usr/bin/time", "-f", "%e %U %S %M", "-o", str(timing)] + command
-        row["command"] = " ".join(command[:2] + [f"{pdb_id}.{suffix}"] + command[3:4] + ["-o", "OUT"] + command[6:])
-        t0 = time.time()
-        process = subprocess.Popen(full, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                                   start_new_session=True)
-        try:
-            stdout, stderr = process.communicate(timeout=args["timeout"])
-            code = process.returncode
-        except subprocess.TimeoutExpired:
-            os.killpg(process.pid, signal.SIGKILL)  # the whole group: `time` and glysysbuilder
-            process.communicate()
-            code, stdout, stderr = None, "", ""
-        row["seconds"] = round(time.time() - t0, 3)
-        if timing.exists():
-            parts = timing.read_text().split()
-            try:
-                row["max_rss_kb"] = int(parts[-1])
-                row["cpu_seconds"] = round(float(parts[-3]) + float(parts[-2]), 3)  # user + system
-            except (ValueError, IndexError):
-                pass
-            if "signal" in timing.read_text():
-                row["time_note"] = timing.read_text().strip()[:200]
+        common = ["--ccd-cache", args["ccd_cache"], "--offline"]
+        fix_args = args.get("fix_args")
+        total_seconds, cpu, rss, stdout, stderr = 0.0, 0.0, 0, "", ""
+        if fix_args is not None:
+            # two steps: `fix` with the given options, then `prepare` (no --fix) on the repaired file
+            fixed = work / "fixed.pdb"
+            fix_command = [args["glysys"], "fix", str(source), "-o", str(fixed), "--report", str(work / "fix.json")] \
+                + common + fix_args
+            row["fix_command"] = " ".join(["glysysbuilder", "fix", f"{pdb_id}.{suffix}", "-o", "FIXED.pdb"] + common[:1]
+                                          + ["CCD", "--offline"] + fix_args)
+            code, stdout, stderr, seconds, usage = timed(fix_command, work, args["timeout"])
+            total_seconds += seconds
+            cpu += usage.get("cpu", 0.0)
+            rss = max(rss, usage.get("rss", 0))
+            row["fix_exit_code"] = code
+            if (work / "fix.json").exists():
+                report = json.loads((work / "fix.json").read_text())
+                row["fix_report"] = {k: report.get(k) for k in ("atoms_in", "atoms_out", "residues_added",
+                                                                "heavy_atoms_added", "hydrogens_added", "remaining_clashes")
+                                     if k in report}
+                row["fix_report"]["missing_residues"] = len(report.get("missing_residues") or [])
+                row["fix_warnings"] = [w.get("message", "")[:300] if isinstance(w, dict) else str(w)[:300]
+                                       for w in (report.get("warnings") or [])][:20]
+            repaired = fixed if fixed.exists() else fixed.with_suffix(".cif")
+            if code != 0 or not repaired.exists():
+                row["seconds"] = round(total_seconds, 3)
+                row["cpu_seconds"], row["max_rss_kb"] = round(cpu, 3), rss
+                row["exit_code"] = code
+                row["status"] = "timeout" if code is None else ("panic" if "panicked at" in stderr else "error")
+                error_lines = [line for line in stderr.splitlines() if line.startswith("Error:")]
+                row["error"] = "fix: " + (error_lines[-1] if error_lines else (stderr.strip().splitlines() or [f"exit {code}"])[-1])[:2000]
+                return row
+            row["repaired_format"] = repaired.suffix[1:]
+            command = [args["glysys"], "prepare", str(repaired), "-o", str(out)] + common
+            if not args["solvated"]:
+                command.append("--no-water")
+            row["command"] = " ".join(["glysysbuilder", "prepare", f"FIXED.{repaired.suffix[1:]}", "-o", "OUT"] + command[5:])
+        else:
+            command = [args["glysys"], "prepare", str(source), "--fix", "-o", str(out)] + common
+            if not args["solvated"]:
+                command.append("--no-water")
+            row["command"] = " ".join(command[:2] + [f"{pdb_id}.{suffix}"] + command[3:4] + ["-o", "OUT"] + command[6:])
+        code, stdout, stderr, seconds, usage = timed(command, work, args["timeout"])
+        row["seconds"] = round(total_seconds + seconds, 3)
+        if "cpu" in usage:
+            row["max_rss_kb"] = max(rss, usage["rss"])
+            row["cpu_seconds"] = round(cpu + usage["cpu"], 3)  # user + system
+        if usage.get("note"):
+            row["time_note"] = usage["note"]
         row["exit_code"] = code
         row["stderr_tail"] = "\n".join(stderr.strip().splitlines()[-12:])[-3000:]
         row["stdout_tail"] = stdout.strip()[-500:]
@@ -285,6 +340,8 @@ def main():
     parser.add_argument("--solvated", action="store_true")
     parser.add_argument("--stop-file", help="stop submitting new entries when this file exists")
     parser.add_argument("--cif-dir", help="prepare entries without a PDB-format file from ID.cif.gz here (downloaded when absent)")
+    parser.add_argument("--two-step-fix", metavar="OPTIONS", help="instead of `prepare --fix`: `glysysbuilder fix` with these "
+                        "options (e.g. '--missing-residues all'; '' for its defaults), then `prepare` on the repaired file")
     args = parser.parse_args()
     entries = json.loads(Path(args.entries).read_text())
     ids = entries["order"] if args.set == "order" else entries["lectin_reference_entries"]
@@ -304,7 +361,7 @@ def main():
     saccharides = set(json.loads(Path(args.saccharides).read_text()))
     shared = {"pdb_dir": args.pdb_dir, "glysys": str(Path(args.glysys).resolve()), "ccd_cache": str(Path(args.ccd_cache).resolve()),
               "saccharides": saccharides, "timeout": args.timeout, "solvated": args.solvated, "tmp": args.tmp,
-              "cif_dir": args.cif_dir}
+              "cif_dir": args.cif_dir, "fix_args": None if args.two_step_fix is None else args.two_step_fix.split()}
     print(f"{len(ids)} entries in the set, {len(done)} done, {len(todo)} to run with {args.workers} workers", flush=True)
     counts = {}
     with ProcessPoolExecutor(max_workers=args.workers) as pool, results.open("a") as sink:
