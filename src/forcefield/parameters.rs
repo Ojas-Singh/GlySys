@@ -515,6 +515,16 @@ impl ParameterSet {
                     if let Some((types, values)) = parse_typed_values(line, 4)
                         && values.len() >= 3
                     {
+                        // A later file's improper replaces an earlier one of
+                        // the same types, as in tleap (parm10.dat loaded after
+                        // parm19.dat for nucleic acids repeats every improper).
+                        let pattern = [
+                            types[0].clone(),
+                            types[1].clone(),
+                            types[2].clone(),
+                            types[3].clone(),
+                        ];
+                        self.impropers.retain(|(existing, _)| existing != &pattern);
                         self.impropers.push((
                             [
                                 types[0].clone(),
@@ -744,6 +754,9 @@ mod tests {
         assert_eq!(glycam.nonbonded("SH").unwrap(), (1.9825, 0.2824));
         let nucleic = ParameterSet::load_stack(stack(true, false)).unwrap();
         assert_eq!(nucleic.nonbonded("SH").unwrap(), (2.0, 0.25));
+        // parm10.dat after parm19.dat: one improper per pattern, not two
+        assert_eq!(nucleic.improper(["CX", "N", "C", "O"]).unwrap().len(), 1);
+        assert_eq!(nucleic.improper(["CB", "NB", "CB", "CA"]).unwrap().len(), 1);
         // OPC: the extra point and the Li/Merz HFE sodium for OPC.
         assert_eq!(parameters.bond("OW", "EP").unwrap().length, 0.15939833);
         assert_eq!(parameters.nonbonded("Na+").unwrap(), (1.467, 0.02960343));
