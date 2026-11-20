@@ -3447,6 +3447,85 @@ mod tests {
     }
 
     #[test]
+    fn sessions_and_replica_batches_refuse_systems_prepared_for_export() {
+        // ff19SB + OPC (CMAP terms, extra points) is written for OpenMM, Amber
+        // and GROMACS; the engine refuses it before any device is touched.
+        pollster::block_on(async {
+            let export = glysys::SystemBuilder::new(glysys::BuildOptions {
+                add_water: true,
+                add_ions: false,
+                padding_angstrom: 6.0,
+                protein_force_field: glysys::ProteinForceField::Ff19sb,
+                water_model: glysys::WaterModel::Opc,
+                ..Default::default()
+            })
+            .unwrap()
+            .prepare_pdb_str(include_str!("../../../tests/fixtures/dipeptide.pdb"))
+            .unwrap();
+            let protocol = SimulationProtocol {
+                solvent: SolventModel::Explicit,
+                constraints: glysys_dynamics::ConstraintModel::Settle,
+                thermostat: glysys_dynamics::Thermostat::Langevin,
+                timestep_fs: 2.0,
+                equilibration_steps: 0,
+                production_steps: 4,
+                minimization_iterations: 5,
+                save_every: 2,
+                cutoff_angstrom: Some(4.0),
+                seed: 5,
+                ..Default::default()
+            };
+            let cpu = ExecutionOptions {
+                backend: BackendPreference::Cpu,
+                ..Default::default()
+            };
+            assert!(export.export_only_reason().is_some());
+            let refused = |error: SessionError| {
+                assert_eq!(error.kind, SessionErrorKind::InvalidInput, "{error:?}");
+                assert!(error.message.contains("export"), "{}", error.message);
+            };
+            refused(
+                SimulationSession::new(export.clone(), protocol.clone(), cpu.clone())
+                    .await
+                    .err()
+                    .unwrap(),
+            );
+            // Batches are GPU-only; the refusal comes before any device.
+            let gpu = ExecutionOptions {
+                backend: BackendPreference::Gpu,
+                ..Default::default()
+            };
+            refused(
+                ReplicaBatchSession::new(export.clone(), vec![protocol.clone()], gpu.clone(), None)
+                    .await
+                    .err()
+                    .unwrap(),
+            );
+            // The checkpoint of a box the engine runs (ff14SB, TIP3P), handed
+            // over with the export-only system.
+            let runnable = glysys::SystemBuilder::new(glysys::BuildOptions {
+                add_water: true,
+                add_ions: false,
+                padding_angstrom: 6.0,
+                ..Default::default()
+            })
+            .unwrap()
+            .prepare_pdb_str(include_str!("../../../tests/fixtures/dipeptide.pdb"))
+            .unwrap();
+            let session = SimulationSession::new(runnable, protocol, cpu.clone())
+                .await
+                .unwrap();
+            let checkpoint = session.checkpoint().unwrap();
+            refused(
+                ReplicaBatchSession::from_checkpoints(export, vec![checkpoint], gpu, None)
+                    .await
+                    .err()
+                    .unwrap(),
+            );
+        });
+    }
+
+    #[test]
     fn cpu_runtime_session_matches_direct_reference_session() {
         pollster::block_on(async {
             let system = glysys::SystemBuilder::new(glysys::BuildOptions {

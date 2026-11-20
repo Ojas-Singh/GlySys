@@ -124,6 +124,9 @@ impl ReplicaBatchSession {
         options: ExecutionOptions,
         shared_context: Option<GpuContext>,
     ) -> Result<Self, SessionError> {
+        if let Some(reason) = system.export_only_reason() {
+            return Err(invalid(reason));
+        }
         let first = checkpoints
             .first()
             .ok_or_else(|| invalid("a batch needs at least one replica"))?
