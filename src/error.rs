@@ -85,6 +85,10 @@ pub enum BuildWarning {
     /// in nature, an L-sugar where the name means a D-sugar (or the reverse).
     /// Nothing is corrected.
     UnusualGlycanChemistry(String),
+    /// A glycosidic bond longer than the bonding window and with no record,
+    /// taken as a bond because the anomeric oxygen the residue would
+    /// otherwise be given lies on the partner atom (within 0.8 A).
+    StretchedGlycosidicBond(String),
 }
 
 pub type Result<T> = std::result::Result<T, BuildError>;

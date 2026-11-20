@@ -1650,30 +1650,118 @@ fn resolve_carbohydrates(
     // alpha: rebuild those residues from the corrected templates before they
     // are read.
     crate::carbohydrate::rebuild_glycam_web_residues(residues, &cross, library, warnings);
-    let mut outside: HashMap<usize, Vec<Vec<Contact>>> = HashMap::new();
-    for &pair in &cross {
-        let ((ra, aa), (rb, ab)) = pair;
-        for (own, own_atom, other, other_atom) in [(ra, aa, rb, ab), (rb, ab, ra, aa)] {
-            let atom = &residues[other].atoms[other_atom];
-            let position = atom.position;
-            let declared = declared_pairs.contains(&pair);
-            let slots = outside
-                .entry(own)
-                .or_insert_with(|| vec![Vec::new(); residues[own].atoms.len()]);
-            if let Some(known) = slots[own_atom]
-                .iter_mut()
-                .find(|known| known.position.distance2(position) <= 1.0e-8)
-            {
-                known.declared |= declared;
-            } else {
-                slots[own_atom].push(Contact {
-                    position,
-                    element: atomic_number(&atom.element),
-                    declared,
-                    partner: partner_kind(&residues[other].reference.name, &atom.name),
-                });
+    let contacts = |cross: &BTreeSet<((usize, usize), (usize, usize))>,
+                    declared_pairs: &BTreeSet<((usize, usize), (usize, usize))>,
+                    residues: &[PdbResidue]| {
+        let mut outside: HashMap<usize, Vec<Vec<Contact>>> = HashMap::new();
+        for &pair in cross {
+            let ((ra, aa), (rb, ab)) = pair;
+            for (own, own_atom, other, other_atom) in [(ra, aa, rb, ab), (rb, ab, ra, aa)] {
+                let atom = &residues[other].atoms[other_atom];
+                let position = atom.position;
+                let declared = declared_pairs.contains(&pair);
+                let slots = outside
+                    .entry(own)
+                    .or_insert_with(|| vec![Vec::new(); residues[own].atoms.len()]);
+                if let Some(known) = slots[own_atom]
+                    .iter_mut()
+                    .find(|known| known.position.distance2(position) <= 1.0e-8)
+                {
+                    known.declared |= declared;
+                } else {
+                    slots[own_atom].push(Contact {
+                        position,
+                        element: atomic_number(&atom.element),
+                        declared,
+                        partner: partner_kind(&residues[other].reference.name, &atom.name),
+                    });
+                }
             }
         }
+        outside
+    };
+    let mut outside = contacts(&cross, &declared_pairs, residues);
+    // A glycosidic bond stretched beyond the bonding window (6X3K: Neu5Ac
+    // C2 1.68 A from Gal O3, no record): nothing is bonded to the anomeric
+    // carbon, and the anomeric oxygen the reading would give it lies on an
+    // oxygen or nitrogen of another residue.  That atom is the glycosidic
+    // atom (it was built on top of it before, and the overlap refused): the
+    // pair is taken as a bond, as a record would give it.
+    let mut stretched = Vec::new();
+    for (residue_index, residue) in residues.iter().enumerate() {
+        if !candidate(residue) || incomplete.contains_key(&residue_key(residue)) {
+            continue;
+        }
+        let empty = vec![Vec::new(); residue.atoms.len()];
+        let bonded = outside.get(&residue_index).unwrap_or(&empty);
+        let Ok(identified) = library.identify(residue, bonded) else {
+            continue;
+        };
+        if !identified.rebuilt_anomeric_oxygen {
+            continue;
+        }
+        let Some(&(_, oxygen)) = identified
+            .fragments
+            .iter()
+            .flat_map(|fragment| fragment.built.iter())
+            .next()
+        else {
+            continue;
+        };
+        let (cx, cy, cz) = cell(oxygen);
+        let mut nearest: Option<(f64, (usize, usize))> = None;
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    for &(other_residue, other_atom) in
+                        grid.get(&(cx + dx, cy + dy, cz + dz)).into_iter().flatten()
+                    {
+                        let atom = &residues[other_residue].atoms[other_atom];
+                        let d2 = atom.position.distance2(oxygen);
+                        if other_residue != residue_index
+                            && matches!(atomic_number(&atom.element), 7 | 8)
+                            && d2 < COINCIDENT * COINCIDENT
+                            && nearest.is_none_or(|(best, _)| d2 < best)
+                        {
+                            nearest = Some((d2, (other_residue, other_atom)));
+                        }
+                    }
+                }
+            }
+        }
+        // A partner atom already bonded to another residue is not free to
+        // take the bond.
+        let taken = |atom: (usize, usize)| cross.iter().any(|&(a, b)| a == atom || b == atom);
+        if let Some((_, partner)) = nearest
+            && !taken(partner)
+        {
+            let anomeric = (residue_index, identified.anomeric);
+            let pair = if anomeric < partner {
+                (anomeric, partner)
+            } else {
+                (partner, anomeric)
+            };
+            stretched.push(pair);
+        }
+    }
+    if !stretched.is_empty() {
+        for pair in stretched {
+            let ((ra, aa), (rb, ab)) = pair;
+            warnings.push(BuildWarning::StretchedGlycosidicBond(format!(
+                "{} {} - {} {}: {:.2} A, bonded (no record; the anomeric oxygen would lie on this atom)",
+                residues[ra].reference,
+                residues[ra].atoms[aa].name,
+                residues[rb].reference,
+                residues[rb].atoms[ab].name,
+                residues[ra].atoms[aa]
+                    .position
+                    .distance2(residues[rb].atoms[ab].position)
+                    .sqrt()
+            )));
+            cross.insert(pair);
+            declared_pairs.insert(pair);
+        }
+        outside = contacts(&cross, &declared_pairs, residues);
     }
 
     // Identify, then rebuild the residue list.

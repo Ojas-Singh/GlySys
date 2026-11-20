@@ -850,3 +850,20 @@ fn an_overlapping_side_chain_atom_is_rebuilt() {
         .to_string();
     assert!(error.contains("overlap"), "{error}");
 }
+
+/// A glycosidic bond stretched beyond the bonding window, with no record
+/// (9RNZ: sucrose deposited as GLC and FRU, GLC C1 1.83 A from FRU O2).  The
+/// O1 the glucose would be given lies on FRU O2, which the overlap check
+/// refused; the pair is the glycosidic bond, read as Glc-alpha-1,2-Fru-beta.
+#[test]
+fn a_stretched_glycosidic_bond_is_read_as_a_bond() {
+    let prepared = builder(ComponentLibrary::new(), false)
+        .prepare_pdb_str(include_str!("fixtures/prepare/9rnz_stretched_sucrose.pdb"))
+        .unwrap();
+    assert_eq!(glycam_readings(&prepared), ["0GA", "2CU"]);
+    assert_eq!(prepared.atom_count(), 45);
+    assert!(prepared.report().solute_charge.abs() < 1.0e-6);
+    assert!(has_bond_between(&prepared, "A/0GA505/C1", "A/2CU506/O2"));
+    assert!(prepared.report().warnings.iter().any(|w| matches!(w,
+        BuildWarning::StretchedGlycosidicBond(m) if m.contains("1.83 A"))));
+}
