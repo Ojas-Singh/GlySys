@@ -522,9 +522,13 @@ impl SystemBuilder {
         let terminal = protein_terminal_flags(&kept);
         let nucleic = nucleic_terminal_flags(&kept);
         // The leaprc files a tleap user sources for these residues.
-        let glycam_layer = kept.iter().any(|residue| {
+        let glycam_layer = kept.iter().enumerate().any(|(index, residue)| {
             let name = residue.reference.name.as_str();
-            self.templates.glycan(name).is_some() || matches!(name, "NLN" | "OLS" | "OLT" | "OLP")
+            let (n_terminal, c_terminal) = terminal.get(&index).copied().unwrap_or_default();
+            self.templates.glycan(name).is_some()
+                || matches!(name, "NLN" | "OLS" | "OLT" | "OLP")
+                || (PROTEIN_RESIDUES.contains(&name)
+                    && self.templates.needs_glycam(name, n_terminal, c_terminal))
         });
         let parameters = self.parameters_for(
             kept.iter()

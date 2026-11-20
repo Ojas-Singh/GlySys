@@ -43,9 +43,10 @@ pub(crate) struct TemplateSet {
     glycam_web: std::collections::HashSet<String>,
     ions: HashMap<String, Template>,
     nucleic: HashMap<String, Template>,
-    /// Central residues of the protein library that GLYCAM's amino-acid
-    /// library replaces (HYP), for a system that loads no GLYCAM residue.
-    protein_only: HashMap<String, Template>,
+    /// The protein libraries alone (central, N- and C-terminal), without
+    /// GLYCAM's amino-acid libraries, for a system that loads no GLYCAM
+    /// residue: GLYCAM's HYP, NHYP and CHYP differ from the protein ones.
+    protein_only: [HashMap<String, Template>; 3],
     /// The equilibrated box of the water model and its edge lengths in Å.
     water_box: Template,
     water_cell: [f64; 3],
@@ -62,18 +63,13 @@ impl TemplateSet {
             ProteinForceField::Ff14sb => amber_data::AMINO,
             ProteinForceField::Ff19sb => amber_data::AMINO19,
         })?;
-        let glycam_amino = parse_off(amber_data::GLYCAM_AMINO)?;
         // leaprc.GLYCAM_06j-1 is sourced after the protein leaprc, so its
-        // amino-acid library replaces the protein library's HYP.
-        let protein_only = central
-            .iter()
-            .filter(|(name, _)| glycam_amino.contains_key(*name))
-            .map(|(name, template)| (name.clone(), template.clone()))
-            .collect();
-        central.extend(glycam_amino);
+        // amino-acid libraries replace the protein libraries' HYP and CHYP.
         let mut n_terminal = parse_off(amber_data::AMINO_N)?;
-        n_terminal.extend(parse_off(amber_data::GLYCAM_AMINO_N)?);
         let mut c_terminal = parse_off(amber_data::AMINO_C)?;
+        let protein_only = [central.clone(), n_terminal.clone(), c_terminal.clone()];
+        central.extend(parse_off(amber_data::GLYCAM_AMINO)?);
+        n_terminal.extend(parse_off(amber_data::GLYCAM_AMINO_N)?);
         c_terminal.extend(parse_off(amber_data::GLYCAM_AMINO_C)?);
         let mut glycans = parse_prep(amber_data::GLYCAM_PREP)?;
         let gag_names = parse_prep(amber_data::GLYCAM_GAG_PREP)?;
@@ -132,8 +128,8 @@ impl TemplateSet {
         })
     }
 
-    /// The residue as `protein` gives it, for a system that loads GLYCAM's
-    /// residue libraries (`glycam`) or not: only HYP differs.
+    /// The residue for a system that loads GLYCAM's residue libraries
+    /// (`glycam`, as `protein` gives it) or only the protein libraries.
     pub(crate) fn protein_in_stack(
         &self,
         name: &str,
@@ -141,14 +137,19 @@ impl TemplateSet {
         c_terminal: bool,
         glycam: bool,
     ) -> Option<&Template> {
-        if !glycam
-            && !n_terminal
-            && !c_terminal
-            && let Some(template) = self.protein_only.get(name)
-        {
-            return Some(template);
+        if glycam {
+            return self.protein(name, n_terminal, c_terminal);
         }
-        self.protein(name, n_terminal, c_terminal)
+        let [central, n, c] = &self.protein_only;
+        lookup_protein([central, n, c], name, n_terminal, c_terminal)
+    }
+
+    /// Whether only GLYCAM's amino-acid libraries have this residue (an
+    /// N-terminal HYP: tleap maps it to NHYP, which only GLYCAM defines).
+    pub(crate) fn needs_glycam(&self, name: &str, n_terminal: bool, c_terminal: bool) -> bool {
+        self.protein_in_stack(name, n_terminal, c_terminal, false)
+            .is_none()
+            && self.protein(name, n_terminal, c_terminal).is_some()
     }
 
     pub(crate) fn protein(
@@ -157,21 +158,12 @@ impl TemplateSet {
         n_terminal: bool,
         c_terminal: bool,
     ) -> Option<&Template> {
-        let mapped = match name {
-            "HIS" => "HIE",
-            other => other,
-        };
-        if n_terminal {
-            self.n_terminal
-                .get(mapped)
-                .or_else(|| self.n_terminal.get(&format!("N{mapped}")))
-        } else if c_terminal {
-            self.c_terminal
-                .get(mapped)
-                .or_else(|| self.c_terminal.get(&format!("C{mapped}")))
-        } else {
-            self.central.get(mapped)
-        }
+        lookup_protein(
+            [&self.central, &self.n_terminal, &self.c_terminal],
+            name,
+            n_terminal,
+            c_terminal,
+        )
     }
 
     pub(crate) fn glycan(&self, name: &str) -> Option<&Template> {
@@ -229,6 +221,29 @@ impl TemplateSet {
     /// and its edge lengths in Å.
     pub(crate) fn water_box(&self) -> (&Template, [f64; 3]) {
         (&self.water_box, self.water_cell)
+    }
+}
+
+fn lookup_protein<'a>(
+    [central, n_terminal_set, c_terminal_set]: [&'a HashMap<String, Template>; 3],
+    name: &str,
+    n_terminal: bool,
+    c_terminal: bool,
+) -> Option<&'a Template> {
+    let mapped = match name {
+        "HIS" => "HIE",
+        other => other,
+    };
+    if n_terminal {
+        n_terminal_set
+            .get(mapped)
+            .or_else(|| n_terminal_set.get(&format!("N{mapped}")))
+    } else if c_terminal {
+        c_terminal_set
+            .get(mapped)
+            .or_else(|| c_terminal_set.get(&format!("C{mapped}")))
+    } else {
+        central.get(mapped)
     }
 }
 
@@ -681,6 +696,21 @@ mod tests {
                 .clone()
         };
         assert_eq!((hyp(false).as_str(), hyp(true).as_str()), ("XC", "CX"));
+        // C-terminal HYP: aminoct12's without GLYCAM, GLYCAM's with it;
+        // N-terminal HYP only GLYCAM has
+        let chyp = |glycam| {
+            templates
+                .protein_in_stack("HYP", false, true, glycam)
+                .unwrap()
+                .atom("CD")
+                .unwrap()
+                .1
+                .charge
+        };
+        assert_ne!(chyp(false), chyp(true));
+        assert!(templates.needs_glycam("HYP", true, false));
+        assert!(!templates.needs_glycam("HYP", false, true));
+        assert!(!templates.needs_glycam("ALA", true, false));
         let (water, cell) = templates.water_box();
         assert_eq!(water.atoms.len(), 4 * 216);
         assert_eq!(cell, [18.864844, 18.478108, 19.006241]);
