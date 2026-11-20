@@ -9,14 +9,18 @@ table, and GlySys prepares it from the raw file:
 
     glysysbuilder prepare ID.pdb --fix --no-water -o OUT --ccd-cache CCD --offline
 
-(`--solvated` drops `--no-water` to time the whole path.) One JSON line per
+(`--solvated` drops `--no-water` to time the whole path.) With `--cif-dir`,
+an entry without a PDB-format file is prepared from its PDBx/mmCIF file
+(`ID.cif.gz` in that directory, downloaded when absent) with the same
+command, and its row says `"format": "mmcif"`; without it such entries are
+recorded as `mmcif_only` and not run. One JSON line per
 entry is appended to the results file; finished entries are skipped, so the
 run can be stopped and resumed. The prepared bundle is deleted after its
 manifest has been read.
 
     pdbwide_run.py --entries entries.json --results run.jsonl --glysys BIN \
         --ccd-cache ccd/cache --saccharides ccd/saccharides.json --pdb-dir pdb \
-        [--workers 6] [--limit N] [--set order|lectins] [--timeout 1800] [--solvated]
+        [--workers 6] [--limit N] [--set order|lectins] [--timeout 1800] [--solvated] [--cif-dir cif]
 """
 import argparse
 import gzip
@@ -63,6 +67,71 @@ def download(pdb_id, pdb_dir):
         except Exception:
             time.sleep(5 * (attempt + 1))
     raise RuntimeError(f"download of {pdb_id} failed")
+
+
+def download_cif(pdb_id, cif_dir):
+    """Path of the gzipped PDBx/mmCIF file (every entry has one)."""
+    path = Path(cif_dir) / f"{pdb_id}.cif.gz"
+    if path.exists():
+        return path
+    for attempt in range(4):
+        try:
+            with urllib.request.urlopen(f"https://files.rcsb.org/download/{pdb_id}.cif.gz", timeout=300) as response:
+                data = response.read()
+            tmp = path.with_suffix(".part")
+            tmp.write_bytes(data)
+            tmp.rename(path)
+            return path
+        except Exception:
+            time.sleep(5 * (attempt + 1))
+    raise RuntimeError(f"download of {pdb_id}.cif failed")
+
+
+CIF_TOKEN = re.compile(r"'[^']*'(?=\s|$)|\"[^\"]*\"(?=\s|$)|\S+")
+
+
+def input_census_cif(text, saccharides):
+    """input_census for a PDBx/mmCIF file: the `_atom_site` loop of the first model (author identifiers)."""
+    lines = text.splitlines()
+    columns, start = [], None
+    for index, line in enumerate(lines):
+        if line.startswith("_atom_site."):
+            columns.append(line.split()[0][len("_atom_site."):])
+            start = index + 1
+        elif columns:
+            break
+    col = {name: i for i, name in enumerate(columns)}
+    get = lambda fields, *names: next((fields[col[n]] for n in names if n in col), "?")
+    residues, sugars, atoms, hetero, model = set(), {}, 0, set(), None
+    for line in lines[start or len(lines):]:
+        if not line.startswith(("ATOM", "HETATM")):
+            if line.startswith(("#", "_", "loop_")):
+                break
+            continue
+        fields = [t.strip("'\"") if t[:1] in "'\"" else t for t in CIF_TOKEN.findall(line)]
+        if len(fields) != len(columns):
+            continue
+        number = get(fields, "pdbx_PDB_model_num")
+        model = model or number
+        if number != model:
+            break
+        if get(fields, "label_alt_id") not in (".", "?", "A", "1"):
+            continue
+        atoms += 1
+        insertion = get(fields, "pdbx_PDB_ins_code")
+        key = (get(fields, "auth_asym_id", "label_asym_id"), get(fields, "auth_seq_id", "label_seq_id"),
+               "" if insertion in (".", "?") else insertion)
+        name = get(fields, "auth_comp_id", "label_comp_id")
+        residues.add(key)
+        if name in saccharides:
+            sugars[key] = name
+        elif fields[0] == "HETATM" and name not in ("HOH", "DOD"):
+            hetero.add((key, name))
+    hetero_names = {}
+    for _, name in hetero:
+        hetero_names[name] = hetero_names.get(name, 0) + 1
+    return {"atoms_model1": atoms, "residues_model1": len(residues), "saccharide_residues": len(sugars),
+            "saccharide_names": sorted(set(sugars.values())), "other_hetero_residues": hetero_names}
 
 
 def input_census(text, saccharides):
@@ -136,14 +205,23 @@ def run_entry(job):
     except Exception as error:
         row.update(status="download_failed", error=str(error))
         return row
+    suffix = "pdb"
     if path is None:
-        row.update(status="mmcif_only")
-        return row
+        if not args.get("cif_dir"):
+            row.update(status="mmcif_only")
+            return row
+        try:
+            path = download_cif(pdb_id, args["cif_dir"])
+        except Exception as error:
+            row.update(status="download_failed", error=str(error))
+            return row
+        suffix = "cif"
+    row["format"] = "pdb" if suffix == "pdb" else "mmcif"
     text = gzip.decompress(path.read_bytes()).decode("utf-8", errors="replace")
-    row["input"] = input_census(text, args["saccharides"])
+    row["input"] = (input_census if suffix == "pdb" else input_census_cif)(text, args["saccharides"])
     work = Path(tempfile.mkdtemp(prefix=f"pb-{pdb_id}-", dir=args["tmp"]))
     try:
-        source = work / f"{pdb_id}.pdb"
+        source = work / f"{pdb_id}.{suffix}"
         source.write_text(text)
         out = work / "out"
         command = [args["glysys"], "prepare", str(source), "--fix", "-o", str(out),
@@ -152,7 +230,7 @@ def run_entry(job):
             command.append("--no-water")
         timing = work / "time.txt"
         full = ["/usr/bin/time", "-f", "%e %U %S %M", "-o", str(timing)] + command
-        row["command"] = " ".join(command[:2] + [f"{pdb_id}.pdb"] + command[3:4] + ["-o", "OUT"] + command[6:])
+        row["command"] = " ".join(command[:2] + [f"{pdb_id}.{suffix}"] + command[3:4] + ["-o", "OUT"] + command[6:])
         t0 = time.time()
         process = subprocess.Popen(full, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                                    start_new_session=True)
@@ -206,6 +284,7 @@ def main():
     parser.add_argument("--timeout", type=float, default=1800)
     parser.add_argument("--solvated", action="store_true")
     parser.add_argument("--stop-file", help="stop submitting new entries when this file exists")
+    parser.add_argument("--cif-dir", help="prepare entries without a PDB-format file from ID.cif.gz here (downloaded when absent)")
     args = parser.parse_args()
     entries = json.loads(Path(args.entries).read_text())
     ids = entries["order"] if args.set == "order" else entries["lectin_reference_entries"]
@@ -219,10 +298,13 @@ def main():
                 done.add(json.loads(line)["id"])
     todo = [pdb_id for pdb_id in ids if pdb_id not in done]
     Path(args.pdb_dir).mkdir(parents=True, exist_ok=True)
+    if args.cif_dir:
+        Path(args.cif_dir).mkdir(parents=True, exist_ok=True)
     Path(args.tmp).mkdir(parents=True, exist_ok=True)
     saccharides = set(json.loads(Path(args.saccharides).read_text()))
     shared = {"pdb_dir": args.pdb_dir, "glysys": str(Path(args.glysys).resolve()), "ccd_cache": str(Path(args.ccd_cache).resolve()),
-              "saccharides": saccharides, "timeout": args.timeout, "solvated": args.solvated, "tmp": args.tmp}
+              "saccharides": saccharides, "timeout": args.timeout, "solvated": args.solvated, "tmp": args.tmp,
+              "cif_dir": args.cif_dir}
     print(f"{len(ids)} entries in the set, {len(done)} done, {len(todo)} to run with {args.workers} workers", flush=True)
     counts = {}
     with ProcessPoolExecutor(max_workers=args.workers) as pool, results.open("a") as sink:
