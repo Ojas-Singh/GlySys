@@ -66,3 +66,33 @@ OPENFF/bin/python sage_check.py openff --sample R/sage/sample.json --ccd-cache R
 python3 sage_check.py antechamber --sample R/sage/sample.json --ccd-cache R/ccd/cache --amberhome AMBER --out R/sage
 AMBER/bin/python sage_check.py compare --sample R/sage/sample.json --out R/sage
 ```
+
+## Final run on the merged tree (mmCIF input, both missing-residue modes, force-field x water parity, entry to MD)
+
+```console
+# 1. PDB-wide, entries without a PDB-format file from their mmCIF file
+python3 pdbwide_run.py --entries R/pdbwide/entries.json --results F/dry.jsonl --glysys BIN --ccd-cache R/ccd/cache \
+    --saccharides R/ccd/saccharides.json --pdb-dir R/pdbwide/pdb --cif-dir F/cif --set lectins   # then --set order --limit 5137
+python3 pdbwide_run.py ... --results F/twostep_all.jsonl --set order --limit 1000 --two-step-fix="--missing-residues all"
+python3 pdbwide_final.py --entries R/pdbwide/entries.json --saccharides R/ccd/saccharides.json --pdb-dir R/pdbwide/pdb \
+    --census CENSUS.csv --final F/dry.jsonl --solvated F/solvated.jsonl --run OLD=old.jsonl ... --out F/summary
+AMBER/bin/python carb_check.py --dry F/dry.jsonl ... --cif-dir F/cif --set order --out F/carb/order
+
+# 3. tleap parity per protein force field and water model
+AMBER/bin/python ffparity.py build --spec spec.json --out runs --combo ff19sb-opc --glysys BIN --glysys-data ../../data/amber \
+    --amberhome AMBER --ccd-cache R/ccd/cache
+AMBER/bin/python ffparity.py compare --spec spec.json --out runs --combo ff19sb-opc
+AMBER/bin/python ffreport.py runs ff19sb-opc ff19sb-opc3 ff14sb-opc ff14sb-tip3p ff14sb-spce ff19sb-tip4pew > report.md
+
+# 5. fixer with an option set: --glysys-args "--missing-residues all", or one tool only: --tools glysys
+
+# 7. one entry per kind of system, from the raw entry to dynamics
+python3 entry_to_simulation.py select --entries R/pdbwide/entries.json --dry F/dry.jsonl --census CENSUS.csv \
+    --ccd-cache R/ccd/cache --max-dry-atoms 4000 --out selection.json
+python3 entry_to_simulation.py prepare --selection selection.json --out runs --glysys BIN --ccd-cache R/ccd/cache \
+    --pdb-dir R/pdbwide/pdb --cif-dir F/cif
+python3 entry_to_simulation.py md --selection selection.json --out runs --glysys-md GLYSYS_MD --mdp MIN NVT NPT PROD --threads 8
+AMBER/bin/python entry_to_simulation.py openmm --selection selection.json --out runs --ps 1
+python3 entry_to_simulation.py grompp --selection selection.json --out runs --gmx GMX
+python3 entry_to_simulation.py summarize --selection selection.json --out runs
+```
