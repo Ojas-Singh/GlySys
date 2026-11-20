@@ -57,7 +57,10 @@ pub(crate) fn validate_factor(factor: f64) -> Result<()> {
 pub(crate) fn water_atoms(system: &System) -> Vec<bool> {
     let mut water = vec![false; system.atoms.len()];
     for residue in &system.residues {
-        if residue.atom_count == 3 && WATER_RESIDUES.contains(&residue.name.as_str()) {
+        // three-site water, or four-site with its massless extra point last
+        let sites = residue.atom_count == 3
+            || (residue.atom_count == 4 && system.atoms[residue.first_atom + 3].element == 0);
+        if sites && WATER_RESIDUES.contains(&residue.name.as_str()) {
             for flag in &mut water[residue.first_atom..residue.first_atom + residue.atom_count] {
                 *flag = true;
             }
@@ -145,7 +148,8 @@ pub(crate) fn repartitioned_masses(
         .atoms
         .iter()
         .zip(&masses)
-        .filter(|(atom, _)| atom.element != 1)
+        // extra points (element 0) carry no mass
+        .filter(|(atom, _)| atom.element != 1 && atom.element != 0)
         .map(|(_, mass)| *mass)
         .fold(f64::INFINITY, f64::min);
     Ok((
@@ -238,6 +242,9 @@ mod tests {
             chloride_count: 0,
             calcium_count: 0,
             magnesium_count: 0,
+            cmaps: Vec::new(),
+            cmap_grids: Vec::new(),
+            virtual_sites: Vec::new(),
         }
     }
 

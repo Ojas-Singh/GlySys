@@ -398,6 +398,9 @@ mod tests {
             chloride_count: 0,
             calcium_count: 0,
             magnesium_count: 0,
+            cmaps: Vec::new(),
+            cmap_grids: Vec::new(),
+            virtual_sites: Vec::new(),
         };
 
         let pdb = write_pdb_system(&system);

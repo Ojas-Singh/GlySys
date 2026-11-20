@@ -58,7 +58,7 @@ pub mod amber {
     }
 
     pub fn to_inpcrd(system: &ParameterizedSystem) -> String {
-        crate::writers::amber::write_inpcrd(&system.system)
+        crate::writers::amber::write_inpcrd(&system.system, &system.amber_title())
     }
 
     pub fn write(
@@ -81,7 +81,7 @@ pub mod gromacs {
     use crate::{ParameterizedSystem, Result};
 
     pub fn to_topology(system: &ParameterizedSystem) -> String {
-        crate::writers::gromacs::write_topology(&system.system)
+        crate::writers::gromacs::write_topology(&system.system, &system.gromacs_title())
     }
 
     pub fn to_gro(system: &ParameterizedSystem) -> String {

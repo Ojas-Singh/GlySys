@@ -29,3 +29,25 @@ pub(crate) const TIP3P: &str = include_str!("../data/amber/parm/frcmod.tip3p");
 pub(crate) const IONS_JC: &str = include_str!("../data/amber/parm/frcmod.ionsjc_tip3p");
 pub(crate) const IONS_LM: &str = include_str!("../data/amber/parm/frcmod.ions234lm_126_tip3p");
 pub(crate) const DNA_OL15_FRCMOD: &str = include_str!("../data/amber/parm/frcmod.DNA.OL15");
+
+// ff19SB and the water models other than TIP3P, from AmberTools 24.8
+// (`leaprc.protein.ff19SB`, `leaprc.water.{opc,opc3,spce,tip4pew}`); see
+// data/amber/PROVENANCE.md.
+pub(crate) const AMINO19: &str = include_str!("../data/amber/lib/amino19.lib");
+pub(crate) const PARM19: &str = include_str!("../data/amber/parm/parm19.dat");
+pub(crate) const FF19SB: &str = include_str!("../data/amber/parm/frcmod.ff19SB");
+pub(crate) const OPC_BOX: &str = include_str!("../data/amber/lib/opcbox.off");
+pub(crate) const OPC3_BOX: &str = include_str!("../data/amber/lib/opc3box.off");
+pub(crate) const SPCE_BOX: &str = include_str!("../data/amber/lib/spcebox.off");
+pub(crate) const TIP4PEW_BOX: &str = include_str!("../data/amber/lib/tip4pewbox.off");
+pub(crate) const OPC: &str = include_str!("../data/amber/parm/frcmod.opc");
+pub(crate) const OPC3: &str = include_str!("../data/amber/parm/frcmod.opc3");
+pub(crate) const SPCE: &str = include_str!("../data/amber/parm/frcmod.spce");
+pub(crate) const TIP4PEW: &str = include_str!("../data/amber/parm/frcmod.tip4pew");
+pub(crate) const IONS_LM_OPC: &str = include_str!("../data/amber/parm/frcmod.ionslm_126_opc");
+pub(crate) const IONS_LM_OPC3: &str = include_str!("../data/amber/parm/frcmod.ionslm_126_opc3");
+pub(crate) const IONS_JC_SPCE: &str = include_str!("../data/amber/parm/frcmod.ionsjc_spce");
+pub(crate) const IONS_LM_SPCE: &str = include_str!("../data/amber/parm/frcmod.ions234lm_126_spce");
+pub(crate) const IONS_JC_TIP4PEW: &str = include_str!("../data/amber/parm/frcmod.ionsjc_tip4pew");
+pub(crate) const IONS_LM_TIP4PEW: &str =
+    include_str!("../data/amber/parm/frcmod.ions234lm_126_tip4pew");

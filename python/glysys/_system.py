@@ -20,6 +20,10 @@ _COUNTERIONS = {"na": "sodium", "sodium": "sodium", "ca": "calcium", "calcium": 
 _ENERGY_MODELS = ("auto", "vacuum", "obc2", "rf", "pme")
 
 
+_PROTEIN_FORCE_FIELDS = ("ff14sb", "ff19sb")
+_WATER_MODELS = ("tip3p", "opc", "opc3", "spce", "tip4pew")
+
+
 def prepare(
     source: Any,
     *,
@@ -36,6 +40,8 @@ def prepare(
     ecc: bool = False,
     hmr: Union[None, bool, float] = None,
     hmr_water: bool = False,
+    protein_ff: str = "ff14sb",
+    water_model: str = "tip3p",
     model: int = 1,
     altloc: Optional[str] = None,
     ccd: Any = None,
@@ -44,9 +50,10 @@ def prepare(
 ) -> "System":
     """Parameterize, solvate and ionize a structure (``glysysbuilder prepare``).
 
-    Proteins get Amber ff14SB, carbohydrates GLYCAM06j-1, DNA/RNA OL15/OL3,
-    structural metal ions Li/Merz 12-6 and other small molecules OpenFF Sage
-    2.2.1 with AM1-BCC charges; the solute is put in a TIP3P box with ions.
+    Proteins get Amber ff14SB (or ff19SB), carbohydrates GLYCAM06j-1, DNA/RNA
+    OL15/OL3, structural metal ions Li/Merz 12-6 and other small molecules
+    OpenFF Sage 2.2.1 with AM1-BCC charges; the solute is put in a TIP3P box
+    (or another water model's) with ions.
 
     Args:
         source: a path, PDB text, a file object, a :class:`FixResult` or a PDB
@@ -70,6 +77,14 @@ def prepare(
         hmr_water: repartition the water too (GROMACS' rule); by default water
             is left alone (ParmEd's rule). A :class:`Simulation` can instead
             repartition at run time (``Simulation(..., hmr=...)``).
+        protein_ff: ``"ff14sb"`` or ``"ff19sb"`` (residue-specific CMAP terms;
+            its authors recommend OPC water), as ``prepare --protein-ff``.
+        water_model: ``"tip3p"``, ``"opc"``, ``"opc3"``, ``"spce"`` or
+            ``"tip4pew"``, with the ion parameters AmberTools loads for it, as
+            ``prepare --water``. A system with ff19SB or another water than
+            TIP3P is written for OpenMM, Amber and GROMACS (:meth:`System.write`,
+            :meth:`System.to_openmm`) and its energies are evaluated, but
+            :class:`Simulation` refuses it.
         model: PDB MODEL number.
         altloc: preferred alternate-location identifier.
         ccd: Chemical Component Dictionary mmCIF files, directories or text.
@@ -86,6 +101,12 @@ def prepare(
     """
     if counterion.lower() not in _COUNTERIONS:
         raise InvalidOptionError("counterion must be 'na', 'ca' or 'mg'", kind="invalid_option")
+    if protein_ff.lower() not in _PROTEIN_FORCE_FIELDS:
+        raise InvalidOptionError("protein_ff must be 'ff14sb' or 'ff19sb'", kind="invalid_option")
+    if water_model.lower() not in _WATER_MODELS:
+        raise InvalidOptionError(
+            "water_model must be one of " + ", ".join(repr(m) for m in _WATER_MODELS), kind="invalid_option"
+        )
     options: Dict[str, Any] = {
         "padding_angstrom": float(padding),
         "salt_molar": float(salt),
@@ -100,6 +121,8 @@ def prepare(
         "altloc": _altloc(altloc),
         "repair": bool(fix),
         "protonation": _protonation(protonation),
+        "protein_force_field": protein_ff.lower(),
+        "water_model": water_model.lower(),
     }
     if hmr is not None and hmr is not False:
         options["mass_repartition_factor"] = 3.0 if hmr is True else float(hmr)
@@ -144,8 +167,11 @@ def _glysys_water(system: Any, topology: Any, rigid: bool) -> None:
         atoms = list(residue.atoms())
         oxygens = [a.index for a in atoms if a.element is not None and a.element.symbol == "O"]
         hydrogens = [a.index for a in atoms if a.element is not None and a.element.symbol == "H"]
-        if len(oxygens) == 1 and len(hydrogens) == 2:
+        # TIP3P only: other models carry no angle in GlySys either
+        if len(oxygens) == 1 and len(hydrogens) == 2 and len(atoms) == 3:
             waters.append((oxygens[0], hydrogens[0], hydrogens[1]))
+    if waters and _has_hh_angle_free_model(system, waters):
+        return
     hh_pairs = {frozenset((h1, h2)) for _, h1, h2 in waters}
     for force in system.getForces():
         if isinstance(force, openmm.HarmonicBondForce):
@@ -174,6 +200,22 @@ def _glysys_water(system: Any, topology: Any, rigid: bool) -> None:
                 system.addConstraint(h1, h2, hh_nm)
             else:
                 system.setConstraintParameters(index, h1, h2, hh_nm)
+
+
+def _has_hh_angle_free_model(system: Any, waters: List[Any]) -> bool:
+    """Whether the waters are of a model other than TIP3P (OPC3, SPC/E): their
+    O-H bond is not TIP3P's 0.9572 Å, and GlySys evaluates them as the prmtop has
+    them."""
+    import openmm
+
+    oxygen, h1, _ = waters[0]
+    for force in system.getForces():
+        if isinstance(force, openmm.HarmonicBondForce):
+            for index in range(force.getNumBonds()):
+                a, b, length, _ = force.getBondParameters(index)
+                if {a, b} == {oxygen, h1}:
+                    return abs(length.value_in_unit(openmm.unit.nanometer) - _OH_NM) > 1e-6
+    return False
 
 
 class OpenMMSystem(NamedTuple):
@@ -508,7 +550,8 @@ class System:
             components: return a dictionary of terms (``bonds``, ``angles``,
                 ``proper_torsions``, ``improper_torsions``, ``van_der_waals``,
                 ``electrostatics``, ``generalized_born``, ``surface_area``,
-                ``restraints``, ``dispersion_correction``) plus ``total``.
+                ``restraints``, ``dispersion_correction``; ``cmap`` for an
+                ff19SB system) plus ``total``.
             model: ``"rf"`` periodic reaction field (the default dynamics model
                 of a solvated box), ``"pme"`` smooth particle-mesh Ewald,
                 ``"obc2"`` OBC2 implicit solvent (the default of a dry system),

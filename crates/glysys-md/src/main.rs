@@ -393,9 +393,13 @@ fn load_system(input: &Path) -> Result<ParameterizedSystem> {
     let path = snapshot_path(input);
     let json = fs::read_to_string(&path)
         .with_context(|| format!("reading prepared snapshot {}", path.display()))?;
-    ParameterizedSystem::from_snapshot_json(&json)
+    let system = ParameterizedSystem::from_snapshot_json(&json)
         .map_err(|e| anyhow::anyhow!(e.to_string()))
-        .with_context(|| format!("validating prepared snapshot {}", path.display()))
+        .with_context(|| format!("validating prepared snapshot {}", path.display()))?;
+    if let Some(reason) = system.export_only_reason() {
+        anyhow::bail!("{}: {reason}", path.display());
+    }
+    Ok(system)
 }
 
 fn default_protocol(system: &ParameterizedSystem) -> SimulationProtocol {

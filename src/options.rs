@@ -83,6 +83,68 @@ impl StructureFormat {
     }
 }
 
+/// The Amber protein force field (`leaprc.protein.*`).
+#[derive(
+    Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq, Hash,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum ProteinForceField {
+    /// ff14SB (`parm10.dat`, `frcmod.ff14SB`, `amino12.lib`).
+    #[default]
+    Ff14sb,
+    /// ff19SB (`parm19.dat`, `frcmod.ff19SB` with its residue-specific CMAP
+    /// terms, `amino19.lib`); its authors recommend OPC water.
+    Ff19sb,
+}
+
+impl ProteinForceField {
+    /// The name the force field is published under.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ff14sb => "ff14SB",
+            Self::Ff19sb => "ff19SB",
+        }
+    }
+}
+
+/// The explicit water model (`leaprc.water.*`) and the ion parameters
+/// AmberTools loads with it.
+#[derive(
+    Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq, Hash,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum WaterModel {
+    /// TIP3P (Joung-Cheatham Na+/Cl-, Li/Merz 12-6 for multivalent ions).
+    #[default]
+    Tip3p,
+    /// OPC, four sites: the negative charge sits on a massless extra point.
+    Opc,
+    /// OPC3, three sites.
+    Opc3,
+    /// TIP4P-Ew, four sites.
+    Tip4pew,
+    /// SPC/E, three sites.
+    Spce,
+}
+
+impl WaterModel {
+    /// The name the model is published under.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Tip3p => "TIP3P",
+            Self::Opc => "OPC",
+            Self::Opc3 => "OPC3",
+            Self::Tip4pew => "TIP4P-Ew",
+            Self::Spce => "SPC/E",
+        }
+    }
+
+    /// Four-site models carry a massless extra point (Amber `EP`).
+    pub fn has_extra_point(self) -> bool {
+        matches!(self, Self::Opc | Self::Tip4pew)
+    }
+}
+
 /// Explicit states keyed as `CHAIN:RESID[ICODE]`, for example `A:42=HID`.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct ProtonationOverrides {
@@ -140,10 +202,20 @@ pub struct BuildOptions {
     /// default leave water alone.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub mass_repartition_water: bool,
+    /// The protein force field (ff14SB unless asked otherwise).
+    #[serde(skip_serializing_if = "is_default")]
+    pub protein_force_field: ProteinForceField,
+    /// The explicit water model of the box (TIP3P unless asked otherwise).
+    #[serde(skip_serializing_if = "is_default")]
+    pub water_model: WaterModel,
 }
 
 fn is_one(value: &f64) -> bool {
     *value == 1.0
+}
+
+fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
 }
 
 /// The derived layout, except that the hydrogen mass repartitioning options
@@ -178,6 +250,12 @@ impl std::fmt::Debug for BuildOptions {
         if self.mmcif_identifiers != MmcifIdentifiers::Auth {
             out.field("mmcif_identifiers", &self.mmcif_identifiers);
         }
+        if !is_default(&self.protein_force_field) {
+            out.field("protein_force_field", &self.protein_force_field);
+        }
+        if !is_default(&self.water_model) {
+            out.field("water_model", &self.water_model);
+        }
         out.finish()
     }
 }
@@ -203,6 +281,8 @@ impl Default for BuildOptions {
             repair: false,
             mass_repartition_factor: 1.0,
             mass_repartition_water: false,
+            protein_force_field: ProteinForceField::default(),
+            water_model: WaterModel::default(),
         }
     }
 }
@@ -261,6 +341,12 @@ impl BuildOptions {
             ));
         }
         crate::hmr::validate_factor(self.mass_repartition_factor)?;
+        if self.ecc && self.water_model != WaterModel::Tip3p {
+            return Err(BuildError::InvalidOption(format!(
+                "the electronic continuum correction (prosECCo75) is defined with TIP3P water, not {}",
+                self.water_model.label()
+            )));
+        }
         if self.model == 0 {
             return Err(BuildError::InvalidOption(
                 "PDB model numbers start at 1".into(),

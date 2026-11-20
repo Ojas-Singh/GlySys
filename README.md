@@ -4,11 +4,12 @@ GlySys is a pure-Rust molecular-system and Amber/GLYCAM parameterization
 library. It includes the `glysysbuilder` system-preparation CLI and the
 native `glysys-md` simulation runner.
 It repairs raw PDB entries (a PDBFixer-equivalent `fix` command), adds
-force-field hydrogens, parameterizes proteins with ff14SB, carbohydrates with
-GLYCAM06j-1, DNA/RNA with OL15/OL3, structural metal ions with Li/Merz 12-6
-parameters and other small molecules (ligands, cofactors) with the generic
-OpenFF Sage 2.2.1 force field and AM1-BCC charges, solvates with TIP3P, adds
-ions for a neutral box at 0.15 M NaCl, and writes files for OpenMM and GROMACS.
+force-field hydrogens, parameterizes proteins with ff14SB (or ff19SB),
+carbohydrates with GLYCAM06j-1, DNA/RNA with OL15/OL3, structural metal ions
+with Li/Merz 12-6 parameters and other small molecules (ligands, cofactors)
+with the generic OpenFF Sage 2.2.1 force field and AM1-BCC charges, solvates
+with TIP3P (or OPC, OPC3, SPC/E, TIP4P-Ew), adds ions for a neutral box at
+0.15 M NaCl, and writes files for OpenMM and GROMACS.
 
 The workspace also contains reusable AGPL-3.0-only libraries:
 
@@ -23,8 +24,8 @@ The workspace also contains reusable AGPL-3.0-only libraries:
   boundary. See [`docs/runtime-sessions.md`](docs/runtime-sessions.md).
 
 No AmberTools, acpype, Python, GROMACS, or OpenMM executable is invoked at
-runtime. The exact public-domain AmberTools 23.6 parameter subset is embedded
-in the crate.
+runtime. The exact public-domain AmberTools 23.6 parameter subset (and the
+ff19SB and water-model files of AmberTools 24.8) is embedded in the crate.
 
 ## CLI
 
@@ -41,6 +42,7 @@ glysysbuilder prepare input.pdb -o prepared --protonation A:42=HID
 glysysbuilder prepare input.pdb -o dry --no-water
 glysysbuilder prepare input.pdb -o water-only --no-ions
 glysysbuilder prepare input.pdb -o prepared --hmr       # 3.024 Da hydrogens, for a 4 fs step
+glysysbuilder prepare input.pdb -o prepared --protein-ff ff19sb --water opc   # for OpenMM/Amber/GROMACS
 
 # Native MD on a prepared snapshot
 glysys-md benchmark --input prepared --backend auto --threads 48 --steps 1000
@@ -181,8 +183,10 @@ The output bundle contains:
 - `system.prmtop` and `system.inpcrd` for Amber and OpenMM's Amber readers;
   TIP3P waters are written as tleap writes them (O-H, O-H and H-H bonds, no
   H-O-H angle), so Amber's SHAKE and OpenMM's `rigidWater` or `HBonds` keep
-  them rigid
-- `system.top` and `system.gro` for GROMACS (waters as SETTLE)
+  them rigid; ff19SB's CMAP terms and four-site water's extra points as tleap
+  writes them (see below)
+- `system.top` and `system.gro` for GROMACS (waters as SETTLE; extra points as
+  `virtual_sites3`, CMAP as `cmaptypes`/`cmap`)
 - `system.snapshot.json` for lossless native GlySys execution
 - `manifest.json` with options, provenance, detected glycans, system counts,
   charge, box dimensions, the closest contacts and density of the box, and
@@ -195,6 +199,119 @@ another thermostat) are refused rather than mapped.
 `.gro` coordinates/box and `.top` atom order, interactions, exclusions,
 1–4 pairs, and SETTLE declarations with the lossless snapshot before a native
 run. It does not attempt to reconstruct chemistry from a text topology.
+
+## Protein force fields and water models
+
+`prepare --protein-ff ff14sb|ff19sb` and `--water tip3p|opc|opc3|spce|tip4pew`
+(config keys `protein_force_field`, `water_model`) choose the protein force
+field and the water model; ff14SB and TIP3P are the defaults, and without the
+options every file is byte for byte what it was. Each choice loads the files
+of the matching AmberTools leaprc:
+
+| option | leaprc | files | notes |
+|---|---|---|---|
+| `--protein-ff ff14sb` (default) | `leaprc.protein.ff14SB` | parm10.dat, frcmod.ff14SB, amino12.lib | |
+| `--protein-ff ff19sb` | `leaprc.protein.ff19SB` | parm19.dat, frcmod.ff19SB, amino19.lib | residue-specific CMAP; termini as ff14SB; OPC recommended |
+| `--water tip3p` (default) | `leaprc.water.tip3p` | frcmod.tip3p, frcmod.ionsjc_tip3p, frcmod.ions234lm_126_tip3p, tip3pbox.off | Joung-Cheatham Na+/Cl-, Li/Merz 12-6 CM for 2+ |
+| `--water opc` | `leaprc.water.opc` | frcmod.opc, frcmod.ionslm_126_opc, opcbox.off | four sites; Li/Merz 12-6 for OPC (HFE set for 1+, CM for 2+) |
+| `--water opc3` | `leaprc.water.opc3` | frcmod.opc3, frcmod.ionslm_126_opc3, opc3box.off | Li/Merz 12-6 for OPC3 |
+| `--water spce` | `leaprc.water.spce` | frcmod.spce, frcmod.ionsjc_spce, frcmod.ions234lm_126_spce, spcebox.off | Joung-Cheatham, Li/Merz 12-6 for SPC/E |
+| `--water tip4pew` | `leaprc.water.tip4pew` | frcmod.tip4pew, frcmod.ionsjc_tip4pew, frcmod.ions234lm_126_tip4pew, tip4pewbox.off | four sites; Joung-Cheatham, Li/Merz 12-6 for TIP4P-Ew |
+
+GLYCAM06j-1 and OL15/OL3 stay as they are. The parameter files are applied in
+the order tleap applies them when the protein, nucleic-acid, GLYCAM and water
+leaprc files are sourced in that order, a later file replacing what an
+earlier one defines. With ff19SB this order matters: `parm10.dat` (loaded by
+`leaprc.DNA.OL15` and `leaprc.RNA.OL3`) and `GLYCAM_06j.dat` redefine the
+Lennard-Jones parameters ff19SB gives its sulfur atoms (S, SH, HS: tleap gives
+Cys and Met 2.0 Å/0.25 instead of ff19SB's 1.9825 Å/0.2824 once GLYCAM is
+sourced, and SH/HS too with OL15/OL3). GlySys therefore applies, for ff19SB,
+the nucleic-acid files only to a system that holds nucleic acids and the GLYCAM
+files only to one that holds GLYCAM residues, as a tleap user sources them, and
+gets tleap's result either way. (With ff14SB none of these files redefines a
+parameter ff14SB uses; every file is applied, as before.) GLYCAM's HYP replaces
+the protein library's, as in tleap, where GLYCAM is loaded.
+
+ff19SB's CMAP is assigned as tleap assigns it: a residue whose name is in one
+of the 16 residue lists of `frcmod.ff19SB` gets the grid of that list on
+C(previous)-N-CA-C-N(next) when it has both neighbours, so termini and residues
+at chain breaks get none. GLYCAM's glycosylated residues NLN, OLS, OLT and OLP
+are in no list, and tleap gives them no CMAP (their CA keeps GLYCAM's ff14SB
+type CX); GlySys does the same. The residues on either side of a glycosylated
+residue keep theirs.
+
+Waters are cut from the model's own equilibrated Amber box (216 waters; OPC
+18.86 x 18.48 x 19.01 Å at 0.975 g/mL, OPC3 0.995 g/mL, TIP4P-Ew 0.963 g/mL;
+`spcebox.off` holds the coordinates of `tip3pbox.off`) by the procedure above,
+with clash limits under the closest pairs of each box. They are written as
+tleap writes them: the box's charges and types, O-H, O-H and H-H bonds and no
+angle, and for OPC and TIP4P-Ew the extra point EPW (type EP, no element, no
+mass, the negative charge), bonded to the oxygen and placed from O, H1 and H2
+with the weights OpenMM derives from the O-EP, O-H and H-H bond lengths. In
+`system.prmtop` that gives tleap's `NUMEXTRA` and the CMAP sections
+(`CMAP_COUNT`, `CMAP_RESOLUTION`, `CMAP_PARAMETER_nn`, `CMAP_INDEX`); in
+`system.top` SETTLE at the model's distances, `virtual_sites3` (function 1)
+and the exclusions of all four sites. GROMACS finds a CMAP grid by the atom
+types of its five atoms, and ff19SB's grids are residue-specific on the same
+types (C-N-XC-C-N), so the CA of each residue with a CMAP term gets an atom
+type of its own (`XC_ALA`, same Lennard-Jones parameters) and `cmaptypes` one
+entry per residue type; any GROMACS with CMAP reads this (GROMACS 2026's own
+`amber19sb.ff` writes residue-qualified types, `XC-ALA`, which only 2026 and
+later read). The snapshot keeps the CMAP terms, grids and virtual sites and is
+written as version 2 when it holds them, so that earlier builds refuse it
+rather than read it without them; `manifest.json` records both options and the
+force-field versions. `--ecc` is refused with another water than TIP3P
+(prosECCo75 is defined with TIP3P).
+
+`glysys-energy` evaluates CMAP terms (component `cmap`) and virtual sites (each
+evaluation places the extra points from their atoms and hands their force to
+them), with and without periodic boundaries, so GlySys can check and minimise
+such systems on the CPU (`cargo run --release -p glysys-dynamics --example
+minimise_export -- system.snapshot.json 300 minimised.json`: L-BFGS on the
+PME reference path; on 1CRN in ff19SB + OPC, 300 iterations take the energy
+from -20,802 to -36,228 kcal/mol, where OpenMM's energy of the prmtop differs
+by 9e-5 kcal/mol). GlySys' own dynamics engine does not integrate them
+yet: `glysys-md`, the Python `Simulation` and every `SimulationSession` refuse a
+system with CMAP terms, extra points or water of another model than TIP3P
+("... prepared for export; run it in OpenMM, Amber or GROMACS") instead of
+running it without those terms.
+
+Checked against AmberTools 24.8 (November 2026; scripts and records in the
+paper notes, `ff19sb.md`). tleap read GlySys' own solvated `system.pdb` (water,
+ions and extra points included) with the leaprc files above, for 52 systems
+(12 proteins, 15 glycoproteins, 10 lectin-glycan complexes, 5 nucleic acids of
+which 2 with protein, 10 glycans; 8 Å padding, 0.15 M NaCl) in each of ff19SB +
+OPC, ff19SB + OPC3, ff14SB + OPC and ff14SB + TIP3P, and 13 of them in ff14SB +
+SPC/E and ff19SB + TIP4P-Ew. In all 234 systems (10.0 million atoms) every
+charge, atom type, Lennard-Jones parameter and mass equals tleap's, and so does
+every bond, angle, torsion and CMAP term with its parameters (14,032 CMAP terms
+on 505 grids for ff19SB + OPC; 617,276 extra points). In OpenMM 8.6.1
+(Reference, PME, the GlySys coordinates) the two prmtops give the same bond,
+1-4 and nonbonded energies to 4e-7 kcal/mol and the same CMAP energy to the
+last bit; angles differ by up to 0.008 kcal/mol and proper torsions by up to
+0.002 kcal/mol (tleap writes degrees through a rounded radian constant), and
+improper torsions by up to 18 kcal/mol because GlySys orders the outer atoms of
+an improper differently from tleap (known, being fixed separately). The only
+count that differs is one improper of an N-sulfated glucosamine that GlySys
+writes twice (one GAG, known). sander reads the ff19SB + OPC prmtop and gives
+OpenMM's CMAP energy (1CRN: 33.7313 kcal/mol).
+
+GROMACS 2025.4 and 2026.0 read `system.top` unchanged and give, at the
+inpcrd's coordinates (`mdrun -rerun`), OpenMM's energies of `system.prmtop`
+term by term: CMAP to 4e-5 kcal/mol, bonds, angles and torsions to 1.1e-3,
+1-4 terms to 1e-2 and Lennard-Jones to 3e-2 kcal/mol (1CRN, 1UBQ, 7PYH, 2BS5,
+1AAY in ff19SB + OPC, OPC3, TIP4P-Ew, ff14SB + OPC, SPC/E); electrostatics
+differ by 6e-6 to 6e-5 of their value, as they do for ff14SB + TIP3P controls
+(1.3e-5, 3.5e-5: mixed-precision GROMACS PME against OpenMM's
+double-precision reference).
+GlySys' CPU evaluator gives OpenMM's energy of 1CRN in ff19SB + OPC to 1.3e-4
+kcal/mol (CMAP 9e-14) and its forces to 2e-8 of their RMS. A 200 ps NPT run in
+OpenMM (LangevinMiddle 300 K, Monte Carlo barostat, 2 fs, rigid water, PME) of
+the 7PYH glycoprotein prepared with ff19SB + OPC (47,440 atoms) holds
+300.7 ± 1.6 K at 1.0347 g/mL with every water at OPC's geometry (to 2e-13 Å);
+a box of 1,384 OPC waters around the dipeptide (no salt, 400 ps) settles at
+0.9991 ± 0.0063 g/mL (water at 300 K: 0.9965), 1,435 OPC3 waters at
+0.9974 ± 0.0071 g/mL.
 
 ## Hydrogen mass repartitioning and 4 fs steps
 
@@ -509,7 +626,10 @@ handoff = system.to_openmm()                   # openmm System, Topology, positi
 `prepare(hmr=True)` and `Simulation(system, hmr=True, timestep_fs=4)`
 repartition hydrogen masses as `prepare --hmr` and `glysys-md run --hmr` do,
 and `to_openmm(water="glysys")` gives OpenMM GlySys' own water terms for
-energy comparisons. Build it from a checkout with `maturin develop --release`
+energy comparisons. `prepare(protein_ff="ff19sb", water_model="opc")` takes
+the force-field options of `prepare --protein-ff` and `--water`; such a
+system's energies (with a `cmap` term) and OpenMM handoff work, and
+`Simulation` refuses it. Build it from a checkout with `maturin develop --release`
 (wheels are not published yet). See [`docs/python.md`](docs/python.md).
 
 ## Rust API
@@ -566,6 +686,14 @@ lectin–glycan complexes, and existing Asn/Ser/Thr/Hyp glycosylation.
 Metal-containing ligands, covalently bound ligands, missing heavy atoms and
 ambiguous covalent chemistry are rejected with residue-level diagnostics.
 
+Proteins take ff14SB or ff19SB, the box TIP3P, OPC, OPC3, SPC/E or TIP4P-Ew,
+in any combination; carbohydrates, nucleic acids and small molecules take the
+same force fields whatever the choice, and the ions those of the water model
+(Li/Merz 12-6 for OPC and OPC3; Joung-Cheatham and Li/Merz 12-6 for TIP3P,
+SPC/E and TIP4P-Ew). Every combination is written for Amber, OpenMM and
+GROMACS; GlySys' own dynamics engine runs ff14SB with TIP3P (or a dry system)
+only.
+
 Input waters and free ions are removed and rebuilt. Protein hydrogens are
 regenerated from the selected Amber templates. Supplied glycan hydrogens whose
 names are compatible with the selected GLYCAM template retain their original
@@ -595,7 +723,8 @@ original MIT terms.
 
 AmberTools states that force-field parameter
 files in `dat/leap` are in the public domain. See
-[`data/amber/PROVENANCE.md`](data/amber/PROVENANCE.md) for the pinned subset.
+[`data/amber/PROVENANCE.md`](data/amber/PROVENANCE.md) for the pinned subset
+(AmberTools 23.6, and the ff19SB and water-model files from AmberTools 24.8).
 
 OpenFF Sage 2.2.1 parameters (`data/openff`) are CC-BY-4.0 (Open Force Field
 Initiative); the AM1-BCC corrections come from openff-recharge (MIT) and the

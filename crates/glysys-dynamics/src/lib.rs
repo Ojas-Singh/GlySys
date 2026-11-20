@@ -1240,6 +1240,9 @@ impl<'a> CpuSimulation<'a> {
         F: FnMut(&str, usize, usize, f64, f64),
     {
         protocol.validate()?;
+        if let Some(reason) = system.export_only_reason() {
+            return Err(invalid(reason));
+        }
         check_mass_repartitioning(system, &protocol)?;
         if system.atoms().is_empty()
             || system

@@ -84,8 +84,15 @@ Dictionary as on the command line: `ccd=` files or directories first, then
 | `water=False` / `ions=False` | `--no-water` / `--no-ions` |
 | `protonation={"A:42": "HID"}` | `--protonation A:42=HID` |
 | `cacl2=`, `mgcl2=`, `counterion="ca"`, `ecc=True` | `--cacl2`, `--mgcl2`, `--counterion`, `--ecc` |
+| `protein_ff="ff19sb"`, `water_model="opc"` | `--protein-ff`, `--water` |
 | `model=`, `altloc=` | `--model`, `--altloc` |
 | `ccd=`, `offline=`, `ccd_cache=` | `--ccd`, `--offline`, `--ccd-cache` |
+
+A system with ff19SB (`protein_ff="ff19sb"`) or another water model than
+TIP3P is written for OpenMM, Amber and GROMACS; its energies include a `cmap`
+term for ff19SB and the extra points of OPC and TIP4P-Ew, and `Simulation`
+refuses it (GlySys' own engine does not integrate CMAP terms or virtual sites
+yet).
 
 The returned `System` has
 

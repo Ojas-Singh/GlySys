@@ -14,7 +14,7 @@ impl ParameterizedSystem {
     /// Preserve exact parameters, atom order, solvent and box across workers.
     pub fn snapshot_json(&self) -> Result<String> {
         serde_json::to_string(&Snapshot {
-            version: 1,
+            version: snapshot_version(&self.system),
             system: self.system.clone(),
             report: self.report.clone(),
             metadata: self.metadata.clone(),
@@ -33,7 +33,7 @@ impl ParameterizedSystem {
             serde_json::from_str(json).map_err(|e| BuildError::Serialization(e.to_string()))?;
         let s = &snapshot.system;
         let n = s.atoms.len();
-        if snapshot.version != 1
+        if snapshot.version != snapshot_version(s)
             || n == 0
             || s.exclusions.len() != n
             || s.solute_atom_count > n
@@ -68,10 +68,44 @@ impl ParameterizedSystem {
         if end != n || components.len() != s.component_count {
             return Err(invalid());
         }
+        // Extra points (four-site water) are massless and of no element.
+        let mut sites = vec![false; n];
+        for site in &s.virtual_sites {
+            let [a, b, c] = site.atoms;
+            if site.site >= n
+                || [a, b, c].iter().any(|&atom| atom >= n || atom == site.site)
+                || a == b
+                || b == c
+                || a == c
+                || sites[site.site]
+                || !site.weights.iter().all(|w| w.is_finite())
+                || (site.weights.iter().sum::<f64>() - 1.0).abs() > 1e-9
+            {
+                return Err(invalid());
+            }
+            sites[site.site] = true;
+        }
+        for cmap in &s.cmaps {
+            let grid = s.cmap_grids.get(cmap.grid);
+            if cmap.atoms.iter().any(|&atom| atom >= n)
+                || cmap
+                    .atoms
+                    .iter()
+                    .enumerate()
+                    .any(|(i, atom)| cmap.atoms[..i].contains(atom))
+                || grid.is_none_or(|grid| {
+                    grid.resolution == 0
+                        || grid.values.len() != grid.resolution * grid.resolution
+                        || !grid.values.iter().all(|v| v.is_finite())
+                })
+            {
+                return Err(invalid());
+            }
+        }
         for (i, a) in s.atoms.iter().enumerate() {
             if a.name.is_empty()
                 || a.atom_type.is_empty()
-                || a.element == 0
+                || (a.element == 0) != sites[i]
                 || ![
                     a.charge,
                     a.mass,
@@ -83,7 +117,7 @@ impl ParameterizedSystem {
                 ]
                 .iter()
                 .all(|x| x.is_finite())
-                || a.mass <= 0.
+                || (if sites[i] { a.mass != 0. } else { a.mass <= 0. })
                 || a.radius < 0.
                 || a.epsilon < 0.
                 || s.exclusions[i]
@@ -129,5 +163,16 @@ impl ParameterizedSystem {
             report: snapshot.report,
             metadata: snapshot.metadata,
         })
+    }
+}
+
+/// Version 1 is every snapshot GlySys has written; a system with CMAP terms
+/// or virtual sites is written as version 2, which earlier builds refuse
+/// rather than read without those terms.
+fn snapshot_version(system: &System) -> u32 {
+    if system.cmaps.is_empty() && system.virtual_sites.is_empty() {
+        1
+    } else {
+        2
     }
 }

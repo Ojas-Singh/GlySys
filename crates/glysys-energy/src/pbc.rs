@@ -502,6 +502,8 @@ pub struct PbcForceField<'a> {
     one_four: HashMap<(usize, usize), (f64, f64)>,
     one_four_atoms: Vec<bool>,
     restraints: Vec<HarmonicRestraint>,
+    /// CMAP grids of an ff19SB system.
+    cmap: Option<crate::cmap::CmapTables>,
 }
 
 fn ordered(first: usize, second: usize) -> (usize, usize) {
@@ -549,6 +551,7 @@ impl<'a> PbcForceField<'a> {
             one_four,
             one_four_atoms,
             restraints,
+            cmap: crate::cmap::CmapTables::new(system),
         })
     }
 
@@ -562,6 +565,7 @@ impl<'a> PbcForceField<'a> {
             one_four: self.one_four,
             one_four_atoms: self.one_four_atoms,
             restraints: self.restraints,
+            cmap: self.cmap,
         }
     }
 
@@ -777,6 +781,32 @@ impl<'a> PbcForceField<'a> {
                         + unwrapped[*atom].z * grad[k].z);
             }
         }
+        if let Some(tables) = &self.cmap {
+            // the CMAP gradient on its own, for its share of the torsion virial
+            let mut cmap_gradient = vec![
+                Vec3 {
+                    x: 0.,
+                    y: 0.,
+                    z: 0.
+                };
+                gradients.len()
+            ];
+            components.cmap += tables.evaluate(
+                &self.system,
+                unwrapped,
+                Some((&mut cmap_gradient, 1.)),
+                |_| true,
+            );
+            for (atom, g) in cmap_gradient.iter().enumerate() {
+                if g.x != 0. || g.y != 0. || g.z != 0. {
+                    gradients[atom].x += g.x;
+                    gradients[atom].y += g.y;
+                    gradients[atom].z += g.z;
+                    virial_terms[2] -=
+                        unwrapped[atom].x * g.x + unwrapped[atom].y * g.y + unwrapped[atom].z * g.z;
+                }
+            }
+        }
     }
 
     fn restraints_into(
@@ -820,6 +850,12 @@ impl<'a> PbcForceField<'a> {
                 expected: n,
                 received: unwrapped.len(),
             });
+        }
+        if !self.system.virtual_sites().is_empty() {
+            return Err(EnergyError::InvalidConfiguration(
+                "the cluster-pair engine does not place virtual sites; use the reference path"
+                    .into(),
+            ));
         }
         let mut components = EnergyComponents::default();
         let mut gradients = vec![
@@ -937,16 +973,39 @@ impl<'a> PbcForceField<'a> {
         cutoff: f64,
     ) -> Result<PbcEnergy> {
         let backend = pme.parameters().backend();
-        let mut result = self.evaluate(unwrapped, box_vec, pairs, &backend, cutoff)?;
+        let placed = crate::cmap::place_virtual_sites(&self.system, unwrapped);
+        let unwrapped = placed.as_deref().unwrap_or(unwrapped);
+        let mut result = self.evaluate_sites_placed(unwrapped, box_vec, pairs, &backend, cutoff)?;
         let long_range = pme.evaluate_into(unwrapped, box_vec, &mut result.gradients, true)?;
         result.components.electrostatics += long_range.energy;
         result.virial_terms[3] += long_range.virial;
         result.virial_pair_split[1] += long_range.virial;
         result.virial = result.virial_terms.iter().sum();
+        // the virial is unchanged: a site is the weighted mean of its atoms
+        crate::cmap::spread_virtual_site_gradient(&self.system, &mut result.gradients);
         Ok(result)
     }
 
+    /// Bonded terms, CMAP, pairs and restraints: [`Self::evaluate_sites_placed`]
+    /// with every virtual site placed from its atoms first and its gradient
+    /// handed to them after.
     pub fn evaluate(
+        &self,
+        unwrapped: &[Vec3],
+        box_vec: &BoxVectors,
+        pairs: &[(usize, usize)],
+        backend: &dyn ElectrostaticsBackend,
+        cutoff: f64,
+    ) -> Result<PbcEnergy> {
+        let Some(placed) = crate::cmap::place_virtual_sites(&self.system, unwrapped) else {
+            return self.evaluate_sites_placed(unwrapped, box_vec, pairs, backend, cutoff);
+        };
+        let mut result = self.evaluate_sites_placed(&placed, box_vec, pairs, backend, cutoff)?;
+        crate::cmap::spread_virtual_site_gradient(&self.system, &mut result.gradients);
+        Ok(result)
+    }
+
+    fn evaluate_sites_placed(
         &self,
         unwrapped: &[Vec3],
         box_vec: &BoxVectors,

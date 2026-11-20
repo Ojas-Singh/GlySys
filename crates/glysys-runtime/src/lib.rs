@@ -771,6 +771,13 @@ impl SimulationSession {
         shared_context: Option<GpuContext>,
     ) -> Result<Self, SessionError> {
         protocol.validate_for_native()?;
+        if let Some(reason) = system.export_only_reason() {
+            return Err(SessionError::new(
+                SessionErrorKind::InvalidInput,
+                reason,
+                false,
+            ));
+        }
         // Hydrogen mass repartitioning asked for by the protocol: every
         // driver, CPU or GPU, takes its masses from this system.
         glysys_dynamics::apply_mass_repartitioning(&mut system, &protocol)?;
@@ -1149,6 +1156,13 @@ impl SimulationSession {
         options: ExecutionOptions,
         shared_context: Option<GpuContext>,
     ) -> Result<Self, SessionError> {
+        if let Some(reason) = system.export_only_reason() {
+            return Err(SessionError::new(
+                SessionErrorKind::InvalidInput,
+                reason,
+                false,
+            ));
+        }
         if checkpoint.schema_version != CHECKPOINT_SCHEMA_VERSION
             || checkpoint.runtime_schema_version != RUNTIME_SCHEMA_VERSION
         {

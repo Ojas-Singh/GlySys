@@ -7,7 +7,8 @@ residues are added; solvated boxes are clear of clashes and the Amber files
 hold TIP3P as tleap writes it; the Langevin integrators hold the bath
 temperature with constrained solutes; GPU runs no longer stop on stale
 readbacks; hydrogen mass repartitioning allows 4 fs steps; the GPU PME mesh
-is the CPU's; and a Python package.
+is the CPU's; ff19SB and the OPC, OPC3, SPC/E and TIP4P-Ew water models for
+the files GlySys writes; and a Python package.
 
 ### Solvation and the Amber files
 
@@ -323,6 +324,60 @@ Changes:
 - Metal on Apple targets and DX12 next to Vulkan on Windows (wgpu features);
   Linux keeps Vulkan alone. Compile-checked for aarch64-apple-darwin and
   x86_64-pc-windows-gnu, not run.
+
+### Protein force fields and water models
+
+New options, every default output byte for byte as before (`prepare` of the
+dipeptide, 1CRN, the GOTW glycan, 1CRN dry, the example glycoprotein, 1CRN
+with `--hmr --cacl2 0.05`, and three nucleic-acid entries with `--fix`: 57
+files identical to those of the previous commit):
+
+- `prepare --protein-ff ff19sb` (config `protein_force_field`, Python
+  `prepare(protein_ff=...)`): Amber ff19SB as `leaprc.protein.ff19SB` loads it
+  (`parm19.dat`, `frcmod.ff19SB`, `amino19.lib`, the ff14SB termini), with its
+  16 residue-specific CMAP grids assigned as tleap assigns them (C-N-CA-C-N of
+  every residue in a grid's residue list with both neighbours; GLYCAM's NLN,
+  OLS, OLT and OLP get none, as in tleap). The OL15/OL3 and GLYCAM parameter
+  files are applied after ff19SB, as tleap applies them when those leaprc files
+  are sourced after `leaprc.protein.ff19SB`, and only to a system that needs
+  them: both redefine the sulfur Lennard-Jones parameters of ff19SB.
+- `prepare --water opc|opc3|spce|tip4pew` (config `water_model`, Python
+  `prepare(water_model=...)`): the model's Amber box, waters as tleap writes
+  them (O-H, O-H and H-H bonds, no angle) and the ion files of
+  `leaprc.water.<model>` (Li/Merz 12-6 for OPC and OPC3). OPC's and
+  TIP4P-Ew's extra point is a massless site placed from O, H1 and H2.
+- Files: the prmtop gets tleap's `CMAP_COUNT`, `CMAP_RESOLUTION`,
+  `CMAP_PARAMETER_nn`, `CMAP_INDEX` and `NUMEXTRA`; the GROMACS topology
+  `cmaptypes`/`cmap` (the CA of each residue with a CMAP term gets its own atom
+  type, `XC_ALA`, since GROMACS finds a grid by atom types only),
+  `virtual_sites3` and SETTLE at the model's distances; the snapshot keeps the
+  terms and is written as version 2 when it holds them; the manifest records
+  the options and force-field versions. `--ecc` is refused with another water
+  model than TIP3P. The data files are unmodified copies of AmberTools 24.8
+  `dat/leap` (public domain; `data/amber/PROVENANCE.md`).
+- `glysys-energy` evaluates CMAP terms (component `cmap`) and virtual sites in
+  `EnergyEvaluator` and `PbcForceField`. GlySys' dynamics engine does not
+  integrate either yet: `glysys-md`, `SimulationSession` and the CPU
+  integrators refuse a system with CMAP terms, virtual sites or water of another
+  model than TIP3P ("prepared for export; run it in OpenMM, Amber or
+  GROMACS").
+- Fixed on the way: a later parameter file's improper now replaces an earlier
+  one of the same atom types (ff19SB with nucleic acids, which loads
+  `parm10.dat` after `parm19.dat`, wrote 417 impropers of 1AAY twice).
+
+Checked against AmberTools 24.8 tleap on GlySys' own solvated systems: 52
+systems (proteins, glycoproteins, lectin-glycan complexes, nucleic acids with
+and without protein, glycans) in each of ff19SB + OPC, ff19SB + OPC3, ff14SB +
+OPC and ff14SB + TIP3P, 13 in ff14SB + SPC/E and ff19SB + TIP4P-Ew: charges,
+types, Lennard-Jones parameters, masses, and every bond, angle, torsion and
+CMAP term identical in all 234; OpenMM energies of the two prmtops equal to
+4e-7 kcal/mol for bonds, 1-4 and nonbonded terms and exactly for CMAP (angles
+and proper torsions to 0.008 and 0.002 kcal/mol from tleap's degree
+conversion; impropers differ by the known atom order). GROMACS 2025.4 and
+2026.0 reproduce OpenMM's per-term energies of the same systems (CMAP to
+4e-5 kcal/mol). A 200 ps OpenMM NPT run of an ff19SB + OPC glycoprotein holds
+300.7 K with rigid OPC water; an OPC water box settles at 0.9991 g/mL.
+Records in the paper notes (`ff19sb.md`).
 
 ### Python package
 

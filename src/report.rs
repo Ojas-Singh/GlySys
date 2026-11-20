@@ -130,21 +130,46 @@ pub struct BoxContact {
     pub atoms: [String; 2],
 }
 
-pub(crate) fn force_field_versions() -> BTreeMap<String, String> {
+pub(crate) fn force_field_versions(options: &crate::BuildOptions) -> BTreeMap<String, String> {
+    use crate::{ProteinForceField, WaterModel};
+    let water = options.water_model.label();
+    let (ions, metal_ions) = match options.water_model {
+        WaterModel::Tip3p | WaterModel::Spce | WaterModel::Tip4pew => (
+            format!("Joung-Chetham Na+/Cl- for {water}"),
+            format!("Li-Merz 12-6 for {water}"),
+        ),
+        // frcmod.ionslm_126_opc(3): HFE set (Sengupta et al. 2021) for
+        // monovalent ions, CM set (Li et al. 2020) for the others
+        WaterModel::Opc | WaterModel::Opc3 => (
+            format!("Li-Merz 12-6 HFE Na+/Cl- for {water}"),
+            format!("Li-Merz 12-6 CM for {water}"),
+        ),
+    };
+    let source = if options.protein_force_field == ProteinForceField::Ff14sb
+        && options.water_model == WaterModel::Tip3p
+    {
+        "AmberTools 23.6".to_string()
+    } else {
+        "AmberTools 23.6; ff19SB and the OPC, OPC3, SPC/E and TIP4P-Ew files from AmberTools 24.8"
+            .to_string()
+    };
     [
-        ("source", "AmberTools 23.6"),
-        ("protein", "Amber ff14SB"),
+        ("source", source),
+        (
+            "protein",
+            format!("Amber {}", options.protein_force_field.label()),
+        ),
         (
             "carbohydrate",
-            "GLYCAM06j-1 + GLYCAM-Web GLYCAM_06k_gmml2 additions",
+            "GLYCAM06j-1 + GLYCAM-Web GLYCAM_06k_gmml2 additions".to_string(),
         ),
-        ("water", "Amber TIP3P"),
-        ("ions", "Joung-Chetham Na+/Cl- for TIP3P"),
-        ("nucleic_acids", "Amber OL15 DNA, OL3 RNA"),
-        ("metal_ions", "Li-Merz 12-6 for TIP3P"),
-        ("small_molecules", "OpenFF Sage 2.2.1, AM1-BCC"),
+        ("water", format!("Amber {water}")),
+        ("ions", ions),
+        ("nucleic_acids", "Amber OL15 DNA, OL3 RNA".to_string()),
+        ("metal_ions", metal_ions),
+        ("small_molecules", "OpenFF Sage 2.2.1, AM1-BCC".to_string()),
     ]
     .into_iter()
-    .map(|(key, value)| (key.to_string(), value.to_string()))
+    .map(|(key, value)| (key.to_string(), value))
     .collect()
 }
