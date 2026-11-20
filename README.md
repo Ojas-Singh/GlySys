@@ -124,7 +124,13 @@ glysys-md run --input prepared --output replica-01 --backend cpu --threads 8 \
 Each dynamics file becomes one stage of the protocol (`pcoupl = no` is a
 constant-volume stage); a minimisation file sets the minimisation budget.
 `--replicas N` runs N copies with consecutive seeds in one process, each in
-its own `replica-NNN` directory, on one GPU device.
+its own `replica-NNN` directory (resumable alone, or all together with
+`resume --replicas N`). On the GPU the replicas of an explicit-solvent
+protocol run batched in one evaluator, every kernel launch covering all of
+them (`docs/batched-replicas.md`); a replica is bitwise the same as the run
+`--seed` would give it alone with the same `--explicit-gpu-pair-splits`
+(while the GPU driver compiles both runs' kernels to the same code), and a
+replica that fails stops alone.
 `--trajectory dcd` writes `trajectory.dcd`, `trajectory.pdb` and `frames.jsonl`
 (energies, temperature, pressure, density and box per frame) instead of JSON
 text frames, and `--trajectory-atoms solute` keeps the solute only and writes
@@ -169,9 +175,20 @@ less PME time at 95,000 atoms, but 3% more for this box and 23% more at 24,000
 atoms, where each of the seven mesh kernels is bound by its latency and stage
 count rather than its points. About 19 kernel launches per step take a quarter
 of the step at this size, and several simulations in one process share the
-device queue and run one after another, so many small boxes per GPU would need
-replicas batched into each kernel. On CPU clusters GlySys is not yet a
-replacement for GROMACS. The Slurm adapter is in
+device queue and run one after another; `--replicas` therefore batches the
+replicas of a box into every kernel launch. Device time per replica-step on
+a GB10 (GPU timestamps, November 2026; the GPU was shared with other jobs
+throughout, so these are per-stage minima over 2,000 steps, rebuilds
+amortised, not wall-clock rates): the 7,714-atom box takes 205 µs alone, 141,
+114, 102 and 93 µs per replica in batches of 2, 4, 8 and 16 (2.2 times the
+throughput at 16, about 1,870 ns/day of device time per GPU); the
+16,273-atom box 293 µs alone and 192-200 µs at 8-16 (1.5 times). Beyond that
+the pair kernel, which evaluates every pair from both of its blocks and is
+then bound by arithmetic, sets the step (58 of the 93 µs of the glycan box at
+16; 121-126 µs of the 16,000-atom box), and the PME spread's atomics stay at
+about 10 µs per replica. Larger batches could not be timed reliably on the
+shared GPU (their kernels outlast the other jobs' time slices). On CPU
+clusters GlySys is not yet a replacement for GROMACS. The Slurm adapter is in
 `GlycoShape-Cookbook/API/GOTW_Scripts`.
 
 The output bundle contains:

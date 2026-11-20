@@ -73,8 +73,9 @@ alone).
 
 The pair kernel's workgroups per block (`pair_splits`) are chosen from the
 total number of blocks of the batch, so a large batch uses one workgroup per
-block. Replica r of a batch is bitwise identical to the same replica run
-alone with the same number of workgroups per block; with a different number,
+block. Replica r of a batch does the arithmetic of the same replica run
+alone with the same number of workgroups per block, and is bitwise identical
+to it (see below for the driver's part in that); with a different number,
 the f32 pair gradients are summed in another order.
 
 ## Limits
@@ -106,3 +107,51 @@ readback submission returns every replica's snapshot, coupling variables and
 status word. `glysys-runtime` holds one host `ExplicitSimulation` per
 replica beside the batched evaluator; checkpoints are per replica and in the
 existing format, so any replica can be resumed alone.
+
+## Measured (GB10, November 2026)
+
+Replica r of a batch is bitwise identical to the same replica run alone with
+the same pair-kernel splits (GPU tests for PME NPT and reaction-field NVT
+leap-frog and LF-middle; `glysys-md run --replicas 3` against three single
+runs on the 7,714-atom glycan box: identical checkpoints, frames and DCD).
+The single-system path is unchanged: its forces and 50 leap-frog steps are
+bitwise those of the engine before batching (glycan box, PME and reaction
+field), and its device time per step is 206.9 µs against 207.2 µs before
+(interleaved runs).
+
+Bitwise holds while the driver compiles a kernel to the same code. On the
+GB10 the NVIDIA driver switched to other code for identical shaders after
+about 17 device contexts in one process: a small (2,394-atom) box evaluated
+in 20 successive contexts gave one result 17 times and another, differing in
+the last bit of forces and energies, 3 times, with the engine before
+batching as with this one; the 7,714-atom box was the same in all 12 tried.
+Test processes create many contexts, so the GPU tests accept, where two runs
+are not bitwise equal, what such a last-bit difference grows to (1e-5 Å
+after one step).
+
+Device time per replica-step, from GPU timestamps between the dispatches of
+2,000 steps. The GPU was shared with other jobs throughout, so the figures
+are per-stage minima with the list rebuilds and coupling steps amortised
+over the steps they ran on (medians at moderate load agree to a few
+percent):
+
+| replicas | 7,714 atoms (µs) | gain | 16,273 atoms (µs) | gain |
+|---|---|---|---|---|
+| 1 | 205 | 1.00 | 293 | 1.00 |
+| 2 | 141 | 1.46 | 231 | 1.27 |
+| 4 | 114 | 1.80 | 222 | 1.32 |
+| 8 | 102 | 2.01 | 192 | 1.52 |
+| 16 | 93 | 2.21 | 200 | 1.47 |
+
+Batching removes the launch and latency floor: per replica the PME
+transforms fall from ~8 to ~1.6 µs each, the bonded, constraint, finalize,
+integration and displacement-check kernels by 4-10 times, the empty
+dispatches of the list-rebuild stages to nothing. What remains is the pair
+kernel, which is bound by arithmetic once the device is full (58 µs per
+replica of the glycan box at 16, against 77 alone; 121-126 µs of the
+16,273-atom box against 143), and the PME spread, bound by its atomics
+(~10.5 µs per glycan replica at any R). The larger box gains less because
+its pair kernel was a larger share of its step to begin with. Memory is
+13.8 MB per glycan replica and 28.7 MB per 16,273-atom replica. Batches of
+32 and 64 could not be timed on the shared GPU: their kernels last longer
+than the other jobs' time slices, so even the minima include those slices.
