@@ -409,3 +409,40 @@ fn prepare_repairs_modified_residues_first() {
             .any(|residue| residue.name() == "MSE")
     );
 }
+
+/// REMARK 465 and SEQRES records written without the trailing blanks of an
+/// 80-column line are read (they were taken as empty).
+#[test]
+fn unpadded_remark_465_and_seqres_lines_are_read() {
+    let pdb = format!("REMARK 465   M RES C SSSEQI\nREMARK 465     GLY A    47\n{CRAMBIN}");
+    assert!(pdb.lines().take(2).all(|line| line.len() < 80));
+    let fixed = fixer(FixOptions::default()).fix_pdb_str(&pdb).unwrap();
+    let segments = &fixed.report.missing_residues;
+    assert_eq!(segments.len(), 1, "{segments:?}");
+    assert_eq!(segments[0].after.as_deref(), Some("A/ASN/46"));
+    assert_eq!(segments[0].residues, ["GLY"]);
+    // SEQRES (no REMARK 465): crambin's sequence and two more glycines.
+    let mut sequence = CRAMBIN
+        .lines()
+        .filter(|line| line.starts_with("SEQRES"))
+        .flat_map(|line| line[19..].split_whitespace())
+        .collect::<Vec<_>>();
+    sequence.extend(["GLY", "GLY"]);
+    let mut pdb = String::new();
+    for (index, chunk) in sequence.chunks(13).enumerate() {
+        pdb.push_str(&format!(
+            "SEQRES {:>3} A {:>4}  {}\n",
+            index + 1,
+            sequence.len(),
+            chunk.join(" ")
+        ));
+    }
+    for line in CRAMBIN.lines().filter(|line| !line.starts_with("SEQRES")) {
+        pdb.push_str(line);
+        pdb.push('\n');
+    }
+    let fixed = fixer(FixOptions::default()).fix_pdb_str(&pdb).unwrap();
+    let segments = &fixed.report.missing_residues;
+    assert_eq!(segments.len(), 1, "{segments:?}");
+    assert_eq!(segments[0].residues, ["GLY", "GLY"]);
+}

@@ -359,7 +359,7 @@ pub(crate) fn read_model(
         }
         if line.starts_with("SEQRES") {
             let chain = field(line, 11, 12).trim().to_string();
-            let names = field(line, 19, 80)
+            let names = rest_of_record(line, 19)
                 .split_whitespace()
                 .map(str::to_string)
                 .collect::<Vec<_>>();
@@ -367,7 +367,7 @@ pub(crate) fn read_model(
             continue;
         }
         if line.starts_with("REMARK 465") {
-            let body = field(line, 10, 80);
+            let body = rest_of_record(line, 10);
             if body.contains("RES C SSSEQI") {
                 in_remark_465_table = true;
             } else if in_remark_465_table && let Some(entry) = parse_remark_465(body, model) {
@@ -1239,6 +1239,13 @@ fn ordered(first: u32, second: u32) -> (u32, u32) {
 
 fn field(line: &str, start: usize, end: usize) -> &str {
     line.get(start..end).unwrap_or("")
+}
+
+/// The free-text part of a record from `start` to column 80, also for lines
+/// not padded to 80 columns (SEQRES and REMARK 465 lines written without
+/// trailing blanks were read as empty).
+fn rest_of_record(line: &str, start: usize) -> &str {
+    line.get(start..line.len().min(80)).unwrap_or("")
 }
 
 fn char_field(line: &str, index: usize) -> Option<char> {
