@@ -1557,6 +1557,16 @@ fn inferred_glycosylation_links(
     declared: &[DeclaredAtomBond],
 ) -> Vec<pdb::DeclaredLink> {
     let mut links = Vec::new();
+    // Atoms with a declared bond to another residue (CONECT often lists
+    // intra-residue bonds, which do not count), looked up once: scanning
+    // every record for every residue took over 20 minutes for a repaired
+    // 315,000-atom structure (9LE7).
+    let bonded = declared
+        .iter()
+        .filter(|(a, b)| a.0 != b.0 || a.1 != b.1)
+        .flat_map(|(a, b)| [a, b])
+        .map(|(chain, number, atom)| (chain.as_str(), *number, atom.as_str()))
+        .collect::<HashSet<_>>();
     for protein in residues {
         let attachment = match protein.reference.name.as_str() {
             "ASN" | "NLN" => "ND2",
@@ -1565,14 +1575,11 @@ fn inferred_glycosylation_links(
             "HYP" | "OLP" => "OD1",
             _ => continue,
         };
-        // Only inter-residue records count; CONECT often lists intra-residue bonds.
-        let inter = |(a, b): &&DeclaredAtomBond| a.0 != b.0 || a.1 != b.1;
-        let already = declared.iter().filter(inter).any(|(a, b)| {
-            (a.0 == protein.reference.chain && a.1 == protein.reference.number && a.2 == attachment)
-                || (b.0 == protein.reference.chain
-                    && b.1 == protein.reference.number
-                    && b.2 == attachment)
-        });
+        let already = bonded.contains(&(
+            protein.reference.chain.as_str(),
+            protein.reference.number,
+            attachment,
+        ));
         let Some(anchor) = protein.atoms.iter().find(|atom| atom.name == attachment) else {
             continue;
         };
@@ -1587,12 +1594,11 @@ fn inferred_glycosylation_links(
             // unbonded) left within 3 Å of the attachment atom by a
             // low-resolution model.
             let reducing_end = sugar.atoms.iter().all(|atom| atom.name != "O1")
-                && !declared.iter().filter(inter).any(|(a, b)| {
-                    (a.0 == sugar.reference.chain && a.1 == sugar.reference.number && a.2 == "C1")
-                        || (b.0 == sugar.reference.chain
-                            && b.1 == sugar.reference.number
-                            && b.2 == "C1")
-                });
+                && !bonded.contains(&(
+                    sugar.reference.chain.as_str(),
+                    sugar.reference.number,
+                    "C1",
+                ));
             let limit = if reducing_end { 3.0 } else { 1.75 };
             if let Some(c1) = sugar.atoms.iter().find(|atom| atom.name == "C1")
                 && c1.position.distance2(anchor.position) < limit * limit
