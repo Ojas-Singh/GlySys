@@ -345,6 +345,9 @@ impl StructureFixer {
         self.apply_removal_policy(&mut work, &mut report);
         remove_alternate_copies(&mut work, &mut report);
         remove_duplicated_atoms(&mut work, &mut report);
+        if options.add_missing_atoms {
+            remove_overlapping_side_chain_atoms(&mut work, &mut report);
+        }
         self.remove_leaving_anomeric_atoms(&mut work, &mut report);
         if options.replace_nonstandard {
             for residue in &mut work.residues {
@@ -1481,7 +1484,75 @@ pub(crate) fn glycan_completion_template(
 pub(crate) const DEPOSITED_TWICE: &str = "the same glycosidic atom deposited twice";
 pub(crate) const ALTERNATE_COPY: &str = "an alternate copy of";
 pub(crate) const UNPLACEABLE_CHAIN_END: &str = "deposited at a chain end";
+pub(crate) const OVERLAPPING_ATOM: &str = "it overlaps another heavy atom";
 pub(crate) const LEAVING_ANOMERIC_ATOM: &str = "the leaving anomeric atom";
+
+/// Polymer atoms deposited on top of another heavy atom (closer than
+/// [`crate::carbohydrate::COINCIDENT`]: 8R1C PRO CG 0.76 A from its CD, 1RZM
+/// MET CE of two chains 0.49 A apart) are not positions: the side-chain (or
+/// base) atom of the pair is removed and then rebuilt from the template and
+/// relaxed, like a missing atom.  Of two side-chain atoms, the one with the
+/// larger B-factor goes (else the later one).  Two backbone atoms are left;
+/// preparation refuses the overlap.
+fn remove_overlapping_side_chain_atoms(work: &mut Work, report: &mut FixReport) {
+    let limit = crate::carbohydrate::COINCIDENT;
+    let backbone = |residue: &WResidue, name: &str| match residue.kind {
+        ResidueKind::Protein => matches!(name, "N" | "CA" | "C" | "O"),
+        ResidueKind::Nucleic => matches!(
+            name,
+            "P" | "OP1" | "OP2" | "O5'" | "C5'" | "C4'" | "O4'" | "C3'" | "O3'" | "C2'" | "C1'"
+        ),
+        _ => true,
+    };
+    let mut grid = Grid::new(limit);
+    let mut sites = Vec::new();
+    for (r, residue) in work.residues.iter().enumerate() {
+        if !residue.is_polymer() {
+            continue;
+        }
+        for (a, atom) in residue.atoms.iter().enumerate() {
+            if !atom.is_hydrogen() {
+                grid.insert(sites.len(), atom.position);
+                sites.push((r, a));
+            }
+        }
+    }
+    let mut victims = std::collections::BTreeSet::new();
+    for (i, &(r, a)) in sites.iter().enumerate() {
+        let atom = &work.residues[r].atoms[a];
+        for j in grid.near(atom.position, limit) {
+            let (s, b) = sites[j];
+            let other = &work.residues[s].atoms[b];
+            if j <= i || distance(atom.position, other.position) >= limit {
+                continue;
+            }
+            let first = backbone(&work.residues[r], &atom.name);
+            let second = backbone(&work.residues[s], &other.name);
+            let victim = match (first, second) {
+                (true, true) => continue,
+                (true, false) => (s, b),
+                (false, true) => (r, a),
+                (false, false) if other.b_factor > atom.b_factor => (s, b),
+                (false, false) if atom.b_factor > other.b_factor => (r, a),
+                (false, false) => (s, b).max((r, a)),
+            };
+            victims.insert(victim);
+        }
+    }
+    for &(r, a) in victims.iter().rev() {
+        let residue = &mut work.residues[r];
+        let removed = residue.atoms.remove(a);
+        report.warnings.push(format!(
+            "{} {} removed: {OVERLAPPING_ATOM} (closer than {limit} A); rebuilt from the template",
+            residue.label(),
+            removed.name
+        ));
+        report.removed_atoms.push(ResidueAtoms {
+            residue: residue.label(),
+            atoms: vec![removed.name],
+        });
+    }
+}
 
 /// Keep one of two heterogen residues that are alternate copies of one group
 /// (see [`crate::carbohydrate::alternate_copies`]).

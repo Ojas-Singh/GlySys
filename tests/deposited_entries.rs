@@ -795,3 +795,33 @@ fn a_distorted_ketose_anomer_is_read_from_all_four_substituents() {
         .unwrap();
     assert_eq!(glycam_readings(&prepared), ["0SB + ROH"]);
 }
+
+/// Heavy atoms deposited on top of each other (1RZM: the CE of MET A211 and
+/// of MET B211 0.49 A apart) are not two positions: the repair rebuilds one
+/// side-chain atom from the template and relaxes it; without the repair the
+/// overlap is refused.
+#[test]
+fn an_overlapping_side_chain_atom_is_rebuilt() {
+    let pdb = include_str!("fixtures/prepare/1rzm_overlapping_methionines.pdb");
+    let prepared = builder(ComponentLibrary::new(), true)
+        .prepare_pdb_str(pdb)
+        .unwrap();
+    let find = |name: &str| {
+        (0..prepared.atom_count())
+            .find(|&a| label(&prepared, a) == name)
+            .unwrap()
+    };
+    let (a, b) = (
+        prepared.atoms()[find("A/MET211/CE")].position(),
+        prepared.atoms()[find("B/MET211/CE")].position(),
+    );
+    let d = ((a.x - b.x).powi(2) + (a.y - b.y).powi(2) + (a.z - b.z).powi(2)).sqrt();
+    assert!(d > 2.0, "CE-CE {d}");
+    assert!(prepared.report().warnings.iter().any(|w| matches!(w,
+        BuildWarning::StructureRepaired(m) if m.contains("MET/211 CE removed"))));
+    let error = builder(ComponentLibrary::new(), false)
+        .prepare_pdb_str(pdb)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("overlap"), "{error}");
+}

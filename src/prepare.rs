@@ -191,7 +191,9 @@ impl SystemBuilder {
             for (position, message) in removed.into_iter().enumerate() {
                 let warning = if message.contains(crate::fix::ALTERNATE_COPY) {
                     BuildWarning::AlternateLocationSelected(message)
-                } else if message.contains(crate::fix::UNPLACEABLE_CHAIN_END) {
+                } else if message.contains(crate::fix::UNPLACEABLE_CHAIN_END)
+                    || message.contains(crate::fix::OVERLAPPING_ATOM)
+                {
                     BuildWarning::StructureRepaired(message)
                 } else {
                     BuildWarning::DuplicateAtomRemoved(message)
@@ -236,6 +238,7 @@ impl SystemBuilder {
                     || warning.contains(crate::fix::LEAVING_ANOMERIC_ATOM)
                     || warning.contains(crate::fix::ALTERNATE_COPY)
                     || warning.contains(crate::fix::UNPLACEABLE_CHAIN_END)
+                    || warning.contains(crate::fix::OVERLAPPING_ATOM)
             })
             .cloned()
             .collect();
