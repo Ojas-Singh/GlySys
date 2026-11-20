@@ -225,7 +225,13 @@ impl SystemBuilder {
             options.altloc = None;
             // It names residues as the fixer named them (mmCIF: author fields).
             options.mmcif_identifiers = crate::MmcifIdentifiers::Auth;
-            let structure = crate::read_pdb_str(&repaired, &options)?;
+            let structure = match crate::read_pdb_str(&repaired, &options) {
+                // The repair removes crystal water (and the ions with it).
+                Err(BuildError::InvalidPdb(message)) if message.ends_with("contains no atoms") => {
+                    return Err(no_solute(None));
+                }
+                structure => structure?,
+            };
             let mut prepared = self.prepare_structure_with_hash(&structure, input_sha256)?;
             let warnings = &mut prepared.report.warnings;
             warnings.insert(0, BuildWarning::StructureRepaired(note));
@@ -305,6 +311,15 @@ impl SystemBuilder {
         let mut warnings = parsed.warnings.clone();
         let protonation_decisions = self.protonation_decisions(parsed, &mut warnings);
         let mut system = self.parameterize(parsed, &protonation_decisions, &mut warnings)?;
+        if system.atoms.is_empty() {
+            // Water and monatomic ions of the input are removed as existing
+            // solvent; a box of nothing but new solvent is not a system.
+            let removed = warnings
+                .iter()
+                .filter(|warning| matches!(warning, BuildWarning::ExistingSolventRemoved(_)))
+                .count();
+            return Err(no_solute(Some(removed)));
+        }
         let glycans = reported_glycans(parsed, &system, &warnings)?;
         let solute_charge = system.charge();
         let rounded_charge = solute_charge.round();
@@ -2314,6 +2329,20 @@ fn glycosyl(residue: &PdbResidue) -> bool {
                     && bonded(oxygen.position, carbon.position)
             })
     })
+}
+
+/// The refusal of an input that holds nothing but water and monatomic ions
+/// (`removed`: how many such residues were removed).
+fn no_solute(removed: Option<usize>) -> BuildError {
+    let count = removed.map_or(String::new(), |removed| {
+        format!(
+            " ({removed} residue{})",
+            if removed == 1 { "" } else { "s" }
+        )
+    });
+    BuildError::InvalidPdb(format!(
+        "no solute to prepare: the input holds only water and monatomic ions{count}, which preparation removes as existing solvent"
+    ))
 }
 
 /// Every atom has the mass of its element: the force field's mass for its

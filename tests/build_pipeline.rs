@@ -858,3 +858,38 @@ fn amber_topology_has_what_sander_reads() {
         ["%FORMAT(1a80)", "modified Bondi radii (mbondi2)"]
     );
 }
+
+/// Water and monatomic ions are removed from an input as existing solvent;
+/// an input holding nothing else is refused instead of giving an empty
+/// bundle ("Prepared 0 atoms").
+#[test]
+fn water_or_ions_alone_are_refused() {
+    let one_water = "\
+ATOM      1  O   HOH A   1       0.000   0.000   0.000  1.00  0.00           O
+ATOM      2  H1  HOH A   1       0.957   0.000   0.000  1.00  0.00           H
+ATOM      3  H2  HOH A   1      -0.240   0.927   0.000  1.00  0.00           H
+END
+";
+    let salt = "\
+HETATM    1 NA    NA A   1       0.000   0.000   0.000  1.00  0.00          NA
+HETATM    2 CL    CL A   2       6.000   0.000   0.000  1.00  0.00          CL
+END
+";
+    for repair in [false, true] {
+        for input in [one_water, salt] {
+            let error = SystemBuilder::new(BuildOptions {
+                padding_angstrom: 12.0,
+                add_ions: false,
+                repair,
+                ..BuildOptions::default()
+            })
+            .unwrap()
+            .prepare_pdb_str(input)
+            .unwrap_err();
+            assert!(
+                error.to_string().contains("no solute to prepare"),
+                "repair {repair}: {error}"
+            );
+        }
+    }
+}
