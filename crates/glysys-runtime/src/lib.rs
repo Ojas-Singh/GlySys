@@ -31,6 +31,9 @@ use std::time::Instant;
 #[cfg(target_arch = "wasm32")]
 use web_time::Instant;
 
+mod batch;
+pub use batch::{ReplicaBatchSession, batch_unsupported_reason};
+
 pub const RUNTIME_SCHEMA_VERSION: u32 = 2;
 pub const CHECKPOINT_SCHEMA_VERSION: u32 = 3;
 pub const WORKER_PROTOCOL_VERSION: u32 = 2;
@@ -77,6 +80,10 @@ pub struct ExecutionOptions {
     pub implicit_gpu_packet_steps: usize,
     pub explicit_gpu_tiled_nonbonded: bool,
     pub explicit_gpu_neighbor_skin_angstrom: f64,
+    /// Workgroups that share one block's tiles in the tiled pair kernel; 0
+    /// chooses from the number of blocks (of every replica of a batch). For
+    /// tuning, and for comparing a batch with single runs bitwise.
+    pub explicit_gpu_pair_splits: u32,
     pub cancellation_enabled: bool,
     pub profile_gpu_timing: bool,
 }
@@ -94,6 +101,7 @@ impl Default for ExecutionOptions {
             implicit_gpu_packet_steps: glysys_gpu::dynamics::LF_MIDDLE_PACKET_STEPS,
             explicit_gpu_tiled_nonbonded: false,
             explicit_gpu_neighbor_skin_angstrom: 1.5,
+            explicit_gpu_pair_splits: 0,
             cancellation_enabled: true,
             profile_gpu_timing: false,
         }
@@ -971,6 +979,7 @@ impl SimulationSession {
             if protocol.has_npt() {
                 packing.tile_density_headroom = GPU_NPT_DENSITY_HEADROOM;
             }
+            packing.pair_list_splits = options.explicit_gpu_pair_splits;
             let pair_capacity_scale = ((cutoff + neighbor_skin) / (cutoff + 1.5)).powi(3);
             let max_pairs = ((simulation
                 .pair_count()
@@ -1340,6 +1349,7 @@ impl SimulationSession {
         if protocol.has_npt() {
             packing.tile_density_headroom = GPU_NPT_DENSITY_HEADROOM;
         }
+        packing.pair_list_splits = options.explicit_gpu_pair_splits;
         let pair_capacity_scale = ((cutoff + neighbor_skin) / (cutoff + 1.5)).powi(3);
         let max_pairs = ((simulation
             .pair_count()

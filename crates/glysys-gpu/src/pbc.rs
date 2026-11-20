@@ -1750,6 +1750,12 @@ impl ResidentPbc {
     /// are uploaded separately with [`Self::set_coordinates`], so callers can
     /// initialize forces first and then start the asynchronous step loop.
     pub fn set_velocities(&self, velocities: &[Vec3]) -> Result<(), Error> {
+        self.set_replica_velocities(0, velocities)
+    }
+
+    /// [`Self::set_velocities`] for one replica of a batch, with the same
+    /// per-atom seed convention.
+    pub fn set_replica_velocities(&self, replica: u32, velocities: &[Vec3]) -> Result<(), Error> {
         let rng_words: Vec<u32> = (0..self.n as usize)
             .map(|i| {
                 // Per-atom state words make the OU thermostat reproducible
@@ -1759,7 +1765,7 @@ impl ResidentPbc {
                 0x9E37_79B9u32.wrapping_add((i as u32).wrapping_mul(0x6D2B_79F5))
             })
             .collect();
-        self.set_velocities_with_rng(velocities, &rng_words)
+        self.set_replica_velocities_with_rng(replica, velocities, &rng_words)
     }
 
     /// Upload velocities together with the exact per-atom RNG words from a
