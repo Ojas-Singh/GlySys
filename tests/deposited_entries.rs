@@ -781,3 +781,17 @@ fn impropers_follow_tleap() {
     assert!(sulfamates >= 2);
     assert_eq!(n2, sulfamates);
 }
+
+/// D22: 3GVJ's beta-Neu5Ac (SLB) has a distorted C2 whose in-residue triple
+/// (C1, C3, O6) is nearly flat with the alpha sign; the triples with O2 give
+/// beta clearly.  The anomer is read from all four substituents (it was
+/// prepared alpha).
+#[test]
+fn a_distorted_ketose_anomer_is_read_from_all_four_substituents() {
+    let prepared = builder(ComponentLibrary::new(), false)
+        .prepare_pdb_str(include_str!(
+            "fixtures/prepare/3gvj_distorted_sialic_acid.pdb"
+        ))
+        .unwrap();
+    assert_eq!(glycam_readings(&prepared), ["0SB + ROH"]);
+}

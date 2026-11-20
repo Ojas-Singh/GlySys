@@ -1531,7 +1531,28 @@ impl Core {
                 undetermined = true;
                 continue;
             };
-            let volume = chiral_volume(input.positions[mapping[centre.atom]], a, b, c);
+            let at = input.positions[mapping[centre.atom]];
+            let mut volume = chiral_volume(at, a, b, c);
+            // A centre read from three atoms of the residue that also bonds
+            // an atom of another residue (a ketose's anomeric carbon: C2 of
+            // a sialic acid bonds C1, C3 and O6 in the residue) has four
+            // substituents: read it from all four triples (the three with
+            // the outside atom D have the opposite sign), so one triple left
+            // nearly flat by a distorted model does not decide (3GVJ: the
+            // (C1, C3, O6) volume is -0.46 A^3 where the other triples give
+            // +-2.8 A^3 for beta).
+            if centre
+                .references
+                .iter()
+                .all(|reference| matches!(reference, Reference::Atom(_)))
+                && let Some(&d) = partner[centre.atom].first()
+            {
+                volume = (volume
+                    - chiral_volume(at, a, b, d)
+                    - chiral_volume(at, a, d, c)
+                    - chiral_volume(at, d, b, c))
+                    / 4.0;
+            }
             if volume.abs() < MIN_CHIRAL_VOLUME {
                 undetermined = true; // too distorted to read
                 continue;

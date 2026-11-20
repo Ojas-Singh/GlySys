@@ -1,0 +1,24 @@
+REMARK   1 CUT FROM PDB 3GVJ: B/SLB/1, BETA-NEU5AC WITH A DISTORTED C2: THE (C1, C3, O6)
+REMARK   1 TRIPLE IS NEARLY FLAT (-0.46 A3), THE TRIPLES WITH O2 GIVE BETA (+-2.8 A3)
+HETATM 5427  C1  SLB B   1      52.963  -5.363 -18.086  0.60 36.70           C  
+HETATM 5428  C2  SLB B   1      52.410  -5.622 -19.470  0.30 36.62           C  
+HETATM 5429  C3  SLB B   1      53.181  -5.146 -20.702  0.10 36.57           C  
+HETATM 5430  C4  SLB B   1      53.284  -6.271 -21.729  0.10 36.44           C  
+HETATM 5431  C5  SLB B   1      51.978  -7.057 -21.912  0.10 36.37           C  
+HETATM 5432  C6  SLB B   1      50.831  -6.603 -21.004  0.50 36.21           C  
+HETATM 5433  C7  SLB B   1      50.182  -5.321 -21.547  0.80 35.90           C  
+HETATM 5434  C8  SLB B   1      49.587  -4.409 -20.462  1.00 35.08           C  
+HETATM 5435  C9  SLB B   1      49.982  -2.942 -20.636  1.00 35.25           C  
+HETATM 5436  C10 SLB B   1      53.174  -9.096 -22.530  0.10 36.35           C  
+HETATM 5437  C11 SLB B   1      53.343 -10.562 -22.189  0.10 36.31           C  
+HETATM 5438  N5  SLB B   1      52.240  -8.474 -21.695  0.10 36.34           N  
+HETATM 5439  O1A SLB B   1      53.661  -4.341 -17.909  0.30 36.51           O  
+HETATM 5440  O1B SLB B   1      52.695  -6.180 -17.176  0.30 36.73           O  
+HETATM 5441  O2  SLB B   1      53.249  -6.785 -19.467  0.60 36.81           O  
+HETATM 5442  O4  SLB B   1      53.685  -5.713 -22.995  0.10 36.52           O  
+HETATM 5443  O6  SLB B   1      51.294  -6.505 -19.648  0.20 36.55           O  
+HETATM 5444  O7  SLB B   1      51.165  -4.626 -22.324  0.90 36.63           O  
+HETATM 5445  O8  SLB B   1      48.159  -4.570 -20.402  1.00 32.42           O  
+HETATM 5446  O9  SLB B   1      48.941  -2.200 -21.278  1.00 35.66           O  
+HETATM 5447  O10 SLB B   1      53.803  -8.522 -23.488  0.10 36.31           O  
+END
