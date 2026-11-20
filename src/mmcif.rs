@@ -1254,6 +1254,35 @@ covale1 covale A ASP 1 CA ? ? 1_555 A GLY 2 N ? B AAA 10001 AAA 10001 1_555 1.55
     }
 
     #[test]
+    fn ligand_bonds_follow_covalent_radii() {
+        let atom = |id: u64, name: &str, element: &str, x: f64| ViewAtom {
+            hetero: true,
+            id,
+            name: name.into(),
+            altloc: None,
+            residue_name: "LIG".into(),
+            chain: "A".into(),
+            number: 1,
+            insertion_code: None,
+            position: Vec3 { x, y: 0.0, z: 0.0 },
+            occupancy: 1.0,
+            b_factor: 0.0,
+            element: element.into(),
+            charge: 0,
+        };
+        // O...O at 1.90 A (a strained contact), C-SE at 1.95 A, C-H at 1.09 A.
+        let atoms = [
+            atom(1, "O1", "O", 0.0),
+            atom(2, "O5", "O", 1.90),
+            atom(3, "CG", "C", 10.0),
+            atom(4, "SE", "SE", 11.95),
+            atom(5, "C1", "C", 20.0),
+            atom(6, "H1", "H", 21.09),
+        ];
+        assert_eq!(heterogen_bonds(&atoms), [(3, 4), (5, 6)]);
+    }
+
+    #[test]
     fn glycan_view_of_mmcif_names_sites_as_the_input() {
         let (_, view) = read_model_and_view(CIF, 1, None, MmcifIdentifiers::Auth).unwrap();
         let glycans = view.glycan_reports().unwrap();
