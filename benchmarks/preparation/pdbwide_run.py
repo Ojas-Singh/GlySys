@@ -1,0 +1,260 @@
+#!/usr/bin/env python3
+"""Run `glysysbuilder prepare --fix` on PDB entries that contain carbohydrates.
+
+Entries come from `pdbwide_list.py` (its random order, so any prefix is a
+uniform random sample). For each entry the PDB-format file is downloaded
+from files.rcsb.org (entries without one are recorded as mmCIF-only), the
+carbohydrate residues of its first model are counted from the CCD saccharide
+table, and GlySys prepares it from the raw file:
+
+    glysysbuilder prepare ID.pdb --fix --no-water -o OUT --ccd-cache CCD --offline
+
+(`--solvated` drops `--no-water` to time the whole path.) One JSON line per
+entry is appended to the results file; finished entries are skipped, so the
+run can be stopped and resumed. The prepared bundle is deleted after its
+manifest has been read.
+
+    pdbwide_run.py --entries entries.json --results run.jsonl --glysys BIN \
+        --ccd-cache ccd/cache --saccharides ccd/saccharides.json --pdb-dir pdb \
+        [--workers 6] [--limit N] [--set order|lectins] [--timeout 1800] [--solvated]
+"""
+import argparse
+import gzip
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from pathlib import Path
+
+GLYCAM_NOTE = re.compile(
+    r"^(?P<chain>[^/]*)/(?P<name>[^/]+)/(?P<number>-?\d+)(?P<icode>.?)\s*: read from its atoms as GLYCAM "
+    r"(?P<template>\S+?)(?: \+ (?P<fragments>[^;]+))?(?:;(?P<rest>.*))?$")
+SMALL_MOLECULE = re.compile(r"^(?P<chain>[^/]*)/(?P<name>[^/]+)/(?P<number>-?\d+)(?P<icode>.?)\s*: (?P<what>.*)$")
+
+
+def download(pdb_id, pdb_dir):
+    """Path of the gzipped PDB-format file, or None when the RCSB has none."""
+    path = Path(pdb_dir) / f"{pdb_id}.pdb.gz"
+    missing = Path(pdb_dir) / f"{pdb_id}.missing"
+    if path.exists():
+        return path
+    if missing.exists():
+        return None
+    for attempt in range(4):
+        try:
+            with urllib.request.urlopen(f"https://files.rcsb.org/download/{pdb_id}.pdb.gz", timeout=300) as response:
+                data = response.read()
+            tmp = path.with_suffix(".part")
+            tmp.write_bytes(data)
+            tmp.rename(path)
+            return path
+        except urllib.error.HTTPError as error:
+            if error.code == 404:
+                missing.write_text("404\n")
+                return None
+            time.sleep(5 * (attempt + 1))
+        except Exception:
+            time.sleep(5 * (attempt + 1))
+    raise RuntimeError(f"download of {pdb_id} failed")
+
+
+def input_census(text, saccharides):
+    """Residues, atoms and carbohydrate residues of the first model."""
+    residues, sugars, atoms, hetero = set(), {}, 0, set()
+    for line in text.splitlines():
+        if line.startswith("ENDMDL"):
+            break
+        if not line.startswith(("ATOM  ", "HETATM")):
+            continue
+        if line[16] not in (" ", "A", "1"):
+            continue
+        atoms += 1
+        key = (line[21], line[22:26].strip(), line[26].strip())
+        name = line[17:20].strip()
+        residues.add(key)
+        if name in saccharides:
+            sugars[key] = name
+        elif line.startswith("HETATM") and name not in ("HOH", "DOD"):
+            hetero.add((key, name))
+    hetero_names = {}
+    for _, name in hetero:
+        hetero_names[name] = hetero_names.get(name, 0) + 1
+    return {"atoms_model1": atoms, "residues_model1": len(residues), "saccharide_residues": len(sugars),
+            "saccharide_names": sorted(set(sugars.values())), "other_hetero_residues": hetero_names}
+
+
+def parse_manifest(manifest, saccharides):
+    glycam, sage, warnings = [], [], {}
+    for warning in manifest.get("warnings", []):
+        code, message = warning.get("code"), warning.get("message") or ""
+        warnings[code] = warnings.get(code, 0) + 1
+        if code == "glycan_name_normalized":
+            match = GLYCAM_NOTE.match(message)
+            if match:
+                rest = match.group("rest") or ""
+                glycam.append({
+                    "chain": match.group("chain"), "name": match.group("name"),
+                    "number": match.group("number"), "icode": match.group("icode").strip(),
+                    "template": match.group("template"), "fragments": (match.group("fragments") or "").split(" + ")
+                    if match.group("fragments") else [],
+                    "anomer_from_name": "residue name decided" in rest or "the residue name gives" in rest,
+                    "rebuilt_o1": "rebuilt as ROH" in rest,
+                })
+        elif code == "small_molecule_parameterized":
+            match = SMALL_MOLECULE.match(message)
+            if match:
+                sage.append({"chain": match.group("chain"), "name": match.group("name"),
+                             "number": match.group("number"), "what": match.group("what"),
+                             "saccharide": match.group("name") in saccharides})
+    return {
+        "total_atoms": manifest.get("total_atoms"), "solute_atoms": manifest.get("solute_atoms"),
+        "residues": manifest.get("residues"), "solute_charge": manifest.get("solute_charge"),
+        "waters": manifest.get("waters"), "sodium": manifest.get("sodium_ions"), "chloride": manifest.get("chloride_ions"),
+        "box": manifest.get("box_angstrom"),
+        "glycans": [{"wurcs": g.get("wurcs"), "glycam": g.get("glycam"), "site": g.get("attachment_site"),
+                     "residues": g.get("residue_count")} for g in manifest.get("glycans", [])],
+        "glycam_residues": glycam, "sage_residues": sage, "warning_counts": warnings,
+        "unsupported_residues": manifest.get("unsupported_residues"),
+        "structure_repaired": next((w["message"] for w in manifest.get("warnings", [])
+                                    if w.get("code") == "structure_repaired"), None),
+    }
+
+
+def run_entry(job):
+    pdb_id, args = job
+    row = {"id": pdb_id}
+    started = time.time()
+    try:
+        path = download(pdb_id, args["pdb_dir"])
+    except Exception as error:
+        row.update(status="download_failed", error=str(error))
+        return row
+    if path is None:
+        row.update(status="mmcif_only")
+        return row
+    text = gzip.decompress(path.read_bytes()).decode("utf-8", errors="replace")
+    row["input"] = input_census(text, args["saccharides"])
+    work = Path(tempfile.mkdtemp(prefix=f"pb-{pdb_id}-", dir=args["tmp"]))
+    try:
+        source = work / f"{pdb_id}.pdb"
+        source.write_text(text)
+        out = work / "out"
+        command = [args["glysys"], "prepare", str(source), "--fix", "-o", str(out),
+                   "--ccd-cache", args["ccd_cache"], "--offline"]
+        if not args["solvated"]:
+            command.append("--no-water")
+        timing = work / "time.txt"
+        full = ["/usr/bin/time", "-f", "%e %U %S %M", "-o", str(timing)] + command
+        row["command"] = " ".join(command[:2] + [f"{pdb_id}.pdb"] + command[3:4] + ["-o", "OUT"] + command[6:])
+        t0 = time.time()
+        process = subprocess.Popen(full, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                   start_new_session=True)
+        try:
+            stdout, stderr = process.communicate(timeout=args["timeout"])
+            code = process.returncode
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGKILL)  # the whole group: `time` and glysysbuilder
+            process.communicate()
+            code, stdout, stderr = None, "", ""
+        row["seconds"] = round(time.time() - t0, 3)
+        if timing.exists():
+            parts = timing.read_text().split()
+            try:
+                row["max_rss_kb"] = int(parts[-1])
+                row["cpu_seconds"] = round(float(parts[-3]) + float(parts[-2]), 3)  # user + system
+            except (ValueError, IndexError):
+                pass
+            if "signal" in timing.read_text():
+                row["time_note"] = timing.read_text().strip()[:200]
+        row["exit_code"] = code
+        row["stderr_tail"] = "\n".join(stderr.strip().splitlines()[-12:])[-3000:]
+        row["stdout_tail"] = stdout.strip()[-500:]
+        if code is None:
+            row["status"] = "timeout"
+        elif code == 0 and (out / "manifest.json").exists():
+            row["status"] = "ok"
+            row["result"] = parse_manifest(json.loads((out / "manifest.json").read_text()), args["saccharides"])
+        else:
+            row["status"] = "panic" if "panicked at" in stderr else "error"
+            error_lines = [line for line in stderr.splitlines() if line.startswith("Error:")]
+            row["error"] = error_lines[-1][:2000] if error_lines else (stderr.strip().splitlines() or [f"exit {code}"])[-1][:2000]
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    row["wall_seconds"] = round(time.time() - started, 3)
+    return row
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--entries", required=True)
+    parser.add_argument("--results", required=True)
+    parser.add_argument("--glysys", required=True)
+    parser.add_argument("--ccd-cache", required=True)
+    parser.add_argument("--saccharides", required=True)
+    parser.add_argument("--pdb-dir", required=True)
+    parser.add_argument("--tmp", default=tempfile.gettempdir())
+    parser.add_argument("--workers", type=int, default=6)
+    parser.add_argument("--limit", type=int, help="process only the first N entries of the set")
+    parser.add_argument("--set", choices=["order", "lectins"], default="order")
+    parser.add_argument("--timeout", type=float, default=1800)
+    parser.add_argument("--solvated", action="store_true")
+    parser.add_argument("--stop-file", help="stop submitting new entries when this file exists")
+    args = parser.parse_args()
+    entries = json.loads(Path(args.entries).read_text())
+    ids = entries["order"] if args.set == "order" else entries["lectin_reference_entries"]
+    if args.limit:
+        ids = ids[:args.limit]
+    done = set()
+    results = Path(args.results)
+    if results.exists():
+        for line in results.read_text().splitlines():
+            if line.strip():
+                done.add(json.loads(line)["id"])
+    todo = [pdb_id for pdb_id in ids if pdb_id not in done]
+    Path(args.pdb_dir).mkdir(parents=True, exist_ok=True)
+    Path(args.tmp).mkdir(parents=True, exist_ok=True)
+    saccharides = set(json.loads(Path(args.saccharides).read_text()))
+    shared = {"pdb_dir": args.pdb_dir, "glysys": str(Path(args.glysys).resolve()), "ccd_cache": str(Path(args.ccd_cache).resolve()),
+              "saccharides": saccharides, "timeout": args.timeout, "solvated": args.solvated, "tmp": args.tmp}
+    print(f"{len(ids)} entries in the set, {len(done)} done, {len(todo)} to run with {args.workers} workers", flush=True)
+    counts = {}
+    with ProcessPoolExecutor(max_workers=args.workers) as pool, results.open("a") as sink:
+        pending = set()
+        queue = iter(todo)
+
+        def submit():
+            if args.stop_file and Path(args.stop_file).exists():
+                return False
+            pdb_id = next(queue, None)
+            if pdb_id is None:
+                return False
+            pending.add(pool.submit(run_entry, (pdb_id, shared)))
+            return True
+
+        for _ in range(args.workers * 2):
+            if not submit():
+                break
+        while pending:
+            finished = next(as_completed(pending))
+            pending.discard(finished)
+            row = finished.result()
+            row["meta"] = entries["meta"].get(row["id"])
+            sink.write(json.dumps(row) + "\n")
+            sink.flush()
+            counts[row["status"]] = counts.get(row["status"], 0) + 1
+            total = sum(counts.values())
+            if total % 50 == 0:
+                print(f"{total}/{len(todo)} {counts}", flush=True)
+            submit()
+    print(f"finished: {counts}", flush=True)
+
+
+if __name__ == "__main__":
+    main()
