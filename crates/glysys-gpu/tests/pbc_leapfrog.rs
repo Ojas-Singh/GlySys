@@ -81,7 +81,7 @@ fn protocol(electrostatics: ElectrostaticsModel, ensemble: Ensemble) -> Simulati
         temperature_coupling_interval: Some(5),
         pressure_coupling_interval: Some(4),
         com_removal_interval: Some(10),
-        // a power-of-two mesh: the one both engines evaluate identically
+        // one mesh for both engines (power-of-two sizes are no longer needed)
         pme_grid: Some([32, 32, 32]),
         minimization_iterations: 200,
         save_every: 1_000_000,

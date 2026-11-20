@@ -62,7 +62,8 @@ fn leapfrog(steps: usize) -> SimulationProtocol {
         com_groups: vec!["WAT".into(), "System_&_!WAT".into()],
         dispersion_correction: true,
         cutoff_angstrom: Some(9.0),
-        // the GPU transforms a power-of-two mesh, so both engines use one
+        // one mesh both engines take as it is (any 2-3-5-7 size since the
+        // mixed-radix GPU transform)
         pme_grid: Some([32, 32, 32]),
         rf_dielectric: None,
         ..lf_middle(steps)
