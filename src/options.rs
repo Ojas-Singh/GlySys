@@ -175,6 +175,9 @@ impl std::fmt::Debug for BuildOptions {
             out.field("mass_repartition_factor", &self.mass_repartition_factor)
                 .field("mass_repartition_water", &self.mass_repartition_water);
         }
+        if self.mmcif_identifiers != MmcifIdentifiers::Auth {
+            out.field("mmcif_identifiers", &self.mmcif_identifiers);
+        }
         out.finish()
     }
 }
