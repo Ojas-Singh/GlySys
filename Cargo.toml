@@ -37,6 +37,10 @@ clap = { version = "4.5", features = ["derive"] }
 # the coordinates. Builds use the tagged crabWURCS repository; `cargo publish`
 # substitutes the matching crates.io release.
 crabwurcs = { git = "https://github.com/Ojas-Singh/crabWURCS", tag = "v0.3.3", version = "0.3.3", default-features = false }
+# gzip input (`.pdb.gz`, `.cif.gz`): flate2 with its pure-Rust miniz_oxide
+# backend (MIT/Apache-2.0), already in the tree through pdbtbx, so it adds no
+# crate and builds for WebAssembly.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 sha2 = "0.10"

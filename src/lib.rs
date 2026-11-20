@@ -5,13 +5,16 @@
 
 mod amber_data;
 mod carbohydrate;
+mod cif;
 mod ecc;
 mod error;
 mod fix;
 mod forcefield;
+mod glycan_view;
 mod hmr;
 pub mod io;
 mod ligand;
+mod mmcif;
 mod model;
 mod options;
 mod pdb;
@@ -31,7 +34,10 @@ pub use fix::{
 };
 pub use hmr::{DEFAULT_MASS_REPARTITION_FACTOR, HYDROGEN_MASS_AMU, MassRepartitionReport};
 pub use model::{Angle, Atom, Bond, Dihedral, ParameterizedSystem, PreparedSystem, Residue, Vec3};
-pub use options::{BuildOptions, Counterion, ForceFieldProfile, ProtonationOverrides};
+pub use options::{
+    BuildOptions, Counterion, ForceFieldProfile, MmcifIdentifiers, ProtonationOverrides,
+    StructureFormat,
+};
 pub use prepare::SystemBuilder;
 pub use report::{BoxContact, BuildReport, GlycanReport, ResidueRef};
 pub use smirnoff::{
@@ -41,5 +47,5 @@ pub use smirnoff::{
 pub use structure::{
     AppendMap, AtomId, GlycanTree, GlycosylationSite, ResidueAnnotation, ResidueId, Structure,
     StructureAtom, StructureAtomRef, StructureResidue, SystemMetadata, read_pdb, read_pdb_str,
-    write_pdb, write_pdb_string,
+    write_mmcif, write_mmcif_string, write_pdb, write_pdb_string,
 };

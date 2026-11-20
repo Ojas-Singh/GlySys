@@ -155,6 +155,20 @@ impl ParameterizedSystem {
         crate::writers::write_pdb_system(&self.system)
     }
 
+    /// The system as PDBx/mmCIF, with every identifier exact.
+    pub fn mmcif_string(&self) -> String {
+        crate::writers::write_mmcif_system(&self.system, "glysys")
+    }
+
+    /// Why `system.pdb` cannot hold the solute exactly (more than 99,999
+    /// atoms, chain identifiers longer than one character, residue numbers
+    /// beyond -999..9999, long residue or atom names, coordinates beyond
+    /// the PDB columns); empty when it can. The bundle then also holds
+    /// `system.cif`.
+    pub fn pdb_limits(&self) -> Vec<String> {
+        crate::writers::pdb_limits(&self.system)
+    }
+
     pub fn atoms(&self) -> &[Atom] {
         &self.system.atoms
     }
@@ -332,6 +346,7 @@ impl ParameterizedSystem {
         let directory = directory.as_ref();
         let targets = [
             "system.pdb",
+            "system.cif",
             "system.prmtop",
             "system.inpcrd",
             "system.top",
@@ -368,6 +383,15 @@ impl ParameterizedSystem {
             ),
             ("system.snapshot.json", self.snapshot_json()?),
         ];
+        // PDB cannot hold the solute: the exact identifiers go to mmCIF.
+        let mmcif = !self.pdb_limits().is_empty();
+        if mmcif {
+            outputs.insert(1, ("system.cif", self.mmcif_string()));
+        } else if directory.join("system.cif").exists() {
+            // A replaced bundle must not keep an earlier run's mmCIF.
+            std::fs::remove_file(directory.join("system.cif"))
+                .map_err(crate::error::write_error(directory.join("system.cif")))?;
+        }
         let mut manifest = self.report.clone();
         manifest.output_sha256 = outputs
             .iter()
@@ -413,6 +437,9 @@ impl ParameterizedSystem {
             ),
             ("system.snapshot.json".to_string(), self.snapshot_json()?),
         ];
+        if !self.pdb_limits().is_empty() {
+            outputs.insert(1, ("system.cif".to_string(), self.mmcif_string()));
+        }
         let mut manifest = self.report.clone();
         manifest.output_sha256 = outputs
             .iter()

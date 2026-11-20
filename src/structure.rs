@@ -1045,15 +1045,15 @@ fn key_to_residue_id(key: &ResidueKey) -> ResidueId {
     }
 }
 
-/// Parse a PDB file into an editable in-memory structure.
+/// Parse a PDB or mmCIF file (gzipped or not) into an editable in-memory
+/// structure.
 pub fn read_pdb(path: impl AsRef<Path>, options: &BuildOptions) -> Result<Structure> {
-    let path = path.as_ref();
-    let contents =
-        std::fs::read_to_string(path).map_err(crate::error::read_error(path.to_path_buf()))?;
+    let contents = crate::io::read_structure_text(path)?;
     read_pdb_str(&contents, options)
 }
 
-/// Parse PDB text into an editable in-memory structure.
+/// Parse PDB or mmCIF text (recognized by its content) into an editable
+/// in-memory structure.
 pub fn read_pdb_str(contents: &str, options: &BuildOptions) -> Result<Structure> {
     crate::pdb::parse(contents, options).map(Structure::from_parsed)
 }
@@ -1065,7 +1065,125 @@ pub fn write_pdb(structure: &Structure, path: impl AsRef<Path>) -> Result<()> {
         .map_err(crate::error::write_error(path.to_path_buf()))
 }
 
-/// Serialize an unparameterized structure as PDB text.
+/// Write an unparameterized structure as PDBx/mmCIF.
+pub fn write_mmcif(structure: &Structure, path: impl AsRef<Path>) -> Result<()> {
+    let path = path.as_ref();
+    std::fs::write(path, write_mmcif_string(structure))
+        .map_err(crate::error::write_error(path.to_path_buf()))
+}
+
+/// Serialize an unparameterized structure as PDBx/mmCIF: every identifier
+/// exact (long chain IDs, large residue numbers and serials), LINK records
+/// as `covale` and disulfides as `disulf` `_struct_conn` rows, the other
+/// explicit bonds as `_glysys_conect` (what CONECT holds in PDB output).
+pub fn write_mmcif_string(structure: &Structure) -> String {
+    use crate::writers::mmcif::{CifAtom, CifCell, CifConnection};
+    let residues = &structure.parsed.residues;
+    let mut index_of_serial = BTreeMap::new();
+    let mut atoms = Vec::new();
+    let mut polymer_next = BTreeMap::<&str, usize>::new();
+    for residue in residues {
+        let polymer = crate::pdb::PROTEIN_RESIDUES.contains(&residue.reference.name.as_str())
+            || crate::pdb::NUCLEIC_RESIDUES.contains(&residue.reference.name.as_str());
+        let polymer_index = polymer.then(|| {
+            let next = polymer_next
+                .entry(residue.reference.chain.as_str())
+                .or_default();
+            *next += 1;
+            *next - 1
+        });
+        for atom in &residue.atoms {
+            index_of_serial.insert(atom.serial, atoms.len());
+            atoms.push(CifAtom {
+                hetero: !crate::pdb::PROTEIN_RESIDUES.contains(&residue.reference.name.as_str()),
+                name: &atom.name,
+                altloc: None,
+                residue_name: &residue.reference.name,
+                chain: &residue.reference.chain,
+                number: residue.reference.number,
+                insertion_code: residue.reference.insertion_code,
+                polymer_index,
+                position: [atom.position.x, atom.position.y, atom.position.z],
+                occupancy: atom.occupancy,
+                b_factor: atom.b_factor,
+                element: &atom.element,
+                charge: 0,
+            });
+        }
+    }
+    let find = |key: &ResidueKey, name: &str| {
+        residues
+            .iter()
+            .find(|residue| {
+                residue.reference.chain == key.chain
+                    && residue.reference.number == key.number
+                    && residue.reference.insertion_code == key.insertion_code
+            })?
+            .atoms
+            .iter()
+            .find(|atom| atom.name == name)
+            .and_then(|atom| index_of_serial.get(&atom.serial).copied())
+    };
+    let mut connections = Vec::new();
+    let mut declared = BTreeSet::new();
+    let declared_links = structure
+        .parsed
+        .links
+        .iter()
+        .map(|link| {
+            (
+                "covale",
+                &link.first,
+                link.first_atom.as_str(),
+                &link.second,
+                link.second_atom.as_str(),
+            )
+        })
+        .chain(
+            structure
+                .parsed
+                .ssbonds
+                .iter()
+                .map(|(first, second)| ("disulf", first, "SG", second, "SG")),
+        );
+    for (kind, first, first_atom, second, second_atom) in declared_links {
+        if let (Some(a), Some(b)) = (find(first, first_atom), find(second, second_atom)) {
+            let (pa, pb) = (atoms[a].position, atoms[b].position);
+            let distance =
+                ((pa[0] - pb[0]).powi(2) + (pa[1] - pb[1]).powi(2) + (pa[2] - pb[2]).powi(2))
+                    .sqrt();
+            declared.insert((a.min(b), a.max(b)));
+            connections.push(CifConnection {
+                kind,
+                first: a,
+                second: b,
+                distance,
+            });
+        }
+    }
+    let bonds = structure
+        .parsed
+        .conect
+        .iter()
+        .filter_map(|(first, second)| {
+            Some((*index_of_serial.get(first)?, *index_of_serial.get(second)?))
+        })
+        .filter(|(a, b)| !declared.contains(&(*a.min(b), *a.max(b))))
+        .collect::<Vec<_>>();
+    let cell = structure.parsed.cell.as_ref().map(|cell| CifCell {
+        lengths: cell.lengths,
+        angles: cell.angles,
+        space_group: cell.space_group.clone(),
+        z: cell.z,
+    });
+    crate::writers::mmcif::write("glysys", &[], cell.as_ref(), &atoms, &connections, &bonds)
+}
+
+/// Serialize an unparameterized structure as PDB text. PDB columns cannot
+/// hold chain identifiers longer than one character (the first is
+/// written), residue numbers beyond -999..9999 or more than 99,999 atoms;
+/// use [`write_mmcif_string`] for those. Coordinates that do not fit eight
+/// columns lose decimals rather than shift the columns.
 pub fn write_pdb_string(structure: &Structure) -> String {
     let mut output = String::new();
     for link in &structure.parsed.links {
@@ -1080,18 +1198,19 @@ pub fn write_pdb_string(structure: &Structure) -> String {
         for atom in &residue.atoms {
             let insertion = atom.insertion_code.unwrap_or(' ');
             let element = format!("{:>2}", atom.element);
+            let fixed = crate::glycan_view::fixed;
             output.push_str(&format!(
-                "{record}{:>5} {:<4} {:>3} {:1}{:>4}{insertion}   {:>8.3}{:>8.3}{:>8.3}{:>6.2}{:>6.2}          {element}\n",
+                "{record}{:>5} {:<4} {:>3} {:1}{:>4}{insertion}   {}{}{}{}{}          {element}\n",
                 atom.serial,
                 atom.name,
                 residue.reference.name,
-                residue.reference.chain,
+                residue.reference.chain.chars().next().unwrap_or(' '),
                 residue.reference.number,
-                atom.position.x,
-                atom.position.y,
-                atom.position.z,
-                atom.occupancy,
-                atom.b_factor,
+                fixed(atom.position.x, 8, 3),
+                fixed(atom.position.y, 8, 3),
+                fixed(atom.position.z, 8, 3),
+                fixed(atom.occupancy, 6, 2),
+                fixed(atom.b_factor, 6, 2),
             ));
         }
         let chain_ends = structure

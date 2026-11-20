@@ -83,6 +83,7 @@ impl SystemBuilder {
         crate::StructureFixer::new(crate::FixOptions {
             model: self.options.model,
             altloc: self.options.altloc,
+            mmcif_identifiers: self.options.mmcif_identifiers,
             ..crate::FixOptions::default()
         })?
         .component_requests(contents)
@@ -90,16 +91,14 @@ impl SystemBuilder {
 
     pub fn prepare_pdb(&self, path: impl AsRef<Path>) -> Result<ParameterizedSystem> {
         let path = path.as_ref();
-        let contents =
-            std::fs::read_to_string(path).map_err(crate::error::read_error(path.to_path_buf()))?;
+        let contents = crate::io::read_structure_text(path)?;
         self.prepare_pdb_str(&contents)
     }
 
     /// Parse, classify, and validate an input without solvating or writing files.
     pub fn inspect_pdb(&self, path: impl AsRef<Path>) -> Result<BuildReport> {
         let path = path.as_ref();
-        let contents =
-            std::fs::read_to_string(path).map_err(crate::error::read_error(path.to_path_buf()))?;
+        let contents = crate::io::read_structure_text(path)?;
         self.inspect_pdb_str(&contents)
     }
 
@@ -186,6 +185,8 @@ impl SystemBuilder {
             let mut options = self.options.clone();
             options.model = 1;
             options.altloc = None;
+            // It names residues as the fixer named them (mmCIF: author fields).
+            options.mmcif_identifiers = crate::MmcifIdentifiers::Auth;
             let structure = crate::read_pdb_str(&repaired, &options)?;
             let mut prepared = self.prepare_structure_with_hash(&structure, input_sha256)?;
             prepared
@@ -204,6 +205,7 @@ impl SystemBuilder {
         let fixer = crate::StructureFixer::new(crate::FixOptions {
             model: self.options.model,
             altloc: self.options.altloc,
+            mmcif_identifiers: self.options.mmcif_identifiers,
             protonation: self.options.protonation.clone(),
             missing_residues: crate::MissingResidues::Internal,
             keep_water: false,
@@ -862,7 +864,7 @@ fn reported_glycans(
     if !rebuilt {
         return Ok(parsed.glycans.clone());
     }
-    let mut prepared = pdb::prepared_glycan_reports(&crate::writers::write_pdb_system(system))?;
+    let mut prepared = pdb::system_glycan_reports(system)?;
     if prepared.len() == parsed.glycans.len() {
         for (glycan, input) in prepared.iter_mut().zip(&parsed.glycans) {
             glycan.attachment_site.clone_from(&input.attachment_site);
@@ -1588,6 +1590,16 @@ fn inferred_glycosylation_links(
     declared: &[DeclaredAtomBond],
 ) -> Vec<pdb::DeclaredLink> {
     let mut links = Vec::new();
+    // Atoms with a declared bond to another residue (CONECT often lists
+    // intra-residue bonds, which do not count), looked up once: scanning
+    // every record for every residue took over 20 minutes for a repaired
+    // 315,000-atom structure (9LE7).
+    let bonded = declared
+        .iter()
+        .filter(|(a, b)| a.0 != b.0 || a.1 != b.1)
+        .flat_map(|(a, b)| [a, b])
+        .map(|(chain, number, atom)| (chain.as_str(), *number, atom.as_str()))
+        .collect::<HashSet<_>>();
     for protein in residues {
         let attachment = match protein.reference.name.as_str() {
             "ASN" | "NLN" => "ND2",
@@ -1596,14 +1608,11 @@ fn inferred_glycosylation_links(
             "HYP" | "OLP" => "OD1",
             _ => continue,
         };
-        // Only inter-residue records count; CONECT often lists intra-residue bonds.
-        let inter = |(a, b): &&DeclaredAtomBond| a.0 != b.0 || a.1 != b.1;
-        let already = declared.iter().filter(inter).any(|(a, b)| {
-            (a.0 == protein.reference.chain && a.1 == protein.reference.number && a.2 == attachment)
-                || (b.0 == protein.reference.chain
-                    && b.1 == protein.reference.number
-                    && b.2 == attachment)
-        });
+        let already = bonded.contains(&(
+            protein.reference.chain.as_str(),
+            protein.reference.number,
+            attachment,
+        ));
         let Some(anchor) = protein.atoms.iter().find(|atom| atom.name == attachment) else {
             continue;
         };
@@ -1618,12 +1627,11 @@ fn inferred_glycosylation_links(
             // unbonded) left within 3 Å of the attachment atom by a
             // low-resolution model.
             let reducing_end = sugar.atoms.iter().all(|atom| atom.name != "O1")
-                && !declared.iter().filter(inter).any(|(a, b)| {
-                    (a.0 == sugar.reference.chain && a.1 == sugar.reference.number && a.2 == "C1")
-                        || (b.0 == sugar.reference.chain
-                            && b.1 == sugar.reference.number
-                            && b.2 == "C1")
-                });
+                && !bonded.contains(&(
+                    sugar.reference.chain.as_str(),
+                    sugar.reference.number,
+                    "C1",
+                ));
             let limit = if reducing_end { 3.0 } else { 1.75 };
             if let Some(c1) = sugar.atoms.iter().find(|atom| atom.name == "C1")
                 && c1.position.distance2(anchor.position) < limit * limit

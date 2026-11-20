@@ -26,6 +26,63 @@ pub enum ForceFieldProfile {
     Ff14sbGlycam06j1Tip3p,
 }
 
+/// Which mmCIF identifiers name chains, residues and atoms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MmcifIdentifiers {
+    /// Author identifiers (`auth_asym_id`, `auth_seq_id`, `pdbx_PDB_ins_code`,
+    /// `auth_comp_id`, `auth_atom_id`): what the PDB-format file shows.
+    #[default]
+    Auth,
+    /// Label identifiers (`label_asym_id`, `label_seq_id`, `label_comp_id`,
+    /// `label_atom_id`). Residues without a `label_seq_id` (ligands, water)
+    /// keep their author number and insertion code.
+    Label,
+}
+
+/// File format of a structure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StructureFormat {
+    /// PDB (fixed columns).
+    Pdb,
+    /// PDBx/mmCIF.
+    Mmcif,
+}
+
+impl StructureFormat {
+    /// The format of structure text: mmCIF when its first line that is not
+    /// blank or a comment opens a CIF data block (`data_`), PDB otherwise.
+    pub fn of_text(text: &str) -> Self {
+        if crate::cif::looks_like_cif(text) {
+            Self::Mmcif
+        } else {
+            Self::Pdb
+        }
+    }
+
+    /// The format a file name asks for: `.cif`/`.mmcif` and `.pdb`/`.ent`,
+    /// each also gzipped (`.cif.gz`); `None` for anything else.
+    pub fn from_path(path: impl AsRef<Path>) -> Option<Self> {
+        let name = path.as_ref().file_name()?.to_str()?.to_ascii_lowercase();
+        let name = name.strip_suffix(".gz").unwrap_or(&name);
+        let extension = name.rsplit_once('.')?.1;
+        match extension {
+            "cif" | "mmcif" | "bcif" => Some(Self::Mmcif),
+            "pdb" | "ent" => Some(Self::Pdb),
+            _ => None,
+        }
+    }
+
+    /// The usual file extension, without the dot.
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Pdb => "pdb",
+            Self::Mmcif => "cif",
+        }
+    }
+}
+
 /// Explicit states keyed as `CHAIN:RESID[ICODE]`, for example `A:42=HID`.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct ProtonationOverrides {
@@ -65,6 +122,9 @@ pub struct BuildOptions {
     pub seed: u64,
     pub model: u32,
     pub altloc: Option<char>,
+    /// Identifiers read from mmCIF input: author (as the PDB file shows,
+    /// the default) or label.
+    pub mmcif_identifiers: MmcifIdentifiers,
     pub protonation: ProtonationOverrides,
     pub overwrite: bool,
     /// Repair the structure first with the structure fixer (missing atoms,
@@ -134,6 +194,7 @@ impl Default for BuildOptions {
             seed: 0,
             model: 1,
             altloc: None,
+            mmcif_identifiers: MmcifIdentifiers::Auth,
             protonation: ProtonationOverrides::default(),
             overwrite: false,
             repair: false,
