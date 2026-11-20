@@ -1,5 +1,6 @@
 //! Molecular-mechanics energies and gradients for parameterized GlySys systems.
 
+pub mod cmap;
 pub mod geometry;
 pub mod hydration;
 pub mod implicit_cluster;
@@ -53,6 +54,14 @@ pub struct EnergyComponents {
     /// distinguish the cutoff energy from its volume-dependent correction.
     #[serde(default)]
     pub dispersion_correction: f64,
+    /// ff19SB's CMAP corrections of the backbone torsions (absent from the
+    /// serialized form when zero, as for every system without CMAP terms).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cmap: f64,
+}
+
+fn is_zero(value: &f64) -> bool {
+    *value == 0.0
 }
 
 /// The energy quantity used by a structure-selection workflow.
@@ -144,6 +153,7 @@ impl EnergyComponents {
             + self.surface_area
             + self.restraints
             + self.dispersion_correction
+            + self.cmap
     }
 }
 
@@ -345,6 +355,8 @@ pub struct EnergyEvaluator<'a> {
     selection: AtomSelection,
     one_four: HashMap<(usize, usize), (f64, f64)>,
     active_terms_only: bool,
+    /// CMAP grids of an ff19SB system.
+    cmap: Option<cmap::CmapTables>,
 }
 
 struct InteractionKernel<'a> {
@@ -417,6 +429,7 @@ impl<'a> EnergyEvaluator<'a> {
             selection: AtomSelection::all(system.atom_count()),
             one_four,
             active_terms_only: false,
+            cmap: cmap::CmapTables::new(system),
         })
     }
 
@@ -429,6 +442,30 @@ impl<'a> EnergyEvaluator<'a> {
             selection: self.selection,
             one_four: self.one_four,
             active_terms_only: self.active_terms_only,
+            cmap: self.cmap,
+        }
+    }
+
+    /// Whether a CMAP term (five atoms) is evaluated under the selection.
+    fn cmap_active(&self, atoms: &[usize; 5]) -> bool {
+        !self.active_terms_only || atoms.iter().any(|atom| self.selection.is_movable(*atom))
+    }
+
+    /// Spread the gradient on virtual sites to their atoms (the site itself
+    /// is not a degree of freedom) and clear what fixed atoms received.
+    fn finish_gradient(&self, gradient: &mut [Vec3]) {
+        if self.system.virtual_sites().is_empty() {
+            return;
+        }
+        cmap::spread_virtual_site_gradient(&self.system, gradient);
+        for (index, value) in gradient.iter_mut().enumerate() {
+            if !self.selection.is_movable(index) {
+                *value = Vec3 {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.0,
+                };
+            }
         }
     }
 
@@ -617,6 +654,8 @@ impl<'a> EnergyEvaluator<'a> {
     /// checkpoint boundaries, avoiding a second OBC2 all-pairs energy pass.
     pub fn gradient_only(&self, coordinates: &[Vec3]) -> Result<Vec<Vec3>> {
         validate_coordinates(self.system.atom_count(), coordinates)?;
+        let placed = cmap::place_virtual_sites(&self.system, coordinates);
+        let coordinates = placed.as_deref().unwrap_or(coordinates);
         let mut gradients = self.analytic_gradient(coordinates, &[1.0; 9])?;
         for (gradient, residual) in gradients
             .iter_mut()
@@ -626,6 +665,7 @@ impl<'a> EnergyEvaluator<'a> {
             gradient.y += residual.y;
             gradient.z += residual.z;
         }
+        self.finish_gradient(&mut gradients);
         Ok(gradients)
     }
 
@@ -672,6 +712,8 @@ impl<'a> EnergyEvaluator<'a> {
             return self.gradient_only(coordinates);
         }
         validate_coordinates(n, coordinates)?;
+        let placed = cmap::place_virtual_sites(&self.system, coordinates);
+        let coordinates = placed.as_deref().unwrap_or(coordinates);
         let mut gradients =
             self.analytic_gradient(coordinates, &[1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0])?;
         let atoms = self.system.atoms();
@@ -741,6 +783,7 @@ impl<'a> EnergyEvaluator<'a> {
             add_scaled(gradient, row, 1.0);
             add_scaled(gradient, residual, 1.0);
         }
+        self.finish_gradient(&mut gradients);
         Ok(gradients)
     }
 
@@ -751,6 +794,9 @@ impl<'a> EnergyEvaluator<'a> {
                 "nonfinite term weight".into(),
             ));
         }
+        validate_coordinates(self.system.atom_count(), coordinates)?;
+        let placed = cmap::place_virtual_sites(&self.system, coordinates);
+        let coordinates = placed.as_deref().unwrap_or(coordinates);
         let mut gradient = self.analytic_gradient(coordinates, &weights)?;
         for (g, r) in gradient
             .iter_mut()
@@ -758,6 +804,7 @@ impl<'a> EnergyEvaluator<'a> {
         {
             add_scaled(g, r, 1.);
         }
+        self.finish_gradient(&mut gradient);
         Ok(gradient)
     }
     pub fn interaction_gradient(
@@ -941,6 +988,30 @@ impl<'a> EnergyEvaluator<'a> {
                 }
             }
         }
+        if let Some(tables) = &self.cmap
+            && weights[2] != 0.0
+        {
+            // CMAP corrects the backbone torsions: it takes their weight
+            let mut cmap_gradient = vec![
+                Vec3 {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.0
+                };
+                coordinates.len()
+            ];
+            tables.evaluate(
+                &self.system,
+                coordinates,
+                Some((&mut cmap_gradient, weights[2])),
+                |atoms| self.cmap_active(atoms),
+            );
+            for (index, value) in cmap_gradient.into_iter().enumerate() {
+                if self.selection.is_movable(index) {
+                    add_scaled(&mut gradients[index], value, 1.0);
+                }
+            }
+        }
         if let Some(options) = self
             .options
             .obc2
@@ -978,7 +1049,14 @@ impl<'a> EnergyEvaluator<'a> {
 
     pub fn components(&self, coordinates: &[Vec3]) -> Result<EnergyComponents> {
         validate_coordinates(self.system.atom_count(), coordinates)?;
+        let placed = cmap::place_virtual_sites(&self.system, coordinates);
+        let coordinates = placed.as_deref().unwrap_or(coordinates);
         let mut result = EnergyComponents::default();
+        if let Some(tables) = &self.cmap {
+            result.cmap = tables.evaluate(&self.system, coordinates, None, |atoms| {
+                self.cmap_active(atoms)
+            });
+        }
         for bond in self.system.bonds() {
             let [first, second] = bond.atoms();
             if self.active_terms_only
