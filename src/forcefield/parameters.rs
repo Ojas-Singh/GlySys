@@ -885,9 +885,25 @@ mod tests {
         assert_eq!(glycam.nonbonded("SH").unwrap(), (1.9825, 0.2824));
         let nucleic = ParameterSet::load_stack(stack(true, false)).unwrap();
         assert_eq!(nucleic.nonbonded("SH").unwrap(), (2.0, 0.25));
-        // parm10.dat after parm19.dat: one improper per pattern, not two
-        assert_eq!(nucleic.improper(["CX", "N", "C", "O"]).unwrap().len(), 1);
-        assert_eq!(nucleic.improper(["CB", "NB", "CB", "CA"]).unwrap().len(), 1);
+        // parm10.dat after parm19.dat repeats every improper: one copy of
+        // each line, in the later file's place (the list stays in file order).
+        let mut seen = std::collections::HashSet::new();
+        assert!(
+            nucleic
+                .impropers
+                .iter()
+                .all(|(pattern, _, _)| seen.insert(pattern.clone()))
+        );
+        assert!(
+            nucleic
+                .impropers
+                .windows(2)
+                .all(|pair| pair[0].2 <= pair[1].2)
+        );
+        let found = nucleic.amber_improper("C", ["CX", "N", "O"]).unwrap();
+        assert_eq!(found.line, ["X", "X", "C", "O"].map(String::from));
+        let found = nucleic.amber_improper("CB", ["NB", "CB", "CA"]).unwrap();
+        assert_eq!(found.line, ["NB", "CA", "CB", "CB"].map(String::from));
         // OPC: the extra point and the Li/Merz HFE sodium for OPC.
         assert_eq!(parameters.bond("OW", "EP").unwrap().length, 0.15939833);
         assert_eq!(parameters.nonbonded("Na+").unwrap(), (1.467, 0.02960343));

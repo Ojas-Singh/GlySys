@@ -769,7 +769,7 @@ mod tests {
             .chain(templates.glycans.values())
             .chain(templates.ions.values())
             .chain(templates.nucleic.values())
-            .chain(std::iter::once(&templates.tip3p_box));
+            .chain(std::iter::once(&templates.water_box));
         let mut checked = 0;
         for template in all {
             for atom in &template.atoms {
