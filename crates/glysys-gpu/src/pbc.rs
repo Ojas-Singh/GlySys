@@ -3357,8 +3357,16 @@ impl ResidentPbc {
         // SETTLE/SHAKE along the bond directions of the start of the step,
         // with the whole displacement added to the velocities.
         self.write_nvt_uniforms(300.0, 0.0, 1.0);
+        // The barostat scales every position, the atoms of rigid waters too,
+        // which leaves them off their SETTLE geometry until the next step's
+        // constraints. When the batch ends on such a step, its energy takes the
+        // terms of those waters at their positions instead of the constant of
+        // the SETTLE geometry (which was off by -E x dlnL: 1.7 kcal/mol for a
+        // 0.05% box change of 395 waters, and failed the CPU energy check of
+        // the checkpoint).
+        let ends_scaled = engine.coupling.plan(first_step + steps as u64 - 1).barostat;
         self.rigid_terms_skipped
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+            .store(!ends_scaled, std::sync::atomic::Ordering::Relaxed);
         self.clear_status_words();
         crate::push_error_scope(&self.device, wgpu::ErrorFilter::Validation);
         let mut done = 0usize;
@@ -3383,7 +3391,7 @@ impl ResidentPbc {
                     self.expanded_jobs(
                         &self.leapfrog_jobs(engine, step, last),
                         energy,
-                        false,
+                        last && ends_scaled,
                         resort,
                     )
                 })

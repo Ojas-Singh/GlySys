@@ -152,10 +152,9 @@ fn batch_follows_single_sessions(leapfrog: bool) {
                     &format!("replica {replica}"),
                 );
             }
-            // (at the stage boundary: a single GPU session's checkpoint of
-            // this small box taken during NPT, at step 150, does not pass the
-            // CPU energy check of `ExplicitSimulation::restore` either)
-            if batch.current_step() == 100 {
+            // in NPT, right after a box scaling (step 150): the energy of
+            // such a state takes the rigid waters at their scaled positions
+            if batch.current_step() == 150 {
                 checkpoints = (0..seeds.len()).map(|r| batch.checkpoint(r)).collect();
             }
         }
@@ -163,7 +162,7 @@ fn batch_follows_single_sessions(leapfrog: bool) {
             let boxes: Vec<[f64; 3]> = (0..3).map(|r| batch.state(r).box_angstrom).collect();
             assert!(boxes[0] != boxes[1] && boxes[1] != boxes[2], "{boxes:?}");
         }
-        // Restored at step 100: the batch and single sessions restored from
+        // Restored at step 150: the batch and single sessions restored from
         // the same checkpoints stay together, and the checkpoints are those
         // of single sessions (each resumes alone).
         let mut restored = ReplicaBatchSession::from_checkpoints(
@@ -271,6 +270,39 @@ fn leapfrog_pme_batch_follows_single_sessions() {
 #[ignore = "requires an operational native WebGPU adapter"]
 fn lf_middle_batch_follows_single_sessions() {
     batch_follows_single_sessions(false);
+}
+
+/// A GPU checkpoint taken on a step that scaled the box restores: the CPU
+/// energy check of `ExplicitSimulation::restore` recomputes the energy of the
+/// scaled positions, whose rigid waters are off their SETTLE geometry until
+/// the next step. The device reported the waters' terms at that geometry and
+/// failed the check by -E x dlnL (0.5-1.8 kcal/mol on this box from step 110 on).
+#[test]
+#[ignore = "requires an operational native WebGPU adapter"]
+fn a_gpu_checkpoint_taken_right_after_a_box_scaling_restores() {
+    let system = system();
+    pollster::block_on(async {
+        let mut session = SimulationSession::new(system.clone(), protocol(true, 31), options())
+            .await
+            .unwrap();
+        assert_eq!(session.diagnostics().actual_backend, "GPU");
+        let mut boxes = Vec::new();
+        while session.state().step < 170 {
+            let before = session.state().box_angstrom;
+            session
+                .advance(AdvanceRequest::default_steps(1))
+                .await
+                .unwrap();
+            if session.state().step > 100 && session.state().box_angstrom != before {
+                boxes.push(session.state().step);
+                let checkpoint = session.checkpoint().unwrap();
+                glysys_dynamics::explicit::ExplicitSimulation::restore(&system, checkpoint.state)
+                    .unwrap_or_else(|error| panic!("step {}: {error}", session.state().step));
+            }
+        }
+        // the box changed on every pressure-coupling step of the NPT stage
+        assert!(boxes.len() >= 15, "{boxes:?}");
+    });
 }
 
 #[test]
