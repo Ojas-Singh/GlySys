@@ -360,40 +360,42 @@ def summarize(a):
     out = Path(a.out)
     sel = json.loads(Path(a.selection).read_text())
     lines = ["# From a PDB entry to a running simulation", "", f"Selection rule: {sel['rule']}.", "",
-             "| kind | entry | format | method | dry atoms (B1) | prepare --fix: atoms | waters | wall s | CPU s | peak MB | "
-             "glysys-md (backend, threads): result | ns/day | OpenMM 1 ps from prmtop | gmx grompp |", "|---|" * 14]
+             "| kind | entry | format | method | dry atoms (B1) | prepare --fix (solvated): atoms | wall s | CPU s | peak MB | "
+             "glysys-md 100 ps | setup+min s | ns/day | T (K) / density at 100 ps | OpenMM 1 ps (prmtop) | gmx grompp |",
+             "|" + "---|" * 15]
     table = []
     for e in sel["entries"]:
         row = {"kind": e["kind"], "definition": e["definition"], "id": e["id"]}
         if not e["id"]:
-            lines.append(f"| {e['kind']} | none found | | | | | | | | | | | | |")
+            lines.append(f"| {e['kind']} | none found |" + " |" * 13)
             table.append(row)
             continue
         d = out / e["id"]
         p = json.loads((d / "prepare.json").read_text()) if (d / "prepare.json").exists() else {}
-        row.update(selection=e, prepare=p)
-        mds = {}
-        for f in sorted(d.glob("md-*.json")):
-            mds[f.stem[3:]] = json.loads(f.read_text())
-        row["md"] = mds
+        mds = {f.stem[3:]: json.loads(f.read_text()) for f in sorted(d.glob("md-*.json"))}
         om = json.loads((d / "openmm.json").read_text()) if (d / "openmm.json").exists() else None
         gp = json.loads((d / "grompp.json").read_text()) if (d / "grompp.json").exists() else None
-        row["openmm"], row["grompp"] = om, gp
+        row.update(selection=e, prepare=p, md=mds, openmm=om, grompp=gp)
         table.append(row)
         man = p.get("manifest") or {}
-        md_text = []
+        md_cells = ["not run", "", "", ""]
         for tag, m in mds.items():
             rj = m.get("run_json") or {}
-            ok = m.get("exit") == 0
-            nsday = rj.get("nsPerDay") or rj.get("ns_per_day")
-            md_text.append(f"{tag}: {'ok' if ok else 'FAILED exit ' + str(m.get('exit'))} {m.get('wall_seconds')} s"
-                           + (f" ({(m.get('stderr_tail') or '')[-160:]})" if not ok else ""))
+            last = m.get("last_frame") or {}
+            if m.get("exit") == 0:
+                md_cells = [f"ok ({tag}, {rj.get('threads')} threads, {m.get('wall_seconds')} s)",
+                            f"{rj.get('setupAndMinimizationSeconds', 0):.1f}", f"{rj.get('nsPerDay', 0):.3g}",
+                            f"{last.get('temperatureK', float('nan')):.1f} / {last.get('densityGMl', float('nan')):.4f}"]
+            else:
+                tail = (m.get("stderr_tail") or "").strip().splitlines()
+                md_cells = [f"FAILED ({tag}, exit {m.get('exit')}): {' '.join(tail[-2:])[:160]}", "", "", ""]
+        om_cell = "not run" if om is None else (f"ok ({om.get('platform')}; E_min {om.get('energy_minimized_kcal'):.1f}, "
+                                                f"T {om.get('temperature_K_end'):.1f} K)" if om.get("ok") else f"FAILED {om.get('error', '')[:120]}")
+        gp_cell = "not run" if gp is None else ("ok" if gp.get("ok") else f"FAILED {(gp.get('error') or '')[:120]}")
         lines.append(" | ".join([f"| {e['kind']}", e["id"], e["format"], "/".join(e["methods"]), str(e["dry_atoms"]),
-                                 f"{'ok' if p.get('exit') == 0 else 'FAILED'} {man.get('total_atoms', '')}", str(man.get("waters", "")),
-                                 str(p.get("wall_seconds", "")), str(p.get("cpu_seconds", "")), str(p.get("max_rss_mb", "")),
-                                 "; ".join(md_text) or "not run", "",
-                                 ("ok" if om and om.get("ok") else ("FAILED " + (om or {}).get("error", "")[:120] if om else "not run")),
-                                 ("ok" if gp and gp.get("ok") else ("FAILED " + ((gp or {}).get("error") or "")[:120] if gp else "not run"))]) + " |")
+                                 f"{'ok' if p.get('exit') == 0 else 'FAILED'} {man.get('total_atoms', '')}",
+                                 str(p.get("wall_seconds", "")), str(p.get("cpu_seconds", "")), str(p.get("max_rss_mb", ""))]
+                                + md_cells + [om_cell, gp_cell]) + " |")
     (out / "table.json").write_text(json.dumps({"rule": sel["rule"], "rows": table}, indent=1))
     (out / "table.md").write_text("\n".join(lines) + "\n")
     print("\n".join(lines))
