@@ -944,8 +944,12 @@ impl StructureFixer {
     /// means: a GLC deposited without O6 is completed, not read as quinovose.
     /// At a centre whose substituent was missing, the configuration is the
     /// one the name means (the coordinates cannot tell).  The rebuilt atoms
-    /// are not relaxed (the relaxation has no carbohydrate restraints).
+    /// are not relaxed (the relaxation has no carbohydrate restraints), so a
+    /// completion that puts one closer than 2.0 A to a heavy atom of another
+    /// residue is undone and the residue stays incomplete (1Q7T: the octyl
+    /// chain of a BOG deposited with only C1' would run through a Phe ring).
     fn complete_glycans(&self, work: &mut Work, report: &mut FixReport) {
+        const CLASH: f64 = 2.0;
         for index in 0..work.residues.len() {
             let residue = &work.residues[index];
             if residue.kind != ResidueKind::Glycan {
@@ -968,12 +972,44 @@ impl StructureFixer {
                 continue;
             };
             let label = residue.label();
+            let deposited = residue.atoms.clone();
             let residue = &mut work.residues[index];
             let completion = complete::complete_residue(residue, &template, None, None, false);
             for atom in &mut residue.atoms {
                 if atom.origin == Origin::Rebuilt {
                     atom.origin = Origin::Input;
                 }
+            }
+            let clash = completion.added.iter().find_map(|name| {
+                let atom = work.residues[index].atom(name)?;
+                work.residues
+                    .iter()
+                    .enumerate()
+                    .filter(|(other, residue)| {
+                        *other != index
+                            && !matches!(residue.kind, ResidueKind::Water | ResidueKind::Ion)
+                    })
+                    .flat_map(|(_, residue)| residue.atoms.iter().map(move |a| (residue, a)))
+                    .filter(|(_, other)| {
+                        !other.is_hydrogen() && !chemistry::is_metal_element(&other.element)
+                    })
+                    .map(|(residue, other)| {
+                        (
+                            geometry::distance(atom.position, other.position),
+                            format!("{} {}", residue.label(), other.name),
+                        )
+                    })
+                    .find(|(distance, _)| *distance < CLASH)
+                    .map(|(distance, other)| {
+                        format!("{name} would lie {distance:.2} A from {other}")
+                    })
+            });
+            if let Some(clash) = clash {
+                work.residues[index].atoms = deposited;
+                report.unresolved.push(format!(
+                    "{label}: not completed, the rebuilt {clash} (rebuilt atoms are not relaxed)"
+                ));
+                continue;
             }
             if !completion.added.is_empty() {
                 report.heavy_atoms_added += completion.added.len();

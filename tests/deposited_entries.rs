@@ -890,3 +890,34 @@ fn an_anomeric_oxygen_replaced_by_a_linkage_is_not_missing() {
         assert!(prepared.report().solute_charge.abs() < 1.0e-6);
     }
 }
+
+/// A carbohydrate completion whose rebuilt atoms land on another residue is
+/// undone (the rebuilt atoms are not relaxed).  1Q7T's octyl glucoside BOG
+/// B402 is deposited with its octyl chain cut after C1'; the ideal chain ran
+/// through the ring of PHE B216 (C6' 1.47 A from CE1) and the contact was
+/// refused as a covalent ligand.  It is now refused as incomplete, with the
+/// reason in the repair report (before the completion it was prepared as
+/// methyl glucoside, another molecule).
+#[test]
+fn a_completion_that_lands_on_another_residue_is_undone() {
+    let pdb = include_str!("fixtures/prepare/1q7t_truncated_octyl_glucoside.pdb");
+    let error = builder(ccd(&["BOG"]), true)
+        .prepare_pdb_str(pdb)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("B/BOG/402") && error.contains("incomplete"),
+        "{error}"
+    );
+    let fixed = glysys::StructureFixer::new(glysys::FixOptions::default())
+        .unwrap()
+        .with_components(ccd(&["BOG"]))
+        .fix_pdb_str(pdb)
+        .unwrap();
+    assert!(
+        fixed.report.unresolved.iter().any(|note| note.contains("B/BOG/402: not completed")
+            && note.contains("B/PHE/216 CE1")),
+        "{:?}",
+        fixed.report.unresolved
+    );
+}
