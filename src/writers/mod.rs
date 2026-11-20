@@ -9,25 +9,7 @@ const PDB_MAX_RESIDUE_NUMBER: usize = 9_999;
 const PDB_CHAIN_IDS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
 
 pub(crate) fn element_symbol(atomic_number: u8) -> &'static str {
-    match atomic_number {
-        1 => "H",
-        6 => "C",
-        7 => "N",
-        8 => "O",
-        9 => "F",
-        11 => "Na",
-        12 => "Mg",
-        15 => "P",
-        16 => "S",
-        17 => "Cl",
-        19 => "K",
-        20 => "Ca",
-        26 => "Fe",
-        29 => "Cu",
-        30 => "Zn",
-        53 => "I",
-        _ => "X",
-    }
+    crate::elements::symbol(atomic_number).unwrap_or("X")
 }
 
 /// Serialize a fully parameterized (possibly solvated) system as PDB text.

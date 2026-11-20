@@ -75,6 +75,24 @@ pub enum BuildWarning {
     UnsupportedResidue(String),
     /// What the electronic continuum correction (`ecc`) did and did not scale.
     ChargeScaling(String),
+    /// Two atoms of different residues within bonding distance that are not
+    /// bonded: a steric clash in the deposited model (see
+    /// `carbohydrate::Contact` for the rule).
+    ContactNotBonded(String),
+    /// An atom deposited twice (two copies closer than 0.8 A): the copy on
+    /// the anomeric side of a glycosidic bond was removed.
+    DuplicateAtomRemoved(String),
+    /// Carbohydrate chemistry that the deposited coordinates give and GlySys
+    /// builds as deposited, although it is unnatural or contradicts the
+    /// residue name beyond the anomer: an alpha N-glycosidic bond to Asn, an
+    /// alpha GlcNAc in an N-glycan, an O-glycan root of the other anomer than
+    /// in nature, an L-sugar where the name means a D-sugar (or the reverse).
+    /// Nothing is corrected.
+    UnusualGlycanChemistry(String),
+    /// A glycosidic bond longer than the bonding window and with no record,
+    /// taken as a bond because the anomeric oxygen the residue would
+    /// otherwise be given lies on the partner atom (within 0.8 A).
+    StretchedGlycosidicBond(String),
 }
 
 pub type Result<T> = std::result::Result<T, BuildError>;

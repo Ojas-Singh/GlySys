@@ -1,0 +1,24 @@
+REMARK   1 CUT FROM PDB 1LTE: BMA B3 AND XYL B4 WITH THEIR LINK RECORD; XYL (THE CCD CODE
+REMARK   1 OF XYLITOL) IS A BETA-XYLOPYRANOSE LINKED AT C1, SO IT HAS NO O1
+LINK         O2  BMA B   3                 C1  XYL B   4     1555   1555  1.42  
+HETATM 1887  C1  BMA B   3      -5.517  -2.686  -4.022  1.00 28.64           C  
+HETATM 1888  C2  BMA B   3      -4.924  -1.440  -4.682  1.00 27.58           C  
+HETATM 1889  C3  BMA B   3      -5.659  -1.230  -5.980  1.00 28.90           C  
+HETATM 1890  C4  BMA B   3      -5.520  -2.457  -6.883  1.00 26.82           C  
+HETATM 1891  C5  BMA B   3      -5.947  -3.720  -6.157  1.00 25.29           C  
+HETATM 1892  C6  BMA B   3      -5.538  -4.932  -6.940  1.00 22.85           C  
+HETATM 1893  O2  BMA B   3      -3.528  -1.704  -4.927  1.00 28.30           O  
+HETATM 1894  O3  BMA B   3      -5.141  -0.102  -6.703  1.00 32.16           O  
+HETATM 1895  O4  BMA B   3      -6.341  -2.286  -8.016  1.00 25.10           O  
+HETATM 1896  O5  BMA B   3      -5.309  -3.820  -4.872  1.00 26.32           O  
+HETATM 1897  O6  BMA B   3      -5.781  -6.126  -6.180  1.00 22.68           O  
+HETATM 1898  C1  XYL B   4      -2.552  -1.272  -3.996  1.00 30.11           C  
+HETATM 1899  C2  XYL B   4      -1.267  -1.988  -4.351  1.00 29.91           C  
+HETATM 1900  C3  XYL B   4      -0.124  -1.429  -3.528  1.00 33.26           C  
+HETATM 1901  C4  XYL B   4      -0.024   0.059  -3.790  1.00 33.36           C  
+HETATM 1902  C5  XYL B   4      -1.330   0.720  -3.379  1.00 32.64           C  
+HETATM 1903  O2  XYL B   4      -1.406  -3.359  -4.088  1.00 28.11           O  
+HETATM 1904  O3  XYL B   4       1.130  -2.061  -3.793  1.00 34.99           O  
+HETATM 1905  O4  XYL B   4       1.063   0.568  -3.042  1.00 39.51           O  
+HETATM 1906  O5  XYL B   4      -2.420   0.144  -4.101  1.00 33.28           O  
+END

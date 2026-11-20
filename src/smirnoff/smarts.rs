@@ -20,7 +20,7 @@ enum AtomPrimitive {
     Degree(usize),
     /// `R` alone: in any ring; `Rn`: in n SSSR rings.
     RingMembership(Option<usize>),
-    /// `r` alone: in any ring; `rn`: in a smallest ring of size n.
+    /// `r` alone: in any ring; `rn`: its smallest SSSR ring has size n.
     RingSize(Option<usize>),
     Valence(usize),
     Charge(i32),
@@ -238,7 +238,12 @@ fn primitive_matches(primitive: &AtomPrimitive, molecule: &Molecule, atom: usize
             molecule.in_ring(atom)
         }
         AtomPrimitive::RingMembership(Some(value)) => molecule.ring_sizes[atom].len() == *value,
-        AtomPrimitive::RingSize(Some(value)) => molecule.ring_sizes[atom].contains(value),
+        // RDKit (the OpenFF reference): the smallest SSSR ring containing
+        // the atom has this size (a bicyclo[3.1.0]hexane fusion atom is r3,
+        // not r5).
+        AtomPrimitive::RingSize(Some(value)) => {
+            molecule.ring_sizes[atom].iter().min() == Some(value)
+        }
         AtomPrimitive::Valence(value) => molecule.valence(atom) == *value,
         AtomPrimitive::Charge(value) => molecule.atoms[atom].formal_charge == *value,
         AtomPrimitive::Recursive(pattern) => pattern.matches_at(molecule, atom),

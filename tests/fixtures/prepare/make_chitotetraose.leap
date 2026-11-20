@@ -1,0 +1,6 @@
+source leaprc.protein.ff14SB
+source leaprc.GLYCAM_06j-1
+g = sequence { ROH 4YB 4YB 4YB 0YB }
+savepdb g chitotetraose_tleap.pdb
+saveamberparm g chitotetraose_tleap.prmtop chitotetraose_tleap.inpcrd
+quit
