@@ -102,7 +102,7 @@ KINDS = [
 
 
 def run(command, cwd=None, timeout=None, env=None):
-    timing = Path(cwd or ".") / ".time.txt"
+    timing = (Path(cwd or ".") / ".time.txt").resolve()
     full = ["/usr/bin/time", "-f", "%e %U %S %M", "-o", str(timing)] + command
     started = time.time()
     process = subprocess.Popen(full, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
