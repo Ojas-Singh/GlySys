@@ -2,7 +2,7 @@
 """Independent check of how GlySys reads carbohydrate residues.
 
     carb_check.py --dry RUN.jsonl --pdb-dir DIR --ccd-cache DIR --saccharides saccharides.json \
-        --out carb [--limit-entries N] [--examples 30]
+        --out carb [--limit-entries N] [--examples 30] [--cif-dir DIR]
 
 For every carbohydrate residue GlySys prepared in the PDB-wide run
 (pdbwide_run.py: "read from its atoms as GLYCAM <template>") three readings
@@ -210,6 +210,50 @@ def read_pdb_model(text):
     return residues
 
 
+CIF_TOKEN = re.compile(r"'[^']*'(?=\s|$)|\"[^\"]*\"(?=\s|$)|\S+")
+
+
+def read_cif_model(text):
+    """read_pdb_model for PDBx/mmCIF: the first model of `_atom_site`, author chain/number/insertion/residue name
+    (the identifiers GlySys reports for mmCIF input by default)."""
+    residues = defaultdict(dict)
+    lines = text.splitlines()
+    columns, start = [], None
+    for index, line in enumerate(lines):
+        if line.startswith("_atom_site."):
+            columns.append(line.split()[0][len("_atom_site."):])
+            start = index + 1
+        elif columns:
+            break
+    col = {name: i for i, name in enumerate(columns)}
+    get = lambda f, *names: next((f[col[n]] for n in names if n in col), "?")
+    model = None
+    for line in lines[start or len(lines):]:
+        if not line.startswith(("ATOM", "HETATM")):
+            if line.startswith(("#", "_", "loop_")):
+                break
+            continue
+        f = [t[1:-1] if t[:1] in "'\"" else t for t in CIF_TOKEN.findall(line)]
+        if len(f) != len(columns):
+            continue
+        number = get(f, "pdbx_PDB_model_num")
+        model = model or number
+        if number != model:
+            break
+        alt = get(f, "label_alt_id")
+        insertion = get(f, "pdbx_PDB_ins_code")
+        key = (get(f, "auth_asym_id", "label_asym_id"), get(f, "auth_seq_id", "label_seq_id"),
+               "" if insertion in (".", "?") else insertion, get(f, "auth_comp_id", "label_comp_id"))
+        name = get(f, "auth_atom_id", "label_atom_id")
+        if name in residues[key] and alt not in (".", "?", "A", "1"):
+            continue
+        try:
+            residues[key][name] = (float(get(f, "Cartn_x")), float(get(f, "Cartn_y")), float(get(f, "Cartn_z")))
+        except ValueError:
+            pass
+    return residues
+
+
 def compare_centres(residue_atoms, all_atoms_near, ccd_dep, ccd_glysys):
     """Per-centre signs: deposit vs CCD ideal of the deposited code and of GlySys's reading."""
     rows = []
@@ -252,6 +296,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--dry", required=True)
     parser.add_argument("--pdb-dir", required=True)
+    parser.add_argument("--cif-dir", help="ID.cif.gz of entries without a PDB-format file")
     parser.add_argument("--ccd-cache", required=True)
     parser.add_argument("--saccharides", required=True)
     parser.add_argument("--out", required=True)
@@ -296,7 +341,11 @@ def main():
         if not notes:
             continue
         path = Path(args.pdb_dir) / f"{entry['id']}.pdb.gz"
-        model = read_pdb_model(gzip.decompress(path.read_bytes()).decode("utf-8", errors="replace"))
+        if path.exists() or not args.cif_dir:
+            model = read_pdb_model(gzip.decompress(path.read_bytes()).decode("utf-8", errors="replace"))
+        else:  # an entry without a PDB-format file, prepared from its mmCIF file
+            path = Path(args.cif_dir) / f"{entry['id']}.cif.gz"
+            model = read_cif_model(gzip.decompress(path.read_bytes()).decode("utf-8", errors="replace"))
         by_key = {}
         for key, atoms in model.items():
             by_key[(key[0], key[1], key[2])] = (key[3], atoms)
