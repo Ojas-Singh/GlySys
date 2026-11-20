@@ -2,15 +2,289 @@
 
 ## Unreleased
 
-Since 0.1.2: carbohydrates are read from their atoms and GLYCAM-Web's
-residues are added; solvated boxes are clear of clashes and the Amber files
-hold TIP3P as tleap writes it; the Langevin integrators hold the bath
-temperature with constrained solutes; GPU runs no longer stop on stale
-readbacks; hydrogen mass repartitioning allows 4 fs steps; the GPU PME mesh
-is the CPU's; ff19SB and the OPC, OPC3, SPC/E and TIP4P-Ew water models for
-the files GlySys writes; and a Python package.
+Since 0.1.2: PDBx/mmCIF input and output, and structures beyond the PDB
+format's limits; carbohydrates are read from their atoms and GLYCAM-Web's
+residues are added; the preparation of deposited entries reads metal
+coordination, clashes, incomplete residues and alternate copies correctly and
+prepares 69.8% of a random sample of carbohydrate-containing PDB entries
+(50.8% before); every atom has its element's mass; impropers are those tleap
+writes; `fix` models internal gaps only unless asked; solvated boxes are clear
+of clashes and the Amber files hold TIP3P as tleap writes it; ff19SB and the
+OPC, OPC3, SPC/E and TIP4P-Ew water models for the files GlySys writes; the
+Langevin integrators hold the bath temperature with constrained solutes; GPU
+runs no longer stop on stale readbacks; hydrogen mass repartitioning allows
+4 fs steps; the GPU PME mesh is the CPU's; replicas run batched on the GPU;
+an explicit GPU request refuses what the GPU engine cannot run; and a Python
+package.
 
-### Solvation and the Amber files
+### PDBx/mmCIF and structures beyond the PDB format's limits
+
+On 500 random carbohydrate-containing PDB entries with both formats,
+`inspect`, `fix`, `prepare --fix --no-water` and `prepare --no-water` give
+byte-identical results from the two files for 476, 274, 387 and 452 entries;
+every other difference comes from what the PDB file loses: its untyped LINK
+records turn metal coordination into covalent bonds (24, 150, 80 and 32
+entries give the mmCIF result once those records are removed), or it rounds
+the coordinates of newer entries to three decimals (0, 76, 33, 16 entries
+give the PDB result from the rounded mmCIF). `prepare --fix` prepares 29
+entries from mmCIF that fail from the PDB file, and none the other way.
+Of the 293 entries of the same random sample that have no PDB-format file,
+`prepare --fix` prepares 142 (48.5%; the sample's PDB-format entries 53.9%),
+up to 518,640 atoms; the failures are the chemistry the PDB-format entries
+fail on. The 59 sample entries whose repaired structure exceeded 99,999 atoms
+all failed in glycan reading before; none does now, and 12 prepare (up to
+208,880 atoms), from either file.
+
+Output changes:
+
+- `fix`, `inspect` and `prepare` read PDBx/mmCIF as well as PDB, either
+  gzipped, recognized by content. Author identifiers by default (as the PDB
+  file shows them), `--mmcif-ids label` for the label ones. `_struct_conn`
+  types each connection: metal coordination (`metalc`) and hydrogen bonds no
+  longer become covalent bonds, as the untyped LINK records of PDB files do.
+- `fix` writes mmCIF for `-o name.cif`, and whenever PDB cannot hold the
+  repaired structure (more than 99,999 atoms, chain identifiers longer than
+  one character, residue numbers outside -999..9999, long names, coordinates
+  outside -999.999..9999.999 A): to `name.cif`, with a notice. It no longer
+  writes PDB files whose columns run together (5OWU: 973 modelled N-terminal
+  residues reach x = -1007 A).
+- `prepare --fix` no longer fails in glycan reading when the repaired
+  structure has more than 99,999 atoms ("glycan analysis failed ... Invalid
+  data in field": hybrid-36 serials reached crabWURCS).
+- The prepared bundle holds `system.cif` when `system.pdb` cannot hold the
+  solute. `system.pdb` writes solute residue numbers above 9999 modulo 10,000
+  (they were clamped to 9999, so distinct residues shared a number), chain
+  identifiers longer than one character as unused one-character ones, and
+  coordinates that overflow eight columns with fewer decimals.
+- The fixer's PDB output keeps CRYST1 (not the 1 A placeholder of NMR and
+  EM files).
+- Manifests and fix reports record `mmcif_identifiers`; fix reports
+  `output_format`.
+- The PDB reader takes SEQRES and REMARK 465 records from lines shorter than
+  80 columns; such files (written without trailing blanks) lost both records
+  and `fix` found no gap. wwPDB files are padded and unaffected.
+
+Changes:
+
+- `src/cif.rs` (CIF 1.1 reader, values as spans of the text), `src/mmcif.rs`
+  (mmCIF to the PDB reader's model: `_atom_site`, `_pdbx_poly_seq_scheme`,
+  `_pdbx_unobs_or_zero_occ_residues`, `_pdbx_struct_mod_residue`,
+  `_struct_conn`, `_cell`, `_symmetry`), `src/glycan_view.rs` (the PDB text
+  crabWURCS reads glycans from, for anything outside PDB columns; residues
+  renamed and attachment sites translated back) and `src/writers/mmcif.rs`.
+  The PDB reader's residue assembly is shared (`pdb::ModelAssembler`), and
+  both readers keep every declared connection, typed
+  (`RawModel::connections`).
+- API: `StructureFormat`, `MmcifIdentifiers`, `FixOptions::{mmcif_identifiers,
+  output_format}`, `FixedStructure::format`, `BuildOptions::mmcif_identifiers`,
+  `ParameterizedSystem::{mmcif_string, pdb_limits}`,
+  `write_mmcif`/`write_mmcif_string`, `io::read_structure_text`,
+  `io::decode_structure_bytes`, `io::mmcif`.
+- flate2 (pure-Rust backend) is a direct dependency; it was already in the
+  tree through pdbtbx.
+- Inferring glycosylation links looks up the declared inter-residue bonds
+  once instead of scanning every CONECT record per residue pair: a repaired
+  315,200-atom structure (9LE7) spent over 20 minutes there, now 44 s in
+  all of `prepare`.
+
+### Structure repair (`fix`)
+
+Output changes:
+
+- `fix` models internal gaps only by default (`--missing-residues internal`,
+  `FixOptions::default()`, Python `fix(missing_residues="internal")`), as
+  `prepare --fix` always did. A terminal segment is grown as an extended
+  strand pointing away from the protein, which carries no structural
+  information: 5OWU's 973 unobserved N-terminal residues reached 3,416 Å from
+  the protein (and broke the PDB columns, see above). `--missing-residues all`
+  models terminal segments too, as PDBFixer does, and warns about every
+  modelled terminal segment longer than 20 residues; on 5OWU it adds 1,048
+  residues and warns twice, the default adds the 11 of the internal gaps.
+- `fix` and `prepare --fix` give the same coordinates on every run: clash
+  relief built its restraints in hash-map order, which changes from process
+  to process (1UTE: three runs, three files).
+- A chain-end residue deposited with fewer than three heavy atoms (an
+  N-terminal or C-terminal residue with only its N, a nucleotide with only
+  O3') cannot be placed and is removed, as the unobserved residues beyond it
+  are; it was kept and `prepare` failed on its missing atoms (1HKD).
+- A side-chain (or base) atom deposited within 0.8 Å of another heavy atom is
+  rebuilt from the template and relaxed (7R4R, 8R1C, 1RZM ... were prepared
+  with a near-infinite repulsion before).
+- A missing backbone atom at a junction no longer breaks the chain: `fix`
+  links across a missing C or N when the next backbone atom is at peptide
+  distance and removes a terminal OXT it built on a residue that continues
+  the chain (4U61, 1H3T).
+- Carbohydrates missing exocyclic atoms of their CCD definition are completed
+  from the definition's geometry when their ring is complete and no missing
+  atom hangs on a linked atom; a completion that would put a rebuilt atom
+  closer than 2.0 Å to another residue is undone and reported (1Q7T).
+- Metal coordination records (LINK/CONECT with a metal or monatomic ion at
+  either end) are written back but never used as bonds (1BCJ's coordinating
+  GalNAc now gets its hydroxyl hydrogens); glycan bonds are inferred from
+  distance at the anomeric carbon only; a sugar's leaving O1 is removed when a
+  record bonds its anomeric carbon to another residue; a glycosidic atom
+  deposited twice keeps one copy; of two residues that are alternate copies of
+  one group (split alternate locations) the more occupied is kept.
+
+### Carbohydrates
+
+Carbohydrates are read from their atoms, and GLYCAM-Web's residues are added.
+On the 2,542 reference lectin-glycan sites of SugarGLIDER, `inspect` now
+parameterizes 91.8% with GLYCAM (0.1.2: 48.0%), 99.3% with `prepare --fix`.
+These are sites (SugarGLIDER's prepared site files), not entries: of the 949
+deposited entries they come from, `prepare --fix` prepares 801 whole (84.4%),
+609 before this release's preparation fixes (below).
+
+Output changes:
+
+- Carbohydrate residues get the GLYCAM residue their coordinates fit, with
+  GLYCAM atom names, whatever they were called. A GLYCAM name that
+  contradicts the coordinates is corrected (a beta GlcNAc named `0YA` becomes
+  `0YB`); 0.1.2 picked the alpha template for `GAL` on a tie and the beta one
+  for `XYS` (alpha in the CCD).
+- Methyl glycosides split into the sugar and `OME`, sulfate, methyl and
+  acetyl groups into `SO3`, `MEX` and `ACX`, with GLYCAM's charge correction on
+  the oxygen they replace the hydrogen of. Sulfated GAGs now sum to an
+  integer charge (a heparin fragment was -8.124), and the 0.15 e tolerance
+  for them is gone.
+- PREP templates are rebuilt with correct torsions: every internal coordinate
+  was placed 180 degrees off its torsion (ring-closing bonds up to 4.9 A),
+  which moved hydrogens built from template geometry.
+- A free reducing end without O1 gets it back as `ROH`, for the anomer the
+  residue name gives.
+- GLYCAM-Web's galactofuranose templates (`xLU`, `xLD`) are corrected when
+  they are loaded: as shipped they are beta/alpha-L-altrofuranose (C5
+  inverted, and C1 anomeric relative to that wrong C5, so both centres differ
+  from the residue named; crabWURCS reads `LAltf`). After the correction
+  crabWURCS reads `0LU` as `DGalfb` and `0LD` as `DGalfa`, and a deposited
+  D-galactofuranose gets the anomer its coordinates have. An input built by
+  GLYCAM-Web (beta/alpha-L-altrofuranose under a GLYCAM Galf name, which is
+  every galactofuranose GLYCAM-Web builds) is rebuilt from the corrected
+  template: superposed on its anomeric carbon and the atom it is bonded to (so
+  the glycosidic bond is kept) and on its ring, with the residues bonded to it
+  moved rigidly with the atom they hang on; a warning says so.
+- Bond perception: LINK/CONECT records between residues are bonds, except
+  metal coordination; a contact found from distances alone (covalent radii +
+  0.25 Å) is a bond only at the anomeric carbon (to a glycosylation site or a
+  non-polymer residue, when no record bonds that carbon) or at an exocyclic
+  oxygen GLYCAM can link or substitute; every other contact is a clash,
+  reported (`contact_not_bonded`) and never bonded. Clashes read as bonds made
+  the reading fail before (6MMT: a GlcNAc methyl 1.37 Å from an Asp oxygen).
+  Two heavy atoms of different residues closer than 0.8 Å are one atom
+  deposited twice: the copy on the anomeric side is removed
+  (`duplicate_atom_removed`). A sugar whose anomeric carbon is bonded to
+  nothing and whose rebuilt anomeric oxygen would lie on a free O/N of another
+  residue is bonded to that atom (`stretched_glycosidic_bond`; 6X3K, 5NLN,
+  6CBP, 7CZV, 9RNZ: stretched glycosidic bonds of 1.68-1.99 Å).
+- A carbohydrate that lacks a heavy atom of its CCD definition (other than
+  leaving atoms and atoms a linkage replaced) is incomplete: completed by
+  `--fix` or refused, never read as another sugar (a GLC without O6 was read
+  as quinovose, 6GFJ; a BMA without O6 as rhamnose, 6WEZ).
+- Only a glycosyl residue (C1 bonded to a ring oxygen) is taken for an
+  unrecorded Asn/Ser/Thr glycan (8C7F: an MPD near an Asn).
+- A ketose's anomeric configuration is read from all four substituents of the
+  centre, not from a nearly flat triple (3GVJ: a distorted sialic acid read
+  alpha, beta now).
+- New warning `unusual_glycan_chemistry`, one per residue, nothing corrected:
+  an alpha N-glycosidic bond to Asn, an alpha GlcNAc in an N-glycan, an
+  O-glycan root of the other anomer than the natural one, a reading in the
+  other enantiomeric series than the wwPDB name means (3GHG: 11 warnings;
+  2W08: an L-GalNAc on Asn).
+- `input_glycan_hydrogens_preserved` counts the hydrogens a GLYCAM residue
+  keeps; it counted every non-protein hydrogen (a methanol given with its
+  hydrogens reported "4 supplied glycan hydrogen ... retained").
+
+Changes:
+
+- `src/carbohydrate.rs`: carbohydrate identification by induced subgraph
+  match, stereocentre configuration, linkage form and aglycone/substituent
+  split. It replaces the 12-name CCD table in `prepare` and in the fixer.
+- GLYCAM-Web's residues missing from GLYCAM06j-1 (538, from GMML's
+  `GLYCAM_06k_gmml2.lib`), and its corrections of `3dR`, `4AE` and `WdR`; see
+  `data/amber/PROVENANCE.md`. Templates GLYCAM_06j.dat cannot parameterize
+  completely are never chosen.
+- Fructose of sucrose and raffinose (`2CU`, the residue holds its own
+  glycosidic oxygen) and the other closed anomeric forms.
+- New warnings: `glycan_stereochemistry` (an input follows a GLYCAM library
+  coordinate error, e.g. GLYCAM-Web galactofuranose with C5 inverted) and
+  `unsupported_residue` (why `inspect` lists a residue).
+- `inspect` decides support with the same carbohydrate reading as `prepare`.
+- Removed: the reducing-O1 splitter that moved any atom named O1 (a ketose's
+  C1 hydroxyl) into `ROH`.
+
+### Preparation of deposited entries
+
+`prepare --fix --no-water` of a uniform random sample of 5,137 of the 26,070
+carbohydrate-containing PDB entries prepares 3,588 (69.8%; 50.8% before; 74.1%
+of the 4,844 with a PDB-format file), and 801 of SugarGLIDER's 949 lectin
+entries (84.4%; 64.2% before). The 43 entries prepared before and refused now
+(33 of the sample, 11 lectin entries, one in both) were all built wrong
+before: 34 free amino acids with a dangling carbonyl, 7 systems with heavy
+atoms within 0.8 Å, and two sugars deposited without their aglycone read as
+other molecules. Prepared systems
+hold 43,742 GLYCAM residues (32,283 before). Records in the paper notes
+(`prep-bench.md`, `prep-chem.md`); a 200-entry slice of the sample rerun on
+the final code gives the same outcome for 197 entries, and for 3 the outcome
+of the large-structure glycan reading above (8EM4 now prepares 134,288 atoms).
+
+Output changes:
+
+- Masses: one table of IUPAC standard atomic weights (`src/elements.rs`,
+  `glysys::standard_atomic_weight`) gives every small-molecule atom its mass
+  (fluorine, bromine and iodine had 0: 139 of 990 generic-force-field
+  components of the sample; carbon 12.011 where it was 12.01) and the element
+  column of `system.pdb` (X for Br and most ions before). Amber-typed atoms
+  keep the parameter files' masses (within 0.031% of the table). `prepare`
+  refuses a system with an atom whose mass is not its element's standard
+  weight to 0.1%; the massless extra points of four-site water are virtual
+  sites and pass. Amber type C0 (GLYCAM's calcium) is calcium, not carbon.
+- Impropers as tleap writes them: one parameter line per centre (the most
+  specific; ties to the first found, files searched from the last read), the
+  atoms in that line's order the first time a line is used in a residue and
+  in its sorted form later, residues' atoms met from last to first, wildcard
+  and same-type atoms by index; a line read again from a later file takes
+  that file's place. GlySys wrote every line of equal specificity (an
+  N-sulfated glucosamine got two impropers) in another atom order (improper
+  energy up to 17.8 kcal/mol off tleap's on the parity set). On prep-bench's
+  137 parity systems every improper now has tleap's atoms in tleap's order
+  (improper energy within 1.8e-4 kcal/mol), and so do ff19SB + OPC and ff14SB
+  + TIP3P nucleic-acid and glycoprotein systems (1AAY, 1BNA, 1RNA, 5DZX, 7PYH).
+- Metal coordination records never become bonds (D1: a GalNAc coordinating
+  Ca2+ read as a 3,4-linked form with charge 10.836; a Thr coordinating Na+
+  turned into a glycosylated OLT).
+- CONECT records inside a residue are not bonds; bonds inside a residue come
+  from its template or chemical component (1UWF: a distorted glycerol got a
+  bond its Sage terms lacked).
+- Protein caps (ACE, NME, NH2 bonded to their chain) take ff14SB's ACE, NME
+  and NHE; a monatomic ion residue takes its Amber ion template (iodide,
+  bromide, Cs+, Sr2+, Fe3+, Eu3+ ...; ions without TIP3P parameters, Cu+, Ag+
+  and Tl+, are refused with that reason); free nucleobases and CHES are small
+  molecules. They were sent to the carbohydrate reader before.
+- The generic force field's terms follow their atoms when molecules are
+  regrouped (6ESJ failed "covalently bound small molecules" for a ligand
+  listed before the glycans).
+- A hydrogen bonded to an absent leaving atom leaves with it (a CCD
+  definition flags the leaving O but not its H).
+- A cysteine sulfur bonds one other (closest first; 1IGY had an S-S-S).
+- An amino acid bonded to no other residue of its chain is refused by name
+  ("ff14SB has no template for a free amino acid"); it was built with one
+  terminus and a two-bonded carbonyl carbon.
+- Two heavy atoms closer than 0.8 Å in the built system are refused ("atoms X
+  and Y overlap"); two heterogen residues that are alternate copies of one
+  group keep the more occupied copy (`alternate_location_selected`), and at
+  full occupancy are refused.
+- Covalently bound small molecules are named by residue and atom at both
+  ends; a sugar not read as GLYCAM that then fails as a small molecule says
+  why the reading failed.
+- Generic force field: MDL aromaticity counts a double bond to a fused ring
+  (RDKit's rule) and the `r<n>` primitive is the smallest ring's size; on
+  1,000 components of the sample the Sage terms now equal OpenFF's
+  `label_molecules` for 996 of 996 prepared (970 of 990 before). A
+  four-connected phosphorus gets its AM1-BCC bond corrections (9G1).
+- An input holding only water and monatomic ions is refused ("no solute to
+  prepare"); it gave an empty bundle and exit 0.
+
+### Solvation, salts and the Amber files
 
 Solvated boxes are clear of clashes by the minimum image and start at the
 water template's density, and the Amber files hold TIP3P as tleap writes it
@@ -67,84 +341,6 @@ Output changes (every solvated system changes):
   hydrogens excluded from each other; checked with grompp 2025.4) are
   unchanged. `benchmarks/glysys_water.py` gives the OpenMM parity scripts
   GlySys' water from either kind of prmtop.
-
-### Carbohydrates
-
-Carbohydrates are read from their atoms, and GLYCAM-Web's residues are added.
-On the 2,542 reference lectin-glycan sites of SugarGLIDER, `inspect` now
-parameterizes 91.8% with GLYCAM (0.1.2: 48.0%), 99.3% with `prepare --fix`.
-
-PDBx/mmCIF input and output, and structures beyond the PDB format's limits.
-On 500 random carbohydrate-containing PDB entries with both formats,
-`inspect`, `fix`, `prepare --fix --no-water` and `prepare --no-water` give
-byte-identical results from the two files for 476, 274, 387 and 452 entries;
-every other difference comes from what the PDB file loses: its untyped LINK
-records turn metal coordination into covalent bonds (24, 150, 80 and 32
-entries give the mmCIF result once those records are removed), or it rounds
-the coordinates of newer entries to three decimals (0, 76, 33, 16 entries
-give the PDB result from the rounded mmCIF). `prepare --fix` prepares 29
-entries from mmCIF that fail from the PDB file, and none the other way.
-Of the 293 entries of the same random sample that have no PDB-format file,
-`prepare --fix` prepares 142 (48.5%; the sample's PDB-format entries 53.9%),
-up to 518,640 atoms; the failures are the chemistry the PDB-format entries
-fail on. The 59 sample entries whose repaired structure exceeded 99,999 atoms
-all failed in glycan reading before; none does now, and 12 prepare (up to
-208,880 atoms), from either file.
-
-Output changes:
-
-- `fix`, `inspect` and `prepare` read PDBx/mmCIF as well as PDB, either
-  gzipped, recognized by content. Author identifiers by default (as the PDB
-  file shows them), `--mmcif-ids label` for the label ones. `_struct_conn`
-  types each connection: metal coordination (`metalc`) and hydrogen bonds no
-  longer become covalent bonds, as the untyped LINK records of PDB files do.
-- `fix` writes mmCIF for `-o name.cif`, and whenever PDB cannot hold the
-  repaired structure (more than 99,999 atoms, chain identifiers longer than
-  one character, residue numbers outside -999..9999, long names, coordinates
-  outside -999.999..9999.999 A): to `name.cif`, with a notice. It no longer
-  writes PDB files whose columns run together (5OWU: 973 modelled N-terminal
-  residues reach x = -1007 A).
-- `prepare --fix` no longer fails in glycan reading when the repaired
-  structure has more than 99,999 atoms ("glycan analysis failed ... Invalid
-  data in field": hybrid-36 serials reached crabWURCS).
-- The prepared bundle holds `system.cif` when `system.pdb` cannot hold the
-  solute. `system.pdb` writes solute residue numbers above 9999 modulo 10,000
-  (they were clamped to 9999, so distinct residues shared a number), chain
-  identifiers longer than one character as unused one-character ones, and
-  coordinates that overflow eight columns with fewer decimals.
-- The fixer's PDB output keeps CRYST1 (not the 1 A placeholder of NMR and
-  EM files).
-- `fix` and `prepare --fix` give the same coordinates on every run: clash
-  relief built its restraints in hash-map order, which changes from process
-  to process (1UTE: three runs, three files).
-- Manifests and fix reports record `mmcif_identifiers`; fix reports
-  `output_format`.
-- Carbohydrate residues get the GLYCAM residue their coordinates fit, with
-  GLYCAM atom names, whatever they were called. A GLYCAM name that
-  contradicts the coordinates is corrected (a beta GlcNAc named `0YA` becomes
-  `0YB`); 0.1.2 picked the alpha template for `GAL` on a tie and the beta one
-  for `XYS` (alpha in the CCD).
-- Methyl glycosides split into the sugar and `OME`, sulfate, methyl and
-  acetyl groups into `SO3`, `MEX` and `ACX`, with GLYCAM's charge correction on
-  the oxygen they replace the hydrogen of. Sulfated GAGs now sum to an
-  integer charge (a heparin fragment was -8.124), and the 0.15 e tolerance
-  for them is gone.
-- PREP templates are rebuilt with correct torsions: every internal coordinate
-  was placed 180 degrees off its torsion (ring-closing bonds up to 4.9 A),
-  which moved hydrogens built from template geometry.
-- A free reducing end without O1 gets it back as `ROH`, for the anomer the
-  residue name gives.
-- GLYCAM-Web's galactofuranose templates (`xLU`, `xLD`) are corrected when
-  they are loaded: as shipped they are beta/alpha-L-altrofuranose (C5
-  inverted, and C1 anomeric relative to that wrong C5, so both centres differ
-  from the residue named; crabWURCS reads `LAltf`). After the correction
-  crabWURCS reads `0LU` as `DGalfb` and `0LD` as `DGalfa`, and a deposited
-  D-galactofuranose gets the anomer its coordinates have. An input built by
-  GLYCAM-Web (beta/alpha-L-altrofuranose under a GLYCAM Galf name, which is
-  every galactofuranose GLYCAM-Web builds) is rebuilt from the corrected
-  template: superposed on its anomeric carbon and the atom it is bonded to (so
-  the glycosidic bond is kept) and on its ring, with the residues bonded to it
-  moved rigidly with the atom they hang on; a warning says so.
 - Divalent salts: `cacl2_molar` / `--cacl2` and `mgcl2_molar` / `--mgcl2` add
   Ca2+ and Mg2+ (Li/Merz 12-6, TIP3P) with two Cl- each, counted from the
   water like the NaCl, on top of the NaCl that neutralizes the solute. The
@@ -161,44 +357,61 @@ Output changes:
   TIP3P; protein residues are not scaled (a `charge_scaling` warning lists
   them).
 
-Changes:
+### Protein force fields and water models
 
-- `src/cif.rs` (CIF 1.1 reader, values as spans of the text), `src/mmcif.rs`
-  (mmCIF to the PDB reader's model: `_atom_site`, `_pdbx_poly_seq_scheme`,
-  `_pdbx_unobs_or_zero_occ_residues`, `_pdbx_struct_mod_residue`,
-  `_struct_conn`, `_cell`, `_symmetry`), `src/glycan_view.rs` (the PDB text
-  crabWURCS reads glycans from, for anything outside PDB columns; residues
-  renamed and attachment sites translated back) and `src/writers/mmcif.rs`.
-  The PDB reader's residue assembly is shared (`pdb::ModelAssembler`), and
-  both readers keep every declared connection, typed
-  (`RawModel::connections`).
-- API: `StructureFormat`, `MmcifIdentifiers`, `FixOptions::{mmcif_identifiers,
-  output_format}`, `FixedStructure::format`, `BuildOptions::mmcif_identifiers`,
-  `ParameterizedSystem::{mmcif_string, pdb_limits}`,
-  `write_mmcif`/`write_mmcif_string`, `io::read_structure_text`,
-  `io::decode_structure_bytes`, `io::mmcif`.
-- flate2 (pure-Rust backend) is a direct dependency; it was already in the
-  tree through pdbtbx.
-- Inferring glycosylation links looks up the declared inter-residue bonds
-  once instead of scanning every CONECT record per residue pair: a repaired
-  315,200-atom structure (9LE7) spent over 20 minutes there, now 44 s in
-  all of `prepare`.
-- `src/carbohydrate.rs`: carbohydrate identification by induced subgraph
-  match, stereocentre configuration, linkage form and aglycone/substituent
-  split. It replaces the 12-name CCD table in `prepare` and in the fixer.
-- GLYCAM-Web's residues missing from GLYCAM06j-1 (538, from GMML's
-  `GLYCAM_06k_gmml2.lib`), and its corrections of `3dR`, `4AE` and `WdR`; see
-  `data/amber/PROVENANCE.md`. Templates GLYCAM_06j.dat cannot parameterize
-  completely are never chosen.
-- Fructose of sucrose and raffinose (`2CU`, the residue holds its own
-  glycosidic oxygen) and the other closed anomeric forms.
-- New warnings: `glycan_stereochemistry` (an input follows a GLYCAM library
-  coordinate error, e.g. GLYCAM-Web galactofuranose with C5 inverted) and
-  `unsupported_residue` (why `inspect` lists a residue).
-- `inspect` decides support with the same carbohydrate reading as `prepare`.
-- Removed: the reducing-O1 splitter that moved any atom named O1 (a ketose's
-  C1 hydroxyl) into `ROH`.
+New options; without them nothing changes (when they were added, `prepare` of
+the dipeptide, 1CRN, the GOTW glycan, 1CRN dry, the example glycoprotein, 1CRN
+with `--hmr --cacl2 0.05`, and three nucleic-acid entries with `--fix` gave 57
+files byte for byte as before):
 
+- `prepare --protein-ff ff19sb` (config `protein_force_field`, Python
+  `prepare(protein_ff=...)`): Amber ff19SB as `leaprc.protein.ff19SB` loads it
+  (`parm19.dat`, `frcmod.ff19SB`, `amino19.lib`, the ff14SB termini), with its
+  16 residue-specific CMAP grids assigned as tleap assigns them (C-N-CA-C-N of
+  every residue in a grid's residue list with both neighbours; GLYCAM's NLN,
+  OLS, OLT and OLP get none, as in tleap). The OL15/OL3 and GLYCAM parameter
+  files are applied after ff19SB, as tleap applies them when those leaprc files
+  are sourced after `leaprc.protein.ff19SB`, and only to a system that needs
+  them: both redefine the sulfur Lennard-Jones parameters of ff19SB.
+- `prepare --water opc|opc3|spce|tip4pew` (config `water_model`, Python
+  `prepare(water_model=...)`): the model's Amber box, waters as tleap writes
+  them (O-H, O-H and H-H bonds, no angle) and the ion files of
+  `leaprc.water.<model>` (Li/Merz 12-6 for OPC and OPC3). OPC's and
+  TIP4P-Ew's extra point is a massless site placed from O, H1 and H2.
+- Files: the prmtop gets tleap's `CMAP_COUNT`, `CMAP_RESOLUTION`,
+  `CMAP_PARAMETER_nn`, `CMAP_INDEX` and `NUMEXTRA`; the GROMACS topology
+  `cmaptypes`/`cmap` (the CA of each residue with a CMAP term gets its own atom
+  type, `XC_ALA`, since GROMACS finds a grid by atom types only),
+  `virtual_sites3` and SETTLE at the model's distances; the snapshot keeps the
+  terms and is written as version 2 when it holds them; the manifest records
+  the options and force-field versions. `--ecc` is refused with another water
+  model than TIP3P. The data files are unmodified copies of AmberTools 24.8
+  `dat/leap` (public domain; `data/amber/PROVENANCE.md`).
+- `glysys-energy` evaluates CMAP terms (component `cmap`) and virtual sites in
+  `EnergyEvaluator` and `PbcForceField`. GlySys' dynamics engine does not
+  integrate either yet: `glysys-md`, `SimulationSession` and the CPU
+  integrators refuse a system with CMAP terms, virtual sites or water of another
+  model than TIP3P ("prepared for export; run it in OpenMM, Amber or
+  GROMACS").
+- Fixed on the way: a later parameter file's improper now replaces an earlier
+  one of the same atom types (ff19SB with nucleic acids, which loads
+  `parm10.dat` after `parm19.dat`, wrote 417 impropers of 1AAY twice).
+
+Checked against AmberTools 24.8 tleap on GlySys' own solvated systems: 52
+systems (proteins, glycoproteins, lectin-glycan complexes, nucleic acids with
+and without protein, glycans) in each of ff19SB + OPC, ff19SB + OPC3, ff14SB +
+OPC and ff14SB + TIP3P, 13 in ff14SB + SPC/E and ff19SB + TIP4P-Ew: charges,
+types, Lennard-Jones parameters, masses, and every bond, angle, torsion and
+CMAP term identical in all 234; OpenMM energies of the two prmtops equal to
+4e-7 kcal/mol for bonds, 1-4 and nonbonded terms and exactly for CMAP (angles
+and proper torsions to 0.008 and 0.002 kcal/mol from tleap's degree
+conversion; the impropers then differed in atom order, which the preparation
+fixes above remove: rechecked on the final code for five systems in ff19SB +
+OPC and ff14SB + TIP3P, every term equals tleap's). GROMACS 2025.4 and
+2026.0 reproduce OpenMM's per-term energies of the same systems (CMAP to
+4e-5 kcal/mol). A 200 ps OpenMM NPT run of an ff19SB + OPC glycoprotein holds
+300.7 K with rigid OPC water; an OPC water box settles at 0.9991 g/mL.
+Records in the paper notes (`ff19sb.md`).
 
 ### Dynamics
 
@@ -256,6 +469,23 @@ Changes:
   the GPU, which gains +0.0078 with one group (OpenMM on that box: +0.030 in
   single and +0.0005 in mixed precision). GROMACS does the same; use one
   group to test energy conservation.
+- An explicit GPU request (`glysys-md --backend vulkan`, Python
+  `backend="gpu"`, `BackendPreference::Gpu`) refuses a protocol the GPU
+  engine has no path for, naming it (`glysys_runtime::gpu_unsupported_reason`:
+  restraints, Langevin NPT, Langevin with PME or with the dispersion
+  correction, ...; error kind `UnsupportedModel`), as the runtime documents;
+  it ran such protocols on the CPU with the reason only in `run.json`, for new
+  runs and for checkpoints. `auto` still falls back, and `glysys-md` now
+  prints one line saying why.
+- Checkpoints take a longer schedule: `glysys_dynamics::explicit::reschedule`
+  checks a state against its own schedule, lets only stage lengths and the
+  frame interval change, and re-signs it. `glysys-md benchmark
+  --starting-checkpoint` uses it, and so do the Python checkpoints (written
+  with the planned schedule, restored open-ended): a leap-frog checkpoint
+  failed "checkpoint chemistry fingerprint mismatch" in the benchmark, a
+  glysys-md checkpoint in Python and a Python checkpoint in `glysys-md
+  resume`. Fingerprints are unchanged.
+- A checkpoint whose energy does not match the system says both energies.
 
 ### Hydrogen mass repartitioning and 4 fs steps
 
@@ -356,60 +586,6 @@ Changes:
   Linux keeps Vulkan alone. Compile-checked for aarch64-apple-darwin and
   x86_64-pc-windows-gnu, not run.
 
-### Protein force fields and water models
-
-New options, every default output byte for byte as before (`prepare` of the
-dipeptide, 1CRN, the GOTW glycan, 1CRN dry, the example glycoprotein, 1CRN
-with `--hmr --cacl2 0.05`, and three nucleic-acid entries with `--fix`: 57
-files identical to those of the previous commit):
-
-- `prepare --protein-ff ff19sb` (config `protein_force_field`, Python
-  `prepare(protein_ff=...)`): Amber ff19SB as `leaprc.protein.ff19SB` loads it
-  (`parm19.dat`, `frcmod.ff19SB`, `amino19.lib`, the ff14SB termini), with its
-  16 residue-specific CMAP grids assigned as tleap assigns them (C-N-CA-C-N of
-  every residue in a grid's residue list with both neighbours; GLYCAM's NLN,
-  OLS, OLT and OLP get none, as in tleap). The OL15/OL3 and GLYCAM parameter
-  files are applied after ff19SB, as tleap applies them when those leaprc files
-  are sourced after `leaprc.protein.ff19SB`, and only to a system that needs
-  them: both redefine the sulfur Lennard-Jones parameters of ff19SB.
-- `prepare --water opc|opc3|spce|tip4pew` (config `water_model`, Python
-  `prepare(water_model=...)`): the model's Amber box, waters as tleap writes
-  them (O-H, O-H and H-H bonds, no angle) and the ion files of
-  `leaprc.water.<model>` (Li/Merz 12-6 for OPC and OPC3). OPC's and
-  TIP4P-Ew's extra point is a massless site placed from O, H1 and H2.
-- Files: the prmtop gets tleap's `CMAP_COUNT`, `CMAP_RESOLUTION`,
-  `CMAP_PARAMETER_nn`, `CMAP_INDEX` and `NUMEXTRA`; the GROMACS topology
-  `cmaptypes`/`cmap` (the CA of each residue with a CMAP term gets its own atom
-  type, `XC_ALA`, since GROMACS finds a grid by atom types only),
-  `virtual_sites3` and SETTLE at the model's distances; the snapshot keeps the
-  terms and is written as version 2 when it holds them; the manifest records
-  the options and force-field versions. `--ecc` is refused with another water
-  model than TIP3P. The data files are unmodified copies of AmberTools 24.8
-  `dat/leap` (public domain; `data/amber/PROVENANCE.md`).
-- `glysys-energy` evaluates CMAP terms (component `cmap`) and virtual sites in
-  `EnergyEvaluator` and `PbcForceField`. GlySys' dynamics engine does not
-  integrate either yet: `glysys-md`, `SimulationSession` and the CPU
-  integrators refuse a system with CMAP terms, virtual sites or water of another
-  model than TIP3P ("prepared for export; run it in OpenMM, Amber or
-  GROMACS").
-- Fixed on the way: a later parameter file's improper now replaces an earlier
-  one of the same atom types (ff19SB with nucleic acids, which loads
-  `parm10.dat` after `parm19.dat`, wrote 417 impropers of 1AAY twice).
-
-Checked against AmberTools 24.8 tleap on GlySys' own solvated systems: 52
-systems (proteins, glycoproteins, lectin-glycan complexes, nucleic acids with
-and without protein, glycans) in each of ff19SB + OPC, ff19SB + OPC3, ff14SB +
-OPC and ff14SB + TIP3P, 13 in ff14SB + SPC/E and ff19SB + TIP4P-Ew: charges,
-types, Lennard-Jones parameters, masses, and every bond, angle, torsion and
-CMAP term identical in all 234; OpenMM energies of the two prmtops equal to
-4e-7 kcal/mol for bonds, 1-4 and nonbonded terms and exactly for CMAP (angles
-and proper torsions to 0.008 and 0.002 kcal/mol from tleap's degree
-conversion; impropers differ by the known atom order). GROMACS 2025.4 and
-2026.0 reproduce OpenMM's per-term energies of the same systems (CMAP to
-4e-5 kcal/mol). A 200 ps OpenMM NPT run of an ff19SB + OPC glycoprotein holds
-300.7 K with rigid OPC water; an OPC water box settles at 0.9991 g/mL.
-Records in the paper notes (`ff19sb.md`).
-
 ### Python package
 
 - New `glysys` Python package (`crates/glysys-python`, PyO3 and maturin, one
@@ -426,6 +602,14 @@ Records in the paper notes (`ff19sb.md`).
   `System.to_openmm(water="glysys")` gives GlySys' own water terms (H-O-H
   angle, no H-H spring) for comparisons with the GlySys energy, since the
   prmtop now holds TIP3P as tleap writes it.
+- `Simulation(backend="gpu")` raises `SimulationError` (kind
+  `unsupported-model`) at construction for a protocol the GPU engine cannot
+  run, as documented; it ran on the CPU. `backend="auto"` falls back, and
+  `sim.backend` and `sim.fallback_reason` say which engine runs and why.
+- `ReplicaSimulation(system, replicas=N, seeds=None, ...)`: N replicas of one
+  system batched on one GPU evaluator (`glysys_runtime::ReplicaBatchSession`),
+  one `Trajectory` per replica, stopped replicas reported while the others go
+  on, per-replica checkpoints in the single-run format.
 
 ## 0.1.2 - 2026-10-15
 

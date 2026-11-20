@@ -31,7 +31,7 @@ ff19SB and water-model files of AmberTools 24.8) is embedded in the crate.
 
 ```console
 glysysbuilder fix 1abc.pdb -o fixed.pdb --report fix-report.json
-glysysbuilder fix 1abc.pdb -o fixed.pdb --ph 5.5 --missing-residues internal --remove-water
+glysysbuilder fix 1abc.pdb -o fixed.pdb --ph 5.5 --missing-residues all --remove-water  # terminal tails too
 glysysbuilder fix 8abc.cif.gz -o fixed.cif              # mmCIF in and out, gzipped input
 glysysbuilder inspect input.pdb
 glysysbuilder prepare 1abc.pdb --fix --output prepared   # repair a raw PDB entry first
@@ -96,7 +96,11 @@ terminal atoms scaled and its central atom taking the rest. Water stays TIP3P
 (prosECCo75 uses the CHARMM TIP3P), and protein residues are not scaled.
 
 `glysys-md` is the native session adapter; it does not require WASM or a
-browser. The GPU engine uses Vulkan on Linux and Windows, Metal on macOS and
+browser. `--backend auto` (the default) runs on the GPU when one is usable
+and the GPU engine has a path for the protocol, and otherwise on the CPU,
+printing one line with the reason (also in `run.json`); `--backend vulkan`
+refuses instead, naming what the GPU engine lacks (for example Langevin
+dynamics with the dispersion correction, Langevin NPT, restraints). The GPU engine uses Vulkan on Linux and Windows, Metal on macOS and
 DX12 on Windows; it has been run and measured through Vulkan only (the GPUs
 named below), the Metal and DX12 builds are compile-checked. `--threads` is
 per process, so a Slurm replica should receive only the CPUs in its
@@ -306,11 +310,15 @@ on 505 grids for ff19SB + OPC; 617,276 extra points). In OpenMM 8.6.1
 (Reference, PME, the GlySys coordinates) the two prmtops give the same bond,
 1-4 and nonbonded energies to 4e-7 kcal/mol and the same CMAP energy to the
 last bit; angles differ by up to 0.008 kcal/mol and proper torsions by up to
-0.002 kcal/mol (tleap writes degrees through a rounded radian constant), and
-improper torsions by up to 18 kcal/mol because GlySys orders the outer atoms of
-an improper differently from tleap (known, being fixed separately). The only
-count that differs is one improper of an N-sulfated glucosamine that GlySys
-writes twice (one GAG, known). sander reads the ff19SB + OPC prmtop and gives
+0.002 kcal/mol (tleap writes degrees through a rounded radian constant). These
+234 systems were built before GlySys chose impropers as tleap does; they then
+differed in the order of the outer atoms of most impropers (energy up to
+18 kcal/mol) and in one improper of an N-sulfated glucosamine written twice.
+GlySys now takes tleap's parameter line and atom order for every improper
+(below), and the nucleic-acid and glycoprotein systems rechecked in ff19SB +
+OPC and ff14SB + TIP3P (1AAY, 1BNA, 1RNA, 5DZX, 7PYH) have every term and
+parameter equal to tleap's, no improper in another order and improper energies
+within 6.2e-5 kcal/mol. sander reads the ff19SB + OPC prmtop and gives
 OpenMM's CMAP energy (1CRN: 33.7313 kcal/mol).
 
 GROMACS 2025.4 and 2026.0 read `system.top` unchanged and give, at the
@@ -539,18 +547,35 @@ instead of rejected:
   GLYCAM glycosylated residues are kept;
 - models residues that are absent from the coordinates, taking their exact
   numbering from `REMARK 465` when present and otherwise aligning `SEQRES` as
-  PDBFixer does; internal gaps are closed by cyclic coordinate descent and
-  termini are grown by beam search, and numbering gaps without a physical
-  chain break are left alone;
+  PDBFixer does; internal gaps are closed by cyclic coordinate descent, and
+  numbering gaps without a physical chain break are left alone. Terminal
+  segments are left out by default (`--missing-residues internal`, as
+  `prepare --fix` always did): grown by beam search they are an extended
+  strand pointing away from the protein, which carries no structural
+  information (5OWU: 973 N-terminal residues reaching 3,416 Å).
+  `--missing-residues all` models them too (PDBFixer's behaviour) and warns
+  about each modelled terminal segment longer than 20 residues; `none` models
+  nothing;
+- removes a chain-end residue deposited with fewer than three heavy atoms
+  (it cannot be placed), rebuilds a side-chain atom deposited on top of
+  another atom, and keeps one copy of a group whose alternate locations were
+  deposited as two residues;
 - rebuilds missing heavy atoms from each atom's local template geometry and
   relieves the resulting clashes by a torsion scan and restrained L-BFGS
   minimization in which only new atoms move;
 - assigns protonation states for a pH (default 7): disulfides, metal-bound
   cysteine thiolates, histidine tautomers from hydrogen bonds and metal
   coordination, and N-/O-glycosylated residues;
+- completes a carbohydrate missing exocyclic atoms when its ring is complete
+  (from the CCD definition's geometry; undone if a rebuilt atom would land on
+  another residue);
 - adds hydrogens to proteins, DNA/RNA (Amber OL15/OL3 templates), glycans
   (GLYCAM06j-1 names), waters (oriented to hydrogen bond) and ligands, then
   relaxes hydrogens that touch other atoms.
+
+The repair gives the same coordinates on every run. Metal coordination
+recorded as LINK/CONECT is written back (it documents the site) but never
+used as a chemical bond.
 
 Ligand chemistry comes from the wwPDB Chemical Component Dictionary (CCD). The
 CLI downloads the definitions it needs from the RCSB (only component codes are
@@ -563,7 +588,11 @@ listed in the JSON report.
 
 [`benchmarks/fixer`](benchmarks/fixer) compares `fix` with OpenMM PDBFixer on 30
 PDB entries covering alternate locations, NMR models, modified residues,
-ligands, metals, nucleic acids, glycoproteins and a 58,000-atom assembly.
+ligands, metals, nucleic acids, glycoproteins and a 58,000-atom assembly. On
+330 entries (November 2026, on a shared machine) GlySys repaired 330 and
+PDBFixer 323, in a median 2.3 s against 14.9 s; their clashscores are about the
+same once both outputs' X-H bonds have their nuclear length (medians 10.6 and
+11.3; PDBFixer writes them 1.19 Å long).
 
 ## Carbohydrates are read from their atoms
 
@@ -590,7 +619,25 @@ contradict a residue's name (its galactofuranoses are built with C5 inverted,
 L-altro), a structure that follows the library is parameterized and reported
 (`glycan_stereochemistry`). On the 2,542 reference lectin-glycan sites of
 SugarGLIDER, 91.8% prepare with GLYCAM alone (48.0% with 0.1.2) and 99.3% with
-`--fix` and the generic force field below.
+`--fix` and the generic force field below. These are sites (SugarGLIDER's
+prepared site files), not entries: of the 949 deposited entries those sites
+come from, `prepare --fix` prepares 801 whole (84.4%; 609 before this
+release's preparation fixes).
+
+A contact is a bond only where chemistry allows it: LINK and CONECT records
+between residues are bonds (except metal coordination), and a contact found
+from distances alone is a bond only at a sugar's anomeric carbon (to a
+glycosylation site or a non-polymer residue that no record already bonds it
+to) or at an oxygen GLYCAM can link or substitute. Every other contact is a
+clash, reported (`contact_not_bonded`) and never bonded. A glycosidic atom
+deposited twice (as the sugar's O1 and the partner's oxygen) keeps one copy
+(`duplicate_atom_removed`), a stretched glycosidic bond with no record is read
+as the bond it is (`stretched_glycosidic_bond`), and a residue that lacks an
+atom of its CCD definition is completed (with `--fix`) or refused, never read
+as another sugar. Chemistry built as deposited but unusual (an alpha
+N-glycosidic bond, an alpha GlcNAc in an N-glycan, an O-glycan root of the
+other anomer, an L-sugar under a D name) is reported
+(`unusual_glycan_chemistry`).
 
 ## Generic force field for everything else (`prepare`)
 
@@ -609,7 +656,8 @@ must carry their hydrogens: `prepare --fix` (or `BuildOptions::repair`) runs
 the structure fixer first. Charges are computed at the deposited geometry
 without optimization, and the CCD protonation state is used as-is.
 
-Validation (`scripts/data`, 80 CCD components from the fixer benchmark):
+Validation (`scripts/data`, 80 CCD components from the fixer benchmark; then
+1,000 components of the PDB-wide sample, November 2026):
 
 - Sage assignments are identical to the OpenFF Toolkit's `label_molecules` for
   every bond, angle, torsion, improper and vdW term (≈17,000 terms);
@@ -618,11 +666,40 @@ Validation (`scripts/data`, 80 CCD components from the fixer benchmark):
   (median; 78/80 molecules within 0.05 e on every atom — nitrate and the flavin
   of FAD differ by AmberTools' resonance-form choices);
 - OpenMM energies of GlySys prmtops equal OpenFF Interchange energies for the
-  same charges within 0.003 kcal/mol.
+  same charges within 0.003 kcal/mol;
+- of 1,000 components, GlySys parameterizes 996 (the other four OpenFF refuses
+  as well, or Sage has no bond parameter for: NO and MTN radicals, O2, CO);
+  every bond, angle, torsion, improper and vdW term of the 996 equals
+  `label_molecules`'; AM1-BCC against `antechamber` per-molecule RMS median
+  0.0060 e, every atom within 0.05 e in 873.
+
+Every atom takes its element's standard atomic weight (`src/elements.rs`,
+IUPAC; Amber-typed atoms keep the parameter files' masses, which agree to
+0.031%), and `prepare` refuses a system with an atom that does not (fluorine,
+bromine and iodine in small molecules had mass 0 before; massless extra points
+of four-site water excepted).
 
 Not covered: ligands containing metals (heme and other organometallics),
-ligands covalently bonded to the protein, and ligands whose deposited
-coordinates are incomplete; these are reported per residue.
+ligands covalently bonded to the protein or to a glycan, and ligands whose
+deposited coordinates are incomplete; these are reported per residue.
+
+## Deposited PDB entries
+
+`prepare --fix --no-water` of a uniform random sample of 5,137 of the 26,070
+PDB entries that hold carbohydrates (November 2026; records in the paper
+notes, `prep-bench.md` and `prep-chem.md`) prepares 3,588 (69.8%; 74.1% of
+the 4,844 with a PDB-format file), and 801 of the 949 lectin entries of
+SugarGLIDER (84.4%); before this release's chemistry fixes 2,610 (50.8%) and
+609. Every prepared system has an integral charge (within 1e-6 e in all but
+three, within 1e-3 in all). An entry is refused, with the residue named, for
+what GlySys cannot parameterize: metal-containing or covalently bound ligands,
+ligands or carbohydrates deposited incomplete, carbohydrates GLYCAM lacks
+whose generic parameterization fails (often an AM1 open shell of a sugar cut
+from its glycan), elements outside Sage, a free amino acid (ff14SB has no
+template with both termini), or two heavy atoms closer than 0.8 Å (one group
+deposited twice). On 137 systems of the prep-bench parity set, tleap 24.8
+gives the same charges, types and terms with the same parameters, every
+improper in the same atom order (improper energy within 1.8e-4 kcal/mol).
 
 ## Python
 
@@ -640,7 +717,13 @@ trajectory = sim.run(ps=10)                    # trajectory.coordinates: (frames
 handoff = system.to_openmm()                   # openmm System, Topology, positions
 ```
 
-`prepare(hmr=True)` and `Simulation(system, hmr=True, timestep_fs=4)`
+`backend="gpu"` raises (with the reason) for a protocol the GPU engine cannot
+run, where `"auto"` falls back to the CPU and says why (`sim.backend`,
+`sim.fallback_reason`). `glysys.ReplicaSimulation(system, replicas=N)` runs N
+seeds of one system batched on one GPU evaluator, as `glysys-md run
+--replicas N`, one trajectory per replica, and writes each replica's
+checkpoint in the single-run format. `prepare(hmr=True)` and
+`Simulation(system, hmr=True, timestep_fs=4)`
 repartition hydrogen masses as `prepare --hmr` and `glysys-md run --hmr` do,
 and `to_openmm(water="glysys")` gives OpenMM GlySys' own water terms for
 energy comparisons. `prepare(protein_ff="ff19sb", water_model="opc")` takes
@@ -711,10 +794,12 @@ SPC/E and TIP4P-Ew). Every combination is written for Amber, OpenMM and
 GROMACS; GlySys' own dynamics engine runs ff14SB with TIP3P (or a dry system)
 only.
 
-Input waters and free ions are removed and rebuilt. Protein hydrogens are
-regenerated from the selected Amber templates. Supplied glycan hydrogens whose
-names are compatible with the selected GLYCAM template retain their original
-coordinates; only absent glycan hydrogens are reconstructed.
+Input waters and free ions are removed and rebuilt; an input holding nothing
+else is refused ("no solute to prepare"). Protein hydrogens are regenerated
+from the selected Amber templates. Supplied glycan hydrogens whose names are
+compatible with the selected GLYCAM template retain their original
+coordinates (the `input_glycan_hydrogens_preserved` warning counts them);
+only absent glycan hydrogens are reconstructed.
 
 ## Licensing
 
