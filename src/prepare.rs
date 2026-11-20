@@ -974,6 +974,7 @@ impl SystemBuilder {
         }
         bonds.sort_unstable();
         bonds.dedup();
+        unusual_glycan_linkages(&atoms, &residues, &bonds, warnings);
         // Two heavy atoms closer than any bond are two copies of one group
         // (alternate locations kept as separate residues): not a structure.
         if let Some((first, second, distance)) = overlapping_atoms(&atoms) {
@@ -1745,6 +1746,29 @@ fn resolve_carbohydrates(
             }
         }
         let name = residue.reference.name.as_str();
+        // A reading in the other enantiomeric series than the name means
+        // (2W08: a NAG whose C2, C3 and C5 are inverted reads as L-GalNAc)
+        // is built as deposited, and said.
+        if let (Some(hint), Some(read)) = (
+            crate::carbohydrate::ccd_hint(name).and_then(|hint| hint.chars().next()),
+            identified.template.chars().nth(1),
+        ) && hint.is_ascii_uppercase() != read.is_ascii_uppercase()
+        {
+            let series = |letter: char| {
+                if letter.is_ascii_uppercase() {
+                    "D"
+                } else {
+                    "L"
+                }
+            };
+            warnings.push(BuildWarning::UnusualGlycanChemistry(format!(
+                "{}: the coordinates give GLYCAM {}, an {}-sugar, where {name} names a {}-sugar; built as deposited",
+                residue.reference,
+                identified.template,
+                series(read),
+                series(hint)
+            )));
+        }
         let renamed = identified
             .atoms
             .iter()
@@ -2778,6 +2802,107 @@ fn infer_cross_residue_bonds(
                         bonds.push([left, right]);
                     }
                 }
+            }
+        }
+    }
+}
+
+/// Glycan residues of the anomer nature does not make: an alpha N-glycosidic
+/// bond to Asn, an alpha GlcNAc anywhere in an N-glycan (N-glycan GlcNAc is
+/// beta; 3GHG models 11 of them alpha), and an O-glycan root on Ser/Thr of the
+/// other anomer than the natural one (alpha GalNAc, Man and Fuc; beta GlcNAc,
+/// Xyl and Glc).  GlySys follows the coordinates and reports each one.
+fn unusual_glycan_linkages(
+    atoms: &[Atom],
+    residues: &[Residue],
+    bonds: &[[usize; 2]],
+    warnings: &mut Vec<BuildWarning>,
+) {
+    let label = |residue: &Residue| {
+        format!(
+            "{}/{}/{}{}",
+            residue.chain,
+            residue.name,
+            residue.number,
+            residue.insertion_code.map(String::from).unwrap_or_default()
+        )
+    };
+    let code = |residue: &Residue| {
+        let mut chars = residue.name.chars().skip(1);
+        Some((chars.next()?, chars.next()?))
+    };
+    // N-glycans: the carbohydrate residues reachable from an Asn ND2.
+    let mut neighbours = vec![Vec::new(); residues.len()];
+    let mut roots = Vec::new();
+    for &[first, second] in bonds {
+        let (a, b) = (atoms[first].residue, atoms[second].residue);
+        if a == b {
+            continue;
+        }
+        for (x, y, atom) in [(a, b, first), (b, a, second)] {
+            if residues[x].name == "NLN" && atoms[atom].name == "ND2" {
+                roots.push((y, x));
+            }
+        }
+        neighbours[a].push(b);
+        neighbours[b].push(a);
+    }
+    let protein = |index: usize| PROTEIN_RESIDUES.contains(&residues[index].name.as_str());
+    for &(root, asn) in &roots {
+        let mut seen = HashSet::from([root]);
+        let mut queue = VecDeque::from([root]);
+        while let Some(current) = queue.pop_front() {
+            if current != root && code(&residues[current]) == Some(('Y', 'A')) {
+                warnings.push(BuildWarning::UnusualGlycanChemistry(format!(
+                    "{}: an alpha GlcNAc in the N-glycan on {}, where GlcNAc is beta in nature; built as deposited",
+                    label(&residues[current]),
+                    label(&residues[asn])
+                )));
+            }
+            for &next in &neighbours[current] {
+                if !protein(next) && seen.insert(next) {
+                    queue.push_back(next);
+                }
+            }
+        }
+    }
+    for &[first, second] in bonds {
+        for (protein, sugar) in [(first, second), (second, first)] {
+            let site = &residues[atoms[protein].residue];
+            let glycan = &residues[atoms[sugar].residue];
+            let attached = matches!(
+                (site.name.as_str(), atoms[protein].name.as_str()),
+                ("NLN", "ND2") | ("OLS", "OG") | ("OLT", "OG1")
+            );
+            if !attached || atoms[sugar].name != "C1" {
+                continue;
+            }
+            let mut code = glycan.name.chars().skip(1);
+            let (Some(letter), Some(anomer)) = (code.next(), code.next()) else {
+                continue;
+            };
+            let natural = match (site.name.as_str(), letter) {
+                ("NLN", _) => 'B',
+                (_, 'V' | 'M' | 'f') => 'A',
+                (_, 'Y' | 'X' | 'G') => 'B',
+                _ => continue,
+            };
+            if anomer != natural {
+                let name = |anomer: char| if anomer == 'A' { "alpha" } else { "beta" };
+                warnings.push(BuildWarning::UnusualGlycanChemistry(format!(
+                    "{}/{}/{}{} C1 - {}/{}/{}{} {}: an {} linkage, which is {} in nature; built as deposited",
+                    glycan.chain,
+                    glycan.name,
+                    glycan.number,
+                    glycan.insertion_code.map(String::from).unwrap_or_default(),
+                    site.chain,
+                    site.name,
+                    site.number,
+                    site.insertion_code.map(String::from).unwrap_or_default(),
+                    atoms[protein].name,
+                    name(anomer),
+                    name(natural)
+                )));
             }
         }
     }

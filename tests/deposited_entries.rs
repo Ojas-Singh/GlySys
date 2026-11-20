@@ -638,6 +638,45 @@ fn alternates_split_over_two_residues_keep_one_copy() {
     assert!(error.contains("overlap"), "{error}");
 }
 
+fn unusual(system: &ParameterizedSystem) -> Vec<String> {
+    system
+        .report()
+        .warnings
+        .iter()
+        .filter_map(|warning| match warning {
+            BuildWarning::UnusualGlycanChemistry(message) => Some(message.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Item 9: unnatural chemistry the coordinates give is built as deposited
+/// and reported as `unusual_glycan_chemistry`, one warning per residue:
+/// 3GHG models the second GlcNAc of an N-glycan alpha.
+#[test]
+fn an_alpha_glcnac_in_an_n_glycan_is_reported() {
+    let prepared = builder(ComponentLibrary::new(), true)
+        .prepare_pdb_str(include_str!("fixtures/prepare/3ghg_alpha_glcnac.pdb"))
+        .unwrap();
+    assert_eq!(glycam_readings(&prepared), ["4YB", "0YA"]);
+    let warnings = unusual(&prepared);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].starts_with("W/0YA/2") && warnings[0].contains("H/NLN/364"));
+}
+
+/// Item 9: 2W08's NAG on Asn A32 has C2, C3 and C5 modelled inverted, so its
+/// coordinates are an L-GalNAc; built as deposited and reported.
+#[test]
+fn an_l_sugar_where_the_name_means_a_d_sugar_is_reported() {
+    let prepared = builder(ComponentLibrary::new(), true)
+        .prepare_pdb_str(include_str!("fixtures/prepare/2w08_l_galnac_on_asn.pdb"))
+        .unwrap();
+    assert_eq!(glycam_readings(&prepared), ["0vB"]);
+    let warnings = unusual(&prepared);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("A/NAG/207") && warnings[0].contains("L-sugar"));
+}
+
 /// Improper torsions of a tleap prmtop: (atoms in written order, force).
 fn tleap_impropers(prmtop: &str) -> Vec<([usize; 4], f64)> {
     let section = |name: &str| -> Vec<f64> {

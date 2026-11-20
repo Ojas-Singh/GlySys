@@ -676,6 +676,15 @@ const CCD_HINTS: &[(&str, &str)] = &[
     ("Z9N", "MB"),
 ];
 
+/// The GLYCAM residue code (without its linkage character) that a wwPDB
+/// chemical component names, if it is one GLYCAM has.
+pub(crate) fn ccd_hint(name: &str) -> Option<&'static str> {
+    CCD_HINTS
+        .iter()
+        .find(|(code, _)| *code == name)
+        .map(|(_, suffix)| *suffix)
+}
+
 /// Mappings examined per residue type (graph automorphisms are few).
 const MAX_MAPPINGS: usize = 64;
 /// A chiral volume below this (A^3) is too flat to read a configuration from.
