@@ -31,8 +31,10 @@ in the crate.
 ```console
 glysysbuilder fix 1abc.pdb -o fixed.pdb --report fix-report.json
 glysysbuilder fix 1abc.pdb -o fixed.pdb --ph 5.5 --missing-residues internal --remove-water
+glysysbuilder fix 8abc.cif.gz -o fixed.cif              # mmCIF in and out, gzipped input
 glysysbuilder inspect input.pdb
 glysysbuilder prepare 1abc.pdb --fix --output prepared   # repair a raw PDB entry first
+glysysbuilder prepare 8abc.cif.gz --fix --output prepared   # an mmCIF-only entry
 glysysbuilder prepare input.pdb --output prepared
 glysysbuilder prepare input.pdb -o prepared --padding 12 --salt 0.15 --seed 7
 glysysbuilder prepare input.pdb -o prepared --protonation A:42=HID
@@ -348,7 +350,34 @@ copies minimized coordinates back without a file-format round trip.
 
 ## Input contract
 
-`prepare` accepts PDB files whose heavy atoms are complete (use `--fix` for
+Structures are PDB or PDBx/mmCIF files, either optionally gzipped
+(`.pdb.gz`, `.ent.gz`, `.cif.gz`); the format is recognized from the content
+(an mmCIF file opens a `data_` block), so every command and every `*_str`
+library entry point takes both. From mmCIF GlySys reads what it reads from a
+PDB file: `_atom_site` (models, alternate locations, occupancies, insertion
+codes, chain identifiers of any length, residue numbers beyond 9999), with
+the author identifiers the PDB file shows (`--mmcif-ids label` for the label
+identifiers; residues without a `label_seq_id` keep their author number);
+SEQRES from `_pdbx_poly_seq_scheme`, REMARK 465 from
+`_pdbx_unobs_or_zero_occ_residues`, MODRES from `_pdbx_struct_mod_residue`,
+CRYST1 from `_cell`/`_symmetry`, and LINK/SSBOND from `_struct_conn`. mmCIF
+types each connection: metal coordination (`metalc`) and hydrogen bonds are
+never read as covalent bonds, whereas a PDB LINK record cannot say which it
+is. Biological assemblies are not generated.
+
+Output: `fix` writes PDB, or mmCIF for `-o name.cif`. When PDB cannot hold
+the repaired structure (more than 99,999 atoms, chain identifiers longer than
+one character, residue numbers outside -999 to 9999, residue names longer
+than three characters, coordinates outside -999.999 to 9999.999 Å), `fix`
+writes mmCIF (`_atom_site`, typed `_struct_conn`, `_cell`) to the same name
+with a `.cif` extension and says so; it never writes a PDB file whose columns
+run together. A prepared bundle then also holds `system.cif` with every
+identifier exact; `system.pdb` keeps fixed columns by writing residue numbers
+above 9999 modulo 10,000 (the GROMACS, OpenMM and cpptraj convention),
+long chain identifiers as unused one-character ones, solvent in chains of
+9,999 residues, and atom serials that repeat after 99,999.
+
+`prepare` accepts structures whose heavy atoms are complete (use `--fix` for
 raw PDB entries). It supports DNA and RNA (Amber OL15/OL3; a 5'-terminal
 phosphate is removed), structural Mg/Ca/Zn/Mn/Fe(II)/Cu/Co/Ni/Cd/Hg ions
 (Li/Merz 12-6 compromise set; coordination bonds are not modelled), small

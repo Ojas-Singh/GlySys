@@ -6,8 +6,51 @@ Carbohydrates are read from their atoms, and GLYCAM-Web's residues are added.
 On the 2,542 reference lectin-glycan sites of SugarGLIDER, `inspect` now
 parameterizes 91.8% with GLYCAM (0.1.2: 48.0%), 99.3% with `prepare --fix`.
 
+PDBx/mmCIF input and output, and structures beyond the PDB format's limits.
+On 500 random carbohydrate-containing PDB entries with both formats,
+`inspect`, `fix`, `prepare --fix --no-water` and `prepare --no-water` give
+byte-identical results from the two files for 476, 274, 387 and 452 entries;
+every other difference comes from what the PDB file loses: its untyped LINK
+records turn metal coordination into covalent bonds (24, 150, 80 and 32
+entries give the mmCIF result once those records are removed), or it rounds
+the coordinates of newer entries to three decimals (0, 76, 33, 16 entries
+give the PDB result from the rounded mmCIF). `prepare --fix` prepares 29
+entries from mmCIF that fail from the PDB file, and none the other way.
+Of the 293 entries of the same random sample that have no PDB-format file,
+`prepare --fix` prepares 142 (48.5%; the sample's PDB-format entries 53.9%),
+up to 518,640 atoms; the failures are the chemistry the PDB-format entries
+fail on. The 59 sample entries whose repaired structure exceeded 99,999 atoms
+all failed in glycan reading before; none does now, and 12 prepare (up to
+208,880 atoms), from either file.
+
 Output changes:
 
+- `fix`, `inspect` and `prepare` read PDBx/mmCIF as well as PDB, either
+  gzipped, recognized by content. Author identifiers by default (as the PDB
+  file shows them), `--mmcif-ids label` for the label ones. `_struct_conn`
+  types each connection: metal coordination (`metalc`) and hydrogen bonds no
+  longer become covalent bonds, as the untyped LINK records of PDB files do.
+- `fix` writes mmCIF for `-o name.cif`, and whenever PDB cannot hold the
+  repaired structure (more than 99,999 atoms, chain identifiers longer than
+  one character, residue numbers outside -999..9999, long names, coordinates
+  outside -999.999..9999.999 A): to `name.cif`, with a notice. It no longer
+  writes PDB files whose columns run together (5OWU: 973 modelled N-terminal
+  residues reach x = -1007 A).
+- `prepare --fix` no longer fails in glycan reading when the repaired
+  structure has more than 99,999 atoms ("glycan analysis failed ... Invalid
+  data in field": hybrid-36 serials reached crabWURCS).
+- The prepared bundle holds `system.cif` when `system.pdb` cannot hold the
+  solute. `system.pdb` writes solute residue numbers above 9999 modulo 10,000
+  (they were clamped to 9999, so distinct residues shared a number), chain
+  identifiers longer than one character as unused one-character ones, and
+  coordinates that overflow eight columns with fewer decimals.
+- The fixer's PDB output keeps CRYST1 (not the 1 A placeholder of NMR and
+  EM files).
+- `fix` and `prepare --fix` give the same coordinates on every run: clash
+  relief built its restraints in hash-map order, which changes from process
+  to process (1UTE: three runs, three files).
+- Manifests and fix reports record `mmcif_identifiers`; fix reports
+  `output_format`.
 - Carbohydrate residues get the GLYCAM residue their coordinates fit, with
   GLYCAM atom names, whatever they were called. A GLYCAM name that
   contradicts the coordinates is corrected (a beta GlcNAc named `0YA` becomes
@@ -52,6 +95,26 @@ Output changes:
 
 ### Changes
 
+- `src/cif.rs` (CIF 1.1 reader, values as spans of the text), `src/mmcif.rs`
+  (mmCIF to the PDB reader's model: `_atom_site`, `_pdbx_poly_seq_scheme`,
+  `_pdbx_unobs_or_zero_occ_residues`, `_pdbx_struct_mod_residue`,
+  `_struct_conn`, `_cell`, `_symmetry`), `src/glycan_view.rs` (the PDB text
+  crabWURCS reads glycans from, for anything outside PDB columns; residues
+  renamed and attachment sites translated back) and `src/writers/mmcif.rs`.
+  The PDB reader's residue assembly is shared (`pdb::ModelAssembler`), and
+  both readers keep every declared connection, typed
+  (`RawModel::connections`).
+- API: `StructureFormat`, `MmcifIdentifiers`, `FixOptions::{mmcif_identifiers,
+  output_format}`, `FixedStructure::format`, `BuildOptions::mmcif_identifiers`,
+  `ParameterizedSystem::{mmcif_string, pdb_limits}`,
+  `write_mmcif`/`write_mmcif_string`, `io::read_structure_text`,
+  `io::decode_structure_bytes`, `io::mmcif`.
+- flate2 (pure-Rust backend) is a direct dependency; it was already in the
+  tree through pdbtbx.
+- Inferring glycosylation links looks up the declared inter-residue bonds
+  once instead of scanning every CONECT record per residue pair: a repaired
+  315,200-atom structure (9LE7) spent over 20 minutes there, now 44 s in
+  all of `prepare`.
 - `src/carbohydrate.rs`: carbohydrate identification by induced subgraph
   match, stereocentre configuration, linkage form and aglycone/substituent
   split. It replaces the 12-name CCD table in `prepare` and in the fixer.
