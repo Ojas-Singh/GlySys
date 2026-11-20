@@ -65,15 +65,20 @@ invocation) ORs the rebuild flags and writes the indirect arguments
 rebuild workgroup whose replica has a clear flag returns at once (a
 workgroup-uniform test), leaving that replica's tiles, reference positions
 and counter untouched. The alternative, rebuilding every replica when any
-needs it, costs a full tile build of every replica on most steps once R is
-large (a 7.7k-atom replica rebuilds every ~6 steps), and makes a replica's
-list depend on the others. The spatial resort is scheduled by the host every
-64 steps and after uploads, the same for all replicas (as each would do
-alone).
+needs it, was measured as a patched variant on the glycan box: the same
+device time per replica-step at 4, 8 and 16 replicas (within 1%), because the
+replicas' rebuild steps are strongly correlated (all are rebuilt at each
+common resort, and their fastest atoms reach half the skin after about the
+same number of steps), so it adds only 7-12% replica-rebuilds, and several
+replicas' tile builds share one dispatch. Per-replica rebuild costs the same
+and keeps each replica's list, and so its trajectory, its own. The spatial
+resort is scheduled by the host every 64 steps and after uploads, the same
+for all replicas (as each would do alone).
 
 The pair kernel's workgroups per block (`pair_splits`) are chosen from the
 total number of blocks of the batch, so a large batch uses one workgroup per
-block. Replica r of a batch does the arithmetic of the same replica run
+block (measured against two: equal at 4 replicas, 1-1.5% faster at 8 and
+16). Replica r of a batch does the arithmetic of the same replica run
 alone with the same number of workgroups per block, and is bitwise identical
 to it (see below for the driver's part in that); with a different number,
 the f32 pair gradients are summed in another order.
