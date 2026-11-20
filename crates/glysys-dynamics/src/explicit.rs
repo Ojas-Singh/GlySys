@@ -930,6 +930,9 @@ impl<'a> ExplicitSimulation<'a> {
     {
         progress("prepare", 0, 1, 0., 0.);
         protocol.validate()?;
+        if let Some(reason) = system.export_only_reason() {
+            return Err(invalid(reason));
+        }
         if protocol.solvent != SolventModel::Explicit {
             return Err(invalid("explicit driver needs solvent=explicit"));
         }
