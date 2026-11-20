@@ -2038,6 +2038,99 @@ pub(crate) fn duplicated_anomeric_atoms(
     found
 }
 
+/// Alternate copies of one group deposited as two residues (1OKO: GLA B901
+/// altloc A, occupancy 0.40, and GAL B902 altloc B, 0.60, at one place;
+/// 9SD8: GLC A703 and BGC A708 at 0.50 without labels).  Two residues are
+/// copies when at least three heavy atoms, and at least half of those of the
+/// smaller, lie within 1.0 A of heavy atoms of the other, and neither has a
+/// heavy atom at full occupancy.  As for alternate locations within one
+/// residue, one copy is kept: the higher mean occupancy, else the first.
+/// Returns (removed, kept, alternates) residue indices; `alternates` is false
+/// for two copies at full occupancy, which are not alternates but an overlap
+/// (nothing is to be removed then).  `considered(index)` selects the
+/// residues that take part (heterogens: not polymer, water or ions).
+pub(crate) fn alternate_copies(
+    residues: &[PdbResidue],
+    considered: impl Fn(usize) -> bool,
+) -> Vec<(usize, usize, bool)> {
+    const NEAR: f64 = 1.0;
+    let heavy = |r: usize| {
+        residues[r]
+            .atoms
+            .iter()
+            .filter(|atom| atomic_number(&atom.element) > 1)
+            .collect::<Vec<_>>()
+    };
+    let partial = |r: usize| heavy(r).iter().all(|atom| atom.occupancy < 0.999);
+    let mean_occupancy = |r: usize| {
+        let atoms = heavy(r);
+        atoms.iter().map(|atom| atom.occupancy).sum::<f64>() / atoms.len().max(1) as f64
+    };
+    let cell = |p: Vec3| {
+        (
+            (p.x / NEAR).floor() as i64,
+            (p.y / NEAR).floor() as i64,
+            (p.z / NEAR).floor() as i64,
+        )
+    };
+    let mut grid: HashMap<(i64, i64, i64), Vec<(usize, Vec3)>> = HashMap::new();
+    let candidates = (0..residues.len())
+        .filter(|&r| considered(r) && heavy(r).len() >= 3)
+        .collect::<Vec<_>>();
+    for &r in &candidates {
+        for atom in heavy(r) {
+            grid.entry(cell(atom.position))
+                .or_default()
+                .push((r, atom.position));
+        }
+    }
+    let mut removed = BTreeMap::<usize, (usize, bool)>::new();
+    for &r in &candidates {
+        // Heavy atoms of `r` near each other residue.
+        let mut near: BTreeMap<usize, usize> = BTreeMap::new();
+        for atom in heavy(r) {
+            let (cx, cy, cz) = cell(atom.position);
+            let mut seen = BTreeSet::new();
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    for dz in -1..=1 {
+                        for &(s, position) in
+                            grid.get(&(cx + dx, cy + dy, cz + dz)).into_iter().flatten()
+                        {
+                            if s != r
+                                && position.distance2(atom.position) < NEAR * NEAR
+                                && seen.insert(s)
+                            {
+                                *near.entry(s).or_default() += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (s, count) in near {
+            let smaller = heavy(r).len().min(heavy(s).len());
+            if s < r || count < 3 || 2 * count < smaller {
+                continue;
+            }
+            let (keep, drop) = if mean_occupancy(s) > mean_occupancy(r) + 1.0e-6 {
+                (s, r)
+            } else {
+                (r, s)
+            };
+            if !removed.contains_key(&keep) {
+                removed
+                    .entry(drop)
+                    .or_insert((keep, partial(r) && partial(s)));
+            }
+        }
+    }
+    removed
+        .into_iter()
+        .map(|(drop, (keep, alternates))| (drop, keep, alternates))
+        .collect()
+}
+
 /// Bond-length cutoff between atoms of different residues.
 pub(crate) fn inter_residue_bond_limit(first: u8, second: u8) -> f64 {
     covalent_radius(first) + covalent_radius(second) + 0.25

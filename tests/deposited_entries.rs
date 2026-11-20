@@ -612,3 +612,28 @@ fn a_cysteine_in_two_ssbond_records_bonds_one_partner() {
         assert!((charge - charge.round()).abs() < 1.0e-6);
     }
 }
+
+/// D2: the two anomers of one galactose deposited as two residues, altloc A
+/// (GLA B901, 0.40) and altloc B (GAL B902, 0.60).  Both were kept, bonded to
+/// each other through their overlapping atoms, and failed in AM1.  One copy
+/// is kept, the higher occupancy, with or without the repair.
+#[test]
+fn alternates_split_over_two_residues_keep_one_copy() {
+    let pdb = include_str!("fixtures/prepare/1oko_split_alternates.pdb");
+    for repair in [false, true] {
+        let prepared = builder(ComponentLibrary::new(), repair)
+            .prepare_pdb_str(pdb)
+            .unwrap_or_else(|error| panic!("repair {repair}: {error}"));
+        assert_eq!(glycam_readings(&prepared), ["0LB + ROH"], "repair {repair}");
+        assert!(prepared.report().warnings.iter().any(|w| matches!(w,
+            BuildWarning::AlternateLocationSelected(m) if m.contains("B/GLA/901") && m.contains("removed"))));
+    }
+    // At full occupancy they are not alternates: preparation refuses the
+    // overlap rather than build two molecules in one place.
+    let full = pdb.replace(" 0.40 ", " 1.00 ").replace(" 0.60 ", " 1.00 ");
+    let error = builder(ComponentLibrary::new(), false)
+        .prepare_pdb_str(&full)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("overlap"), "{error}");
+}

@@ -343,6 +343,7 @@ impl StructureFixer {
         }
 
         self.apply_removal_policy(&mut work, &mut report);
+        remove_alternate_copies(&mut work, &mut report);
         remove_duplicated_atoms(&mut work, &mut report);
         self.remove_leaving_anomeric_atoms(&mut work, &mut report);
         if options.replace_nonstandard {
@@ -910,7 +911,7 @@ impl StructureFixer {
         for &index in removed.iter().rev() {
             let residue = work.residues.remove(index);
             report.warnings.push(format!(
-                "{}: removed, only {} deposited at a chain end",
+                "{}: removed, only {} {UNPLACEABLE_CHAIN_END}",
                 residue.label(),
                 residue
                     .atoms
@@ -1477,7 +1478,40 @@ pub(crate) fn glycan_completion_template(
 /// Phrases of the repair notes for atoms removed from carbohydrates
 /// (preparation repeats these notes in its manifest).
 pub(crate) const DEPOSITED_TWICE: &str = "the same glycosidic atom deposited twice";
+pub(crate) const ALTERNATE_COPY: &str = "an alternate copy of";
+pub(crate) const UNPLACEABLE_CHAIN_END: &str = "deposited at a chain end";
 pub(crate) const LEAVING_ANOMERIC_ATOM: &str = "the leaving anomeric atom";
+
+/// Keep one of two heterogen residues that are alternate copies of one group
+/// (see [`crate::carbohydrate::alternate_copies`]).
+fn remove_alternate_copies(work: &mut Work, report: &mut FixReport) {
+    let views = work
+        .residues
+        .iter()
+        .map(|residue| pdb_residue(residue, false))
+        .collect::<Vec<_>>();
+    let copies = crate::carbohydrate::alternate_copies(&views, |index| {
+        matches!(
+            work.residues[index].kind,
+            ResidueKind::Glycan | ResidueKind::Ligand
+        )
+    });
+    for &(drop, keep, _) in copies.iter().rev().filter(|(_, _, alternates)| *alternates) {
+        let note = format!(
+            "{} removed: {ALTERNATE_COPY} {} deposited as another residue (kept the higher occupancy)",
+            work.residues[drop].label(),
+            work.residues[keep].label()
+        );
+        report.warnings.push(note);
+        let residue = work.residues.remove(drop);
+        *report
+            .removed_residues
+            .entry(residue.input_name.clone())
+            .or_default() += 1;
+        work.bonds
+            .retain(|((a, _), (b, _))| *a != residue.uid && *b != residue.uid);
+    }
+}
 
 /// Remove the anomeric-side copy of glycosidic atoms deposited twice (see
 /// [`crate::carbohydrate::duplicated_anomeric_atoms`]).

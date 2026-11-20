@@ -189,7 +189,14 @@ impl SystemBuilder {
             let warnings = &mut prepared.report.warnings;
             warnings.insert(0, BuildWarning::StructureRepaired(note));
             for (position, message) in removed.into_iter().enumerate() {
-                warnings.insert(1 + position, BuildWarning::DuplicateAtomRemoved(message));
+                let warning = if message.contains(crate::fix::ALTERNATE_COPY) {
+                    BuildWarning::AlternateLocationSelected(message)
+                } else if message.contains(crate::fix::UNPLACEABLE_CHAIN_END) {
+                    BuildWarning::StructureRepaired(message)
+                } else {
+                    BuildWarning::DuplicateAtomRemoved(message)
+                };
+                warnings.insert(1 + position, warning);
             }
             return Ok(prepared);
         }
@@ -218,14 +225,17 @@ impl SystemBuilder {
             report.replaced_residues.len(),
             report.hydrogens_added
         );
-        // Glycosidic atoms the repair removed (deposited twice, or a leaving
-        // O1 kept on a linked anomeric carbon).
+        // What the repair removed: glycosidic atoms deposited twice or a
+        // leaving O1 kept on a linked anomeric carbon, alternate copies of a
+        // group, residues it could not place at a chain end.
         let removed = report
             .warnings
             .iter()
             .filter(|warning| {
                 warning.contains(crate::fix::DEPOSITED_TWICE)
                     || warning.contains(crate::fix::LEAVING_ANOMERIC_ATOM)
+                    || warning.contains(crate::fix::ALTERNATE_COPY)
+                    || warning.contains(crate::fix::UNPLACEABLE_CHAIN_END)
             })
             .cloned()
             .collect();
@@ -352,8 +362,10 @@ impl SystemBuilder {
             })
             .cloned()
             .collect::<Vec<_>>();
-        protein_caps(&mut kept);
+        let caps = protein_caps(&mut kept);
         let ions = self.ion_residues(&mut kept);
+        // An overlap is reported when the structure is prepared.
+        let _ = remove_alternate_copies(&mut kept, &caps, &ions, &mut Vec::new());
         remove_duplicated_anomeric_atoms(&mut kept, &mut Vec::new());
         let incomplete = self.incomplete_carbohydrates(&kept);
         let mut declared = declared_atom_bonds(parsed);
@@ -525,6 +537,7 @@ impl SystemBuilder {
             .collect::<Vec<_>>();
         let caps = protein_caps(&mut kept);
         let ions = self.ion_residues(&mut kept);
+        remove_alternate_copies(&mut kept, &caps, &ions, warnings)?;
         remove_duplicated_anomeric_atoms(&mut kept, warnings);
         let incomplete = self.incomplete_carbohydrates(&kept);
         let mut declared_bonds = declared_atom_bonds(parsed);
@@ -961,6 +974,26 @@ impl SystemBuilder {
         }
         bonds.sort_unstable();
         bonds.dedup();
+        // Two heavy atoms closer than any bond are two copies of one group
+        // (alternate locations kept as separate residues): not a structure.
+        if let Some((first, second, distance)) = overlapping_atoms(&atoms) {
+            let label = |index: usize| {
+                let residue = &residues[atoms[index].residue];
+                format!(
+                    "{}/{}/{}{} {}",
+                    residue.chain,
+                    residue.name,
+                    residue.number,
+                    residue.insertion_code.map(String::from).unwrap_or_default(),
+                    atoms[index].name
+                )
+            };
+            return Err(BuildError::InvalidPdb(format!(
+                "atoms {} and {} overlap ({distance:.2} A): two copies of one group, e.g. alternate locations deposited as separate residues",
+                label(first),
+                label(second)
+            )));
+        }
         apply_substituent_charges(&mut atoms, &residues, &bonds, &self.templates);
 
         let (component_count, component_by_residue) =
@@ -1282,6 +1315,40 @@ fn protein_caps(residues: &mut [PdbResidue]) -> HashSet<pdb::ResidueKey> {
     caps
 }
 
+/// Keep one of two heterogen residues that are alternate copies of one group
+/// (see [`crate::carbohydrate::alternate_copies`]).
+fn remove_alternate_copies(
+    residues: &mut Vec<PdbResidue>,
+    caps: &HashSet<pdb::ResidueKey>,
+    ions: &HashSet<pdb::ResidueKey>,
+    warnings: &mut Vec<BuildWarning>,
+) -> Result<()> {
+    let copies = crate::carbohydrate::alternate_copies(residues, |index| {
+        let residue = &residues[index];
+        let name = residue.reference.name.as_str();
+        let key = residue_key(residue);
+        !PROTEIN_RESIDUES.contains(&name)
+            && !pdb::NUCLEIC_RESIDUES.contains(&name)
+            && !pdb::is_water(name)
+            && !caps.contains(&key)
+            && !ions.contains(&key)
+    });
+    if let Some(&(drop, keep, _)) = copies.iter().find(|(_, _, alternates)| !alternates) {
+        return Err(BuildError::InvalidPdb(format!(
+            "{} and {} overlap at full occupancy: two copies of one group, not alternate locations",
+            residues[keep].reference, residues[drop].reference
+        )));
+    }
+    for &(drop, keep, _) in copies.iter().rev() {
+        warnings.push(BuildWarning::AlternateLocationSelected(format!(
+            "{} removed: an alternate copy of {} deposited as another residue (kept the higher occupancy)",
+            residues[drop].reference, residues[keep].reference
+        )));
+        residues.remove(drop);
+    }
+    Ok(())
+}
+
 /// Remove the anomeric-side copy of every glycosidic atom deposited twice
 /// (see [`crate::carbohydrate::duplicated_anomeric_atoms`]).  Records that
 /// name the removed copy no longer find it and are ignored.
@@ -1542,7 +1609,10 @@ fn resolve_carbohydrates(
                             let other = &residues[other_residue].atoms[other_atom];
                             let limit =
                                 inter_residue_bond_limit(element, atomic_number(&other.element));
-                            if atom.position.distance2(other.position) < limit * limit {
+                            // Two copies of one atom are not a bond (an
+                            // overlap is refused once the system is built).
+                            let d2 = atom.position.distance2(other.position);
+                            if d2 < limit * limit && d2 >= COINCIDENT * COINCIDENT {
                                 let pair =
                                     ((residue_index, atom_index), (other_residue, other_atom));
                                 cross.insert(if pair.0 < pair.1 {
@@ -2692,6 +2762,48 @@ fn infer_cross_residue_bonds(
             }
         }
     }
+}
+
+/// The closest pair of heavy atoms nearer than
+/// [`crate::carbohydrate::COINCIDENT`], if any.
+fn overlapping_atoms(atoms: &[Atom]) -> Option<(usize, usize, f64)> {
+    let limit = crate::carbohydrate::COINCIDENT;
+    let cell = |p: Vec3| {
+        (
+            (p.x / limit).floor() as i64,
+            (p.y / limit).floor() as i64,
+            (p.z / limit).floor() as i64,
+        )
+    };
+    let mut grid: HashMap<(i64, i64, i64), Vec<usize>> = HashMap::new();
+    for (index, atom) in atoms.iter().enumerate() {
+        if atom.element > 1 {
+            grid.entry(cell(atom.position)).or_default().push(index);
+        }
+    }
+    let mut closest: Option<(usize, usize, f64)> = None;
+    for (index, atom) in atoms.iter().enumerate() {
+        if atom.element <= 1 {
+            continue;
+        }
+        let (cx, cy, cz) = cell(atom.position);
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    for &other in grid.get(&(cx + dx, cy + dy, cz + dz)).into_iter().flatten() {
+                        let d2 = atom.position.distance2(atoms[other].position);
+                        if other > index
+                            && d2 < limit * limit
+                            && closest.is_none_or(|(_, _, best)| d2.sqrt() < best)
+                        {
+                            closest = Some((index, other, d2.sqrt()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    closest
 }
 
 fn molecular_components(
