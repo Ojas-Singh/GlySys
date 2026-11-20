@@ -546,20 +546,9 @@ pub fn am1_mulliken(
     Ok((result.charges, result.heat_of_formation))
 }
 
-/// Atomic number of an element symbol (case-insensitive).
+/// Atomic number of an element symbol (case-insensitive; D is hydrogen).
 pub fn atomic_number(symbol: &str) -> Option<u8> {
-    const SYMBOLS: &[&str] = &[
-        "H", "HE", "LI", "BE", "B", "C", "N", "O", "F", "NE", "NA", "MG", "AL", "SI", "P", "S",
-        "CL", "AR", "K", "CA", "SC", "TI", "V", "CR", "MN", "FE", "CO", "NI", "CU", "ZN", "GA",
-        "GE", "AS", "SE", "BR", "KR", "RB", "SR", "Y", "ZR", "NB", "MO", "TC", "RU", "RH", "PD",
-        "AG", "CD", "IN", "SN", "SB", "TE", "I", "XE", "CS", "BA",
-    ];
-    let upper = symbol.trim().to_ascii_uppercase();
-    let upper = if upper == "D" { "H".to_string() } else { upper };
-    SYMBOLS
-        .iter()
-        .position(|s| *s == upper)
-        .map(|i| i as u8 + 1)
+    crate::elements::atomic_number(symbol)
 }
 
 /// Molecule from a Chemical Component Dictionary definition (ideal geometry).

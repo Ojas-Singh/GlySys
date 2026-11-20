@@ -6,6 +6,7 @@
 mod amber_data;
 mod carbohydrate;
 mod ecc;
+mod elements;
 mod error;
 mod fix;
 mod forcefield;
@@ -22,6 +23,7 @@ mod solvate;
 mod structure;
 mod writers;
 
+pub use elements::standard_atomic_weight;
 pub use error::{BuildError, BuildWarning, Result};
 pub use fix::{
     Component, ComponentAtom, ComponentBond, ComponentLibrary, FixOptions, FixReport,

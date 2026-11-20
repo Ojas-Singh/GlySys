@@ -321,6 +321,7 @@ impl SystemBuilder {
                 crate::ecc::SCALE
             )));
         }
+        check_masses(&system)?;
         let report = BuildReport {
             input_sha256,
             force_field_versions: crate::report::force_field_versions(),
@@ -2216,6 +2217,33 @@ fn glycosyl(residue: &PdbResidue) -> bool {
                     && bonded(oxygen.position, carbon.position)
             })
     })
+}
+
+/// Every atom has the mass of its element: the force field's mass for its
+/// type, which agrees with the standard atomic weight to the rounding of the
+/// Amber files (<= 0.031 %, Zn 65.4), or the standard atomic weight itself
+/// for small molecules.  A missing mass (F, Br and I in small molecules were
+/// given 0) would reach every topology the system is written to.
+fn check_masses(system: &System) -> Result<()> {
+    for atom in &system.atoms {
+        let standard = crate::elements::standard_atomic_weight(atom.element);
+        let agrees =
+            standard.is_some_and(|standard| (atom.mass - standard).abs() <= 1.0e-3 * standard);
+        if !agrees {
+            let residue = &system.residues[atom.residue];
+            return Err(BuildError::ForceField(format!(
+                "atom {}/{}{}/{} (element {}) has mass {}, not the standard atomic weight {}",
+                residue.chain,
+                residue.name,
+                residue.number,
+                atom.name,
+                atom.element,
+                atom.mass,
+                standard.map_or("(unknown element)".into(), |w| w.to_string())
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Protein-glycan bonds present in the coordinates but not declared by

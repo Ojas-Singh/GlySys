@@ -621,18 +621,11 @@ fn best_torsions(
     (!found.is_empty()).then_some(found)
 }
 
+/// The mass of an atom of `element` that no parameter file gives a mass:
+/// its standard atomic weight ([`crate::elements`]; 0 only for an element
+/// beyond the table, which the prepared-system check refuses).
 pub(crate) fn element_mass(element: u8) -> f64 {
-    match element {
-        1 => 1.008,
-        6 => 12.01,
-        7 => 14.01,
-        8 => 16.00,
-        11 => 22.989_77,
-        15 => 30.97,
-        16 => 32.06,
-        17 => 35.45,
-        _ => 0.0,
-    }
+    crate::elements::standard_atomic_weight(element).unwrap_or(0.0)
 }
 
 #[cfg(test)]

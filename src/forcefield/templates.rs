@@ -548,6 +548,10 @@ fn split_amber_fields(line: &str) -> Vec<String> {
 }
 
 fn element_from_type(atom_type: &str) -> u8 {
+    // C0 is Amber's calcium (GLYCAM's CA2 residue), not a carbon.
+    if atom_type == "C0" {
+        return 20;
+    }
     match atom_type.chars().next().unwrap_or('X').to_ascii_uppercase() {
         'H' => 1,
         'C' => 6,
@@ -614,5 +618,48 @@ mod tests {
             bad.len(),
             &bad[..bad.len().min(8)]
         );
+    }
+
+    /// Every mass a template atom gets (its type's mass in the parameter
+    /// files, else its element's) is its element's standard atomic weight,
+    /// to the rounding of the Amber files: ff14SB, GLYCAM06j-1, OL15/OL3,
+    /// TIP3P and the ion sets.
+    #[test]
+    fn template_masses_are_standard_atomic_weights() {
+        let templates = TemplateSet::load().unwrap();
+        let parameters = crate::forcefield::ParameterSet::load().unwrap();
+        let mut worst = (0.0f64, String::new());
+        let all = templates
+            .central
+            .values()
+            .chain(templates.n_terminal.values())
+            .chain(templates.c_terminal.values())
+            .chain(templates.glycans.values())
+            .chain(templates.ions.values())
+            .chain(templates.nucleic.values())
+            .chain(std::iter::once(&templates.tip3p_box));
+        let mut checked = 0;
+        for template in all {
+            for atom in &template.atoms {
+                let mass = parameters.mass(&atom.atom_type, atom.element);
+                let standard = crate::elements::standard_atomic_weight(atom.element)
+                    .unwrap_or_else(|| {
+                        panic!("{} {} element {}", template.name, atom.name, atom.element)
+                    });
+                let deviation = (mass - standard).abs() / standard;
+                if deviation > worst.0 {
+                    worst = (
+                        deviation,
+                        format!(
+                            "{} {} {} {mass} vs {standard}",
+                            template.name, atom.name, atom.atom_type
+                        ),
+                    );
+                }
+                checked += 1;
+            }
+        }
+        assert!(checked > 10_000, "{checked}");
+        assert!(worst.0 < 1.0e-3, "{worst:?}");
     }
 }

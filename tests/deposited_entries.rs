@@ -921,3 +921,85 @@ fn a_completion_that_lands_on_another_residue_is_undone() {
         fixed.report.unresolved
     );
 }
+
+/// Every atom of every prepared system has the mass of its element.  F, Br
+/// and I in small molecules were given mass 0 (the element table knew only
+/// H, C, N, O, Na, P, S, Cl): written so to the snapshot, prmtop and GROMACS
+/// topology, and refused by glysys-md.  Small-molecule atoms take the
+/// standard atomic weight; force-field types keep the Amber files' masses,
+/// which agree with it to their rounding.  Every fixture that prepares is
+/// checked, and a solvated system for water and ions.
+#[test]
+fn every_atom_has_the_mass_of_its_element() {
+    let check = |label: &str, system: &ParameterizedSystem| {
+        for (index, atom) in system.atoms().iter().enumerate() {
+            let standard = glysys::standard_atomic_weight(atom.element())
+                .unwrap_or_else(|| panic!("{label} atom {index}: element {}", atom.element()));
+            assert!(
+                atom.mass() > 0.0 && (atom.mass() - standard).abs() <= 1.0e-3 * standard,
+                "{label} {}: mass {} for element {} ({standard})",
+                self::label(system, index),
+                atom.mass(),
+                atom.element()
+            );
+            // Small-molecule (Sage) types: the standard weight itself.
+            if atom.atom_type().starts_with('s') {
+                assert_eq!(
+                    atom.mass(),
+                    standard,
+                    "{label} {}",
+                    self::label(system, index)
+                );
+            }
+        }
+    };
+    let halogens = builder(ccd(&["06C", "2BM", "CFT"]), false)
+        .prepare_pdb_str(include_str!("fixtures/prepare/halomethanes_f_br_i.pdb"))
+        .unwrap();
+    check("halomethanes", &halogens);
+    let mass = |name: &str| {
+        let atom = halogens
+            .atoms()
+            .iter()
+            .find(|atom| atom.name() == name)
+            .unwrap();
+        atom.mass()
+    };
+    assert_eq!(
+        (mass("I1"), mass("BR1"), mass("FB1")),
+        (126.90, 79.904, 18.998)
+    );
+
+    let directory = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/prepare");
+    let names = std::fs::read_dir(format!("{directory}/ccd"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .map(|path| path.file_stem().unwrap().to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    let names = names.iter().map(String::as_str).collect::<Vec<_>>();
+    let mut prepared = 0;
+    let mut paths = std::fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "pdb"))
+        .collect::<Vec<_>>();
+    paths.sort();
+    for path in &paths {
+        let pdb = std::fs::read_to_string(path).unwrap();
+        let label = path.file_name().unwrap().to_string_lossy();
+        for repair in [false, true] {
+            if let Ok(system) = builder(ccd(&names), repair).prepare_pdb_str(&pdb) {
+                check(&label, &system);
+                prepared += 1;
+            }
+        }
+    }
+    assert!(prepared >= 30, "{prepared} fixtures prepared");
+
+    let solvated = SystemBuilder::new(BuildOptions::default())
+        .unwrap()
+        .prepare_pdb_str(include_str!("fixtures/dipeptide.pdb"))
+        .unwrap();
+    assert!(solvated.report().waters > 0);
+    check("solvated dipeptide", &solvated);
+}
