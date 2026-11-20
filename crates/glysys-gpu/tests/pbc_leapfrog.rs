@@ -276,10 +276,12 @@ fn follows_in_npt(electrostatics: ElectrostaticsModel) {
     pollster::block_on(async {
         let mut pair = start(electrostatics, Ensemble::Npt).await;
         let start_box = pair.cpu.state.box_angstrom;
+        let mut moved = 0.0f64;
         let mut done = 0;
         // the pressures of steps 0, 4 and 8 drive the box on steps 1, 5 and 9
         for step in [1, 2, 6, 10, 13] {
             let (variables, distance) = advance_to(&mut pair, &mut done, step).await;
+            moved = moved.max((pair.cpu.state.box_angstrom[0] - start_box[0]).abs());
             assert!(
                 distance < 3e-4 * step as f64,
                 "{electrostatics:?} step {step}: {distance:e} A apart"
@@ -332,9 +334,11 @@ fn follows_in_npt(electrostatics: ElectrostaticsModel) {
                 "group {group} at {temperature} K"
             );
         }
-        // The box has moved, and the two engines agree on the pressure of
-        // step 12, which both have just computed for the barostat.
-        assert!((pair.cpu.state.box_angstrom[0] - start_box[0]).abs() > 1e-5);
+        // The box has moved (at some step: it can swing back, as the RF box
+        // of the merged builder does to 4e-6 A at step 13), and the two
+        // engines agree on the pressure of step 12, which both have just
+        // computed for the barostat.
+        assert!(moved > 1e-5, "the box moved at most {moved:e} A");
         assert!(variables.pressure_pending);
         let coupling = pair.cpu.state.coupling.as_ref().unwrap();
         assert_eq!(coupling.pressure_step, Some(12));
