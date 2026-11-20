@@ -39,11 +39,23 @@ same benchmark before the fixer existed (GlySys fixed 7/30).
 | | PDBFixer | GlySys `fix` |
 |---|---|---|
 | Entries repaired | 29/30 (GroEL timed out after 900 s) | 30/30 (GroEL in 10.5 s) |
-| Hydrogen clashes, 29 common entries | 114 | 39 |
-| Heavy-atom clashes, 29 common entries | 720 | 543 |
 | Total time, 29 common entries | 557 s | 13 s |
 | OpenMM Amber14 accepts the output | 13 entries | the same 13 entries |
 | GlySys `prepare` accepts the output | 12 entries | the same 12 entries |
+
+The contact counts of this benchmark (hydrogen contacts under 1.5 Å: PDBFixer
+114, GlySys 39; heavy-atom contacts: 720 and 543) do not compare the two
+repairs: PDBFixer 1.12 with OpenMM 8.6.1 (`addMissingHydrogens`, whose
+default hydrogen minimization runs without a force field) writes every X-H
+bond about 1.19 Å long (1CRN: 315 of 315 above 1.15 Å; GlySys 1.09 Å), which
+alone puts its hydrogens into contacts. On 330 PDB entries (November 2026,
+records in the paper notes, `prep-bench.md`) a MolProbity-style clashscore
+(Richardson lab `probe` 2.27) of the outputs as written has medians of 52.0
+(PDBFixer) and 10.6 (GlySys); with every X-H set to its nuclear length in
+both, 11.3 and 10.6 (GlySys lower in 168 entries, PDBFixer in 142 of 322):
+about the same. Both tools model a missing terminal segment as an extended
+strand; `fix` now leaves terminal segments out unless asked
+(`--missing-residues all`).
 
 Hydrogen counts are identical for most entries. The differences are deliberate:
 
@@ -52,6 +64,7 @@ Hydrogen counts are identical for most entries. The differences are deliberate:
 - a 5′ nucleotide that keeps its phosphate gets no 5′ hydroxyl hydrogen (1EHZ);
 - missing residues listed in `REMARK 465` are modelled even when SEQRES cannot
   be aligned to the residue numbering (antibody numbering in 1HZH, 1CA2, 5KZC);
+  this benchmark runs `fix --missing-residues all`, PDBFixer's behaviour;
 - ligands whose definitions lack some deposited atoms still receive hydrogens
   on the complete parts of the molecule (lipids in 1C3W);
 - histidine tautomers are chosen from hydrogen bonds and metal coordination.

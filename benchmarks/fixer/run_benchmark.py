@@ -182,7 +182,8 @@ def glysys_fix(binary, pdb):
     with tempfile.TemporaryDirectory() as tmp:
         source, output, report = Path(tmp, "in.pdb"), Path(tmp, "out.pdb"), Path(tmp, "report.json")
         source.write_text(pdb)
-        code, _, err, seconds = run([binary, "fix", str(source), "--output", str(output), "--report", str(report)])
+        code, _, err, seconds = run([binary, "fix", str(source), "--output", str(output), "--report", str(report),
+                                 "--missing-residues", "all"])
         if code != 0:
             return {"ok": False, "error": err.strip().splitlines()[-1][:600] if err.strip() else f"exit {code}",
                     "seconds": round(seconds, 3)}

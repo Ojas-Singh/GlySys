@@ -125,7 +125,9 @@ def job(entry, variant, path, command, args):
                                          for g in report.get("glycans", [])]
     elif command == "fix":
         code, stdout, stderr, seconds = run(
-            [args.glysys, "fix", str(path), "-o", str(work / "fixed.pdb"), "--report", str(work / "fix.json")] + ccd,
+            # the recorded comparison ran fix with all missing residues (then the default)
+            [args.glysys, "fix", str(path), "-o", str(work / "fixed.pdb"), "--report", str(work / "fix.json"),
+             "--missing-residues", "all"] + ccd,
             args.timeout)
         row.update(exit=code, seconds=seconds, error=error_line(stderr) if code != 0 else "")
         if code == 0:
