@@ -62,6 +62,10 @@ enum Integrator {
     Leapfrog(Ensemble),
     /// Langevin LF-middle NVT.
     LfMiddle,
+    /// Langevin BAOAB NVT.
+    Baoab,
+    /// Velocity Verlet NVE.
+    VelocityVerlet,
 }
 
 fn protocol(
@@ -76,7 +80,8 @@ fn protocol(
     };
     let ensemble = match integrator {
         Integrator::Leapfrog(ensemble) => ensemble,
-        Integrator::LfMiddle => Ensemble::Nvt,
+        Integrator::LfMiddle | Integrator::Baoab => Ensemble::Nvt,
+        Integrator::VelocityVerlet => Ensemble::Nve,
     };
     let base = SimulationProtocol {
         temperature_k: 300.0,
@@ -121,14 +126,20 @@ fn protocol(
             com_removal_interval: Some(10),
             ..base
         },
-        Integrator::LfMiddle => SimulationProtocol {
-            thermostat: Thermostat::Langevin,
-            langevin_discretization: LangevinDiscretization::LfMiddle,
-            friction_per_ps: 1.0,
-            rf_dielectric: Some(78.5),
-            pressure_coupling: PressureCoupling::None,
-            ..base
-        },
+        Integrator::LfMiddle | Integrator::Baoab | Integrator::VelocityVerlet => {
+            SimulationProtocol {
+                thermostat: Thermostat::Langevin,
+                langevin_discretization: if integrator == Integrator::LfMiddle {
+                    LangevinDiscretization::LfMiddle
+                } else {
+                    LangevinDiscretization::Baoab
+                },
+                friction_per_ps: 1.0,
+                rf_dielectric: Some(78.5),
+                pressure_coupling: PressureCoupling::None,
+                ..base
+            }
+        }
     }
 }
 
@@ -221,7 +232,7 @@ fn starts(
                         ensemble,
                         cpu.dispersion_pressure_coefficient(),
                     )),
-                    Integrator::LfMiddle => None,
+                    _ => None,
                 };
                 setup = Some(Setup {
                     electrostatics,
@@ -348,6 +359,8 @@ async fn run_at(
                 .dynamics_steps_lf_middle(steps, 300.0, 1.0)
                 .await
                 .unwrap(),
+            Integrator::Baoab => gpu.dynamics_steps_nvt(steps, 300.0, 1.0).await.unwrap(),
+            Integrator::VelocityVerlet => gpu.dynamics_steps(steps).await.unwrap(),
         }
         done += steps;
         let (variables, boxes): (Vec<Option<LeapfrogVariables>>, Vec<[f32; 3]>) =
@@ -537,6 +550,15 @@ fn reaction_field_nvt_leapfrog_replicas_match_their_single_runs() {
 #[test]
 fn lf_middle_replicas_match_their_single_runs() {
     replicas_match_their_single_runs(ElectrostaticsModel::ReactionField, Integrator::LfMiddle);
+}
+
+#[test]
+fn baoab_and_velocity_verlet_replicas_match_their_single_runs() {
+    replicas_match_their_single_runs(ElectrostaticsModel::ReactionField, Integrator::Baoab);
+    replicas_match_their_single_runs(
+        ElectrostaticsModel::ReactionField,
+        Integrator::VelocityVerlet,
+    );
 }
 
 /// Replicas 0 and 2 of a batch are the same whatever replica 1 does: started
