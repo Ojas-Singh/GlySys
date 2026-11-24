@@ -293,7 +293,8 @@ Output changes:
   its GLYCAM residue and an aglycone, and no record bonds two oxygens of a
   carbohydrate (five entries had an ROH O1 bonded to their sugar's own ring
   or hydroxyl O); an ACE or NME deposited away from its chain moves next to
-  the residue it caps, and a cap bonded to nothing is its chemical
+  the residue it caps (`fix` no longer builds an OXT on a residue a record
+  bonds to its NH2 or NME), and a cap bonded to nothing is its chemical
   component with that component's hydrogens. Refusals: a small molecule
   bonded to another residue is refused as covalently bound before it is
   parameterized alone (it failed on the symptoms of its absent leaving
