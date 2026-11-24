@@ -37,6 +37,8 @@ from pdbwide_summary import CLASSES, analyse, method, year_bin  # noqa: E402
 
 NEW_CLASSES = [
     ("free amino acid (both termini): no ff14SB template", lambda r, e: "bonded to no other residue of a chain" in e),
+    ("glycan bonded to an amino acid without a GLYCAM linkage residue",
+     lambda r, e: "is not supported: GLYCAM06j-1 links glycans to" in e),
     ("heavy atoms overlap (two copies of one group / broken geometry)",
      lambda r, e: re.search(r"atoms \S+ \S+ and \S+ \S+ overlap|overlap at full occupancy", e) is not None),
     ("monatomic ion without TIP3P parameters or template",
