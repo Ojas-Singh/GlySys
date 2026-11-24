@@ -698,8 +698,12 @@ what GlySys cannot parameterize: metal-containing or covalently bound ligands,
 ligands or carbohydrates deposited incomplete, carbohydrates GLYCAM lacks
 whose generic parameterization fails (often an AM1 open shell of a sugar cut
 from its glycan), elements outside Sage, a free amino acid (ff14SB has no
-template with both termini), or two heavy atoms closer than 0.8 Å (one group
-deposited twice). On 137 systems of the prep-bench parity set, tleap 24.8
+template with both termini), a glycan bonded to an amino acid GLYCAM06j-1
+has no linkage residue for (anything but Asn ND2, Ser OG, Thr OG1 and Hyp
+OD1), a bond for which no force field has a parameter (named with its atoms
+and residues), or two heavy atoms closer than 0.8 Å (one group deposited
+twice). A ligand bonded to another residue is refused as covalently bound
+before it is parameterized. On 137 systems of the prep-bench parity set, tleap 24.8
 gives the same charges, types and terms with the same parameters, every
 improper in the same atom order (improper energy within 1.8e-4 kcal/mol).
 

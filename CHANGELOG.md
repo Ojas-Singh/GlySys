@@ -283,6 +283,24 @@ Output changes:
   four-connected phosphorus gets its AM1-BCC bond corrections (9G1).
 - An input holding only water and monatomic ions is refused ("no solute to
   prepare"); it gave an empty bundle and exit 0.
+- Found by the final preparation benchmark (`notes/fixes-3.md` in the paper
+  notes): `fix` placed two or three hydrogens of one atom at one point (a
+  methyl next to a nitrile, a sulfonamide N taken for a planar amide N, and
+  every definition hydrogen kept on an atom with a covalent bond to another
+  residue); a contact one carbohydrate takes for a clash no longer makes the
+  other a linked form (an unbalanced -0.194); a CONECT record between two
+  atoms of one deposited residue stays inside it when a sugar is split into
+  its GLYCAM residue and an aglycone, and no record bonds two oxygens of a
+  carbohydrate (five entries had an ROH O1 bonded to their sugar's own ring
+  or hydroxyl O); an ACE or NME deposited away from its chain moves next to
+  the residue it caps, and a cap bonded to nothing is its chemical
+  component with that component's hydrogens. Refusals: a small molecule
+  bonded to another residue is refused as covalently bound before it is
+  parameterized alone (it failed on the symptoms of its absent leaving
+  atoms), a missing parameter names the atoms and residues of its term, and
+  a glycan bonded to an amino acid GLYCAM has no linkage residue for (Gln
+  NE2, Asp/Glu, Cys, Tyr) is refused by name rather than as a non-integral
+  charge.
 
 ### Solvation, salts and the Amber files
 
@@ -356,6 +374,11 @@ Output changes (every solvated system changes):
   the sugar-SO3 pair; heparin 1HPN, -24, goes to -18 exactly). Water stays
   TIP3P; protein residues are not scaled (a `charge_scaling` warning lists
   them).
+- Writing the Amber and GROMACS files of a solvated box is linear in its
+  size again: both writers looked for an H-H bond of every water among all
+  bonds of the system. `prepare --fix` with the solvated defaults: 9VG7
+  (370,564 atoms) 32.5 -> 8.8 s, 3GHG (1,745,170) 1,312 -> 20.8 s, 8EM4
+  (2,178,167) 4,173 -> 41 s, outputs byte-identical.
 
 ### Protein force fields and water models
 
@@ -486,6 +509,15 @@ Records in the paper notes (`ff19sb.md`).
   glysys-md checkpoint in Python and a Python checkpoint in `glysys-md
   resume`. Fingerprints are unchanged.
 - A checkpoint whose energy does not match the system says both energies.
+- Large boxes: glysys-md read no snapshot above 256 MiB (about 0.74-0.92M
+  atoms) and said only "invalid prepared-system snapshot"; native builds now
+  read any size (WebAssembly builds keep the bound,
+  `glysys::WASM_SNAPSHOT_LIMIT_BYTES`; `from_snapshot_json_limited` takes
+  another), and every refusal says what failed. The export check, the
+  writers' water loop and the rigid-water targets looked at every term of
+  the system for each water; each is one pass now. 8EM4 (2,178,167 atoms)
+  loads and runs on the CPU (20 minimisation iterations and 10 steps in
+  280 s on 4 threads).
 - The leap-frog integrator's default coupling intervals are GROMACS' (2025,
   `nsttcouple = -1`, `nstpcouple = -1`): 100 steps, or the largest divisor of
   100 that leaves 20 steps per Nose–Hoover period and 200 per
