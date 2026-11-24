@@ -348,9 +348,160 @@ fn pdb_residue_addresses(system: &System) -> Vec<PdbResidueAddress> {
 mod tests {
     use std::collections::BTreeSet;
 
-    use crate::model::{Atom, Residue, System, Vec3};
+    use crate::model::{Angle, Atom, Bond, BondLookup, Residue, System, Vec3};
 
     use super::write_pdb_system;
+
+    /// `waters` TIP3P waters (O-H bonds and the H-O-H angle, as GlySys
+    /// builds them), and with `hh` an H-H bond as well (OPC3, SPC/E).
+    fn water_box(waters: usize, hh: bool) -> System {
+        let mut atoms = Vec::with_capacity(3 * waters);
+        let mut residues = Vec::with_capacity(waters);
+        let mut bonds = Vec::new();
+        let mut angles = Vec::new();
+        let mut exclusions = Vec::with_capacity(3 * waters);
+        for index in 0..waters {
+            let first = 3 * index;
+            let origin = [
+                (index % 100) as f64 * 3.1,
+                (index / 100 % 100) as f64 * 3.1,
+                (index / 10_000) as f64 * 3.1,
+            ];
+            for (name, atom_type, element, charge, mass, offset) in [
+                ("O", "OW", 8, -0.834, 16.0, [0.0, 0.0, 0.0]),
+                ("H1", "HW", 1, 0.417, 1.008, [0.9572, 0.0, 0.0]),
+                ("H2", "HW", 1, 0.417, 1.008, [-0.24, 0.927, 0.0]),
+            ] {
+                atoms.push(Atom {
+                    name: name.into(),
+                    atom_type: atom_type.into(),
+                    element,
+                    residue: index,
+                    charge,
+                    mass,
+                    radius: if element == 8 { 1.7683 } else { 0.0 },
+                    epsilon: if element == 8 { 0.1520 } else { 0.0 },
+                    position: Vec3 {
+                        x: origin[0] + offset[0],
+                        y: origin[1] + offset[1],
+                        z: origin[2] + offset[2],
+                    },
+                });
+            }
+            residues.push(Residue {
+                name: "WAT".into(),
+                number: index as i32 + 1,
+                insertion_code: None,
+                chain: "W".into(),
+                first_atom: first,
+                atom_count: 3,
+                component: index,
+            });
+            for pair in [[first, first + 1], [first, first + 2]] {
+                bonds.push(Bond {
+                    atoms: pair,
+                    force: 553.0,
+                    length: 0.9572,
+                });
+            }
+            if hh {
+                bonds.push(Bond {
+                    atoms: [first + 1, first + 2],
+                    force: 553.0,
+                    length: 1.5136,
+                });
+            } else {
+                angles.push(Angle {
+                    atoms: [first + 1, first, first + 2],
+                    force: 100.0,
+                    radians: 104.52f64.to_radians(),
+                });
+            }
+            exclusions.push(BTreeSet::from([first + 1, first + 2]));
+            exclusions.push(BTreeSet::from([first, first + 2]));
+            exclusions.push(BTreeSet::from([first, first + 1]));
+        }
+        System {
+            atoms,
+            residues,
+            bonds,
+            angles,
+            dihedrals: Vec::new(),
+            exclusions,
+            box_angstrom: [310.0; 3],
+            component_count: waters,
+            solute_atom_count: 0,
+            water_residue_count: waters,
+            sodium_count: 0,
+            chloride_count: 0,
+            calcium_count: 0,
+            magnesium_count: 0,
+            cmaps: Vec::new(),
+            cmap_grids: Vec::new(),
+            virtual_sites: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn bond_lookup_finds_what_a_scan_finds() {
+        let bonds = [[0, 1], [2, 1], [0, 3], [0, 1], [5, 4], [1, 2]]
+            .into_iter()
+            .enumerate()
+            .map(|(index, atoms)| Bond {
+                atoms,
+                force: index as f64,
+                length: 1.0,
+            })
+            .collect::<Vec<_>>();
+        let lookup = BondLookup::new(&bonds);
+        for first in 0..7 {
+            for second in 0..7 {
+                let scan = bonds
+                    .iter()
+                    .find(|bond| bond.atoms == [first, second])
+                    .map(|bond| bond.force);
+                assert_eq!(
+                    lookup.find([first, second]).map(|bond| bond.force),
+                    scan,
+                    "{first}-{second}"
+                );
+            }
+        }
+    }
+
+    /// The Amber and GROMACS writers and the export check looked for an H-H
+    /// bond of every water among all bonds of the system: 150,000 waters took
+    /// minutes (a 2.2M-atom box 70 minutes). Each is linear now; the bound
+    /// is far above the linear time and far below the quadratic one.
+    #[cfg_attr(debug_assertions, ignore = "timing bound for release builds")]
+    #[test]
+    fn water_boxes_are_written_in_linear_time() {
+        for hh in [false, true] {
+            let system = water_box(150_000, hh);
+            let started = std::time::Instant::now();
+            let prmtop = super::amber::write_prmtop(&system).unwrap();
+            let top = super::gromacs::write_topology(&system, "test");
+            let model_waters = system.model_water_count();
+            let seconds = started.elapsed().as_secs_f64();
+            assert!(seconds < 8.0, "{seconds:.1} s (H-H bonds {hh})");
+            assert_eq!(model_waters, if hh { 150_000 } else { 0 });
+            // TIP3P: the H-H bond added, the angle left out; other models as built
+            assert!(prmtop.contains("%FLAG BONDS_INC_HYDROGEN"));
+            let settles = top
+                .lines()
+                .skip_while(|line| !line.starts_with("[ settles ]"))
+                .skip(2)
+                .take_while(|line| !line.is_empty())
+                .collect::<Vec<_>>();
+            assert_eq!(settles.len(), 150_000);
+            let expected = if hh {
+                "      1 1 0.0957200000 0.1513600000"
+            } else {
+                "      1 1 0.09572 0.151390065"
+            };
+            assert_eq!(settles[0], expected);
+        }
+    }
 
     #[test]
     fn large_solvent_pdb_keeps_fixed_coordinate_columns() {

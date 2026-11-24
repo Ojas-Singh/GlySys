@@ -168,15 +168,16 @@ pub(crate) fn write_topology(system: &System, title: &str) -> String {
     writeln!(output).unwrap();
     writeln!(output, "[ settles ]").unwrap();
     writeln!(output, "; OW funct dOH(nm) dHH(nm)").unwrap();
+    let lookup = crate::model::BondLookup::new(&system.bonds);
     for residue in &system.residues {
-        if residue.name == "WAT" && residue.atom_count == 3 && !has_hh_bond(system, residue) {
+        if residue.name == "WAT" && residue.atom_count == 3 && !has_hh_bond(&lookup, residue) {
             writeln!(
                 output,
                 "{:>7} 1 0.09572 0.151390065",
                 residue.first_atom + 1
             )
             .unwrap();
-        } else if let Some((oh, hh)) = model_water_geometry(system, residue) {
+        } else if let Some((oh, hh)) = model_water_geometry(&lookup, residue) {
             // other models: the O-H and H-H distances of their bonds
             writeln!(
                 output,
@@ -318,28 +319,22 @@ fn write_cmap_types(output: &mut String, system: &System, names: &[String]) {
     }
 }
 
-fn has_hh_bond(system: &System, residue: &crate::model::Residue) -> bool {
+fn has_hh_bond(bonds: &crate::model::BondLookup, residue: &crate::model::Residue) -> bool {
     let first = residue.first_atom;
-    system
-        .bonds
-        .iter()
-        .any(|bond| bond.atoms == [first + 1, first + 2])
+    bonds.find([first + 1, first + 2]).is_some()
 }
 
 /// O-H and H-H distances (Å) of a water built as tleap writes it (O-H, O-H
 /// and H-H bonds; OPC, OPC3, SPC/E, TIP4P-Ew).
-fn model_water_geometry(system: &System, residue: &crate::model::Residue) -> Option<(f64, f64)> {
+fn model_water_geometry(
+    bonds: &crate::model::BondLookup,
+    residue: &crate::model::Residue,
+) -> Option<(f64, f64)> {
     if residue.name != "WAT" || !(residue.atom_count == 3 || residue.atom_count == 4) {
         return None;
     }
     let first = residue.first_atom;
-    let length = |pair: [usize; 2]| {
-        system
-            .bonds
-            .iter()
-            .find(|bond| bond.atoms == pair)
-            .map(|bond| bond.length)
-    };
+    let length = |pair: [usize; 2]| bonds.find(pair).map(|bond| bond.length);
     Some((length([first, first + 1])?, length([first + 1, first + 2])?))
 }
 

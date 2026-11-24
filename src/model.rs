@@ -49,6 +49,56 @@ pub struct Bond {
     pub(crate) length: f64,
 }
 
+/// The bonds of a system indexed by their first atom, built once per pass.
+/// A water loop asks for a few bonds of each of its residues; scanning every
+/// bond of the system for each of them made the writers (and the export-only
+/// check of the dynamics engine) quadratic in the box size.
+pub(crate) struct BondLookup<'a> {
+    bonds: &'a [Bond],
+    /// `order[start[a]..start[a + 1]]`: the indices of the bonds whose first
+    /// atom is `a`, in system order.
+    start: Vec<usize>,
+    order: Vec<usize>,
+}
+
+impl<'a> BondLookup<'a> {
+    pub(crate) fn new(bonds: &'a [Bond]) -> Self {
+        let atoms = bonds
+            .iter()
+            .map(|bond| bond.atoms[0] + 1)
+            .max()
+            .unwrap_or(0);
+        let mut start = vec![0usize; atoms + 1];
+        for bond in bonds {
+            start[bond.atoms[0] + 1] += 1;
+        }
+        for atom in 0..atoms {
+            start[atom + 1] += start[atom];
+        }
+        let mut next = start.clone();
+        let mut order = vec![0usize; bonds.len()];
+        for (index, bond) in bonds.iter().enumerate() {
+            order[next[bond.atoms[0]]] = index;
+            next[bond.atoms[0]] += 1;
+        }
+        Self {
+            bonds,
+            start,
+            order,
+        }
+    }
+
+    /// The first bond, in system order, whose atoms are `pair` in that order
+    /// (what `bonds.iter().find(|bond| bond.atoms == pair)` returns).
+    pub(crate) fn find(&self, pair: [usize; 2]) -> Option<&'a Bond> {
+        let range = self.start.get(pair[0]..pair[0] + 2)?;
+        self.order[range[0]..range[1]]
+            .iter()
+            .map(|&index| &self.bonds[index])
+            .find(|bond| bond.atoms[1] == pair[1])
+    }
+}
+
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct Angle {
     pub(crate) atoms: [usize; 3],
@@ -161,6 +211,22 @@ impl std::fmt::Debug for System {
 impl System {
     pub(crate) fn charge(&self) -> f64 {
         self.atoms.iter().map(|atom| atom.charge).sum()
+    }
+
+    /// Three-site waters of a model other than TIP3P: built as tleap writes
+    /// them, with an H-H bond (OPC3, SPC/E); TIP3P waters have none.
+    pub(crate) fn model_water_count(&self) -> usize {
+        let bonds = BondLookup::new(&self.bonds);
+        self.residues
+            .iter()
+            .filter(|residue| {
+                residue.name == "WAT"
+                    && residue.atom_count == 3
+                    && bonds
+                        .find([residue.first_atom + 1, residue.first_atom + 2])
+                        .is_some()
+            })
+            .count()
     }
 
     /// Scaled 1-4 pairs as tleap defines them: end atoms of proper torsions,
@@ -300,18 +366,7 @@ impl ParameterizedSystem {
                 self.system.virtual_sites.len()
             ));
         }
-        let model_waters =
-            self.system
-                .residues
-                .iter()
-                .filter(|residue| {
-                    residue.name == "WAT"
-                        && residue.atom_count == 3
-                        && self.system.bonds.iter().any(|bond| {
-                            bond.atoms == [residue.first_atom + 1, residue.first_atom + 2]
-                        })
-                })
-                .count();
+        let model_waters = self.system.model_water_count();
         if model_waters > 0 {
             terms.push(format!("{model_waters} waters of a model other than TIP3P"));
         }

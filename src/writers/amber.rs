@@ -19,17 +19,13 @@ const TIP3P_HH_LENGTH: f64 = 1.5136;
 fn amber_bonds_and_angles(system: &System) -> (Vec<Bond>, Vec<Angle>) {
     let mut water = vec![false; system.atoms.len()];
     let mut bonds = system.bonds.clone();
+    let lookup = crate::model::BondLookup::new(&system.bonds);
     for residue in &system.residues {
         let atoms = &system.atoms[residue.first_atom..residue.first_atom + residue.atom_count];
         let elements = atoms.iter().map(|atom| atom.element).collect::<Vec<_>>();
         // Other water models are built as tleap writes them already (O-H,
         // O-H and H-H bonds, no angle).
-        let has_hh_bond = |oxygen: usize| {
-            system
-                .bonds
-                .iter()
-                .any(|bond| bond.atoms == [oxygen + 1, oxygen + 2])
-        };
+        let has_hh_bond = |oxygen: usize| lookup.find([oxygen + 1, oxygen + 2]).is_some();
         if residue.name == "WAT" && elements == [8, 1, 1] && !has_hh_bond(residue.first_atom) {
             let oxygen = residue.first_atom;
             water[oxygen..oxygen + 3].fill(true);
