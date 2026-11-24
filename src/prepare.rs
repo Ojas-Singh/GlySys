@@ -1223,7 +1223,18 @@ impl SystemBuilder {
             !peroxide
         });
         // GLYCAM06j-1 links a glycan to a protein at Asn ND2, Ser OG, Thr OG1
-        // and Hyp OD1 only (NLN, OLS, OLT, OLP).
+        // and Hyp OD1 only (NLN, OLS, OLT, OLP). Those linkage residues, the
+        // aglycones and the substituents are GLYCAM residues too, but no
+        // carbohydrates.
+        let glycam = |atom: usize| {
+            let name = residues[atoms[atom].residue].name.as_str();
+            glycam(atom)
+                && !PROTEIN_RESIDUES.contains(&name)
+                && !matches!(
+                    name,
+                    "NLN" | "OLS" | "OLT" | "OLP" | "ROH" | "OME" | "SO3" | "MEX" | "ACX" | "TBT"
+                )
+        };
         if let Some(&[first, second]) = bonds.iter().find(|&&[first, second]| {
             let protein = |atom: usize| {
                 let name = residues[atoms[atom].residue].name.as_str();

@@ -1248,6 +1248,16 @@ fn glycosylation_at_an_unsupported_residue_is_refused_by_name() {
             && error.contains("Asn ND2, Ser OG, Thr OG1 and Hyp OD1 only"),
         "{error}"
     );
+    // GLYCAM's own linkage residues are no glycan: an O-GlcNAc Ser inside a
+    // chain (1QLF) keeps its peptide bonds (OLS is a GLYCAM residue, and the
+    // check took Pro 3 C - OLS 4 N for a glycosylation of Pro)
+    let prepared = builder(ccd(&["NAG"]), true)
+        .prepare_pdb_str(include_str!(
+            "fixtures/prepare/1qlf_o_glcnac_ser_in_chain.pdb"
+        ))
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert!(residue_names(&prepared).contains(&"OLS".to_string()));
+    assert!(has_bond_between(&prepared, "C/PRO3/C", "C/OLS4/N"));
 }
 
 /// E4: a missing bonded parameter names the atoms and residues of its term
