@@ -820,6 +820,16 @@ fn refresh_bonded_coords(@builtin(global_invocation_id) id: vec3<u32>) {
   bcoords[bc_at(i)] = vec4<f32>(relative, bcoords[bc_at(i)].w);
 }
 
+// How finely an f32 distance between two positions can be known: each
+// coordinate x is held to half its unit in the last place (at most
+// 2^-24 |x|), so far from the origin (a box edge above 128 A) the distance
+// of two atoms is uncertain by more than the 2e-5 relative tolerance of the
+// constraint checks. The checks allow for it.
+fn rounding_slack(a: vec3<f32>, b: vec3<f32>) -> f32 {
+  let m = max(abs(a), abs(b));
+  return 2.4e-7 * max(max(m.x, m.y), m.z);
+}
+
 @compute @workgroup_size(64)
 fn settle(@builtin(global_invocation_id) id: vec3<u32>) {
   enter(id.z);
@@ -876,18 +886,20 @@ fn settle(@builtin(global_invocation_id) id: vec3<u32>) {
       var max_relative_residual = 0.0;
       for (var local = 0u; local < component_bonds; local++) {
         let t = bonded[component_base + local];
-        let d = sys[sys_at(2u * u32(t.x) + 1u)].xyz - sys[sys_at(2u * u32(t.y) + 1u)].xyz;
+        let pa = sys[sys_at(2u * u32(t.x) + 1u)].xyz;
+        let pb = sys[sys_at(2u * u32(t.y) + 1u)].xyz;
         max_relative_residual = max(
             max_relative_residual,
-            abs(length(d) - t.z) / max(t.z, 1e-8));
+            max(abs(length(pa - pb) - t.z) - rounding_slack(pa, pb), 0.0) / max(t.z, 1e-8));
       }
       if (max_relative_residual <= 1e-5) { break; }
     }
     for (var local = 0u; local < component_bonds; local++) {
       let t = bonded[component_base + local];
-      let d = sys[sys_at(2u * u32(t.x) + 1u)].xyz - sys[sys_at(2u * u32(t.y) + 1u)].xyz;
-      let residual = abs(length(d) - t.z) / max(t.z, 1e-8);
-      if (residual > 2e-5) {
+      let pa = sys[sys_at(2u * u32(t.x) + 1u)].xyz;
+      let pb = sys[sys_at(2u * u32(t.y) + 1u)].xyz;
+      let residual = abs(length(pa - pb) - t.z) / max(t.z, 1e-8);
+      if (residual > 2e-5 + rounding_slack(pa, pb) / max(t.z, 1e-8)) {
         let encoded_residual = u32(clamp(residual * 1000000.0, 0.0, 65535.0));
         atomicStore(&aux[aux_at(status_idx())], 0x50000000u | (min(id.x, 0xfffu) << 16u) | encoded_residual);
       }
@@ -972,11 +984,12 @@ fn settle(@builtin(global_invocation_id) id: vec3<u32>) {
   sys[sys_at(2u * o + 1u)] = vec4<f32>(qo + d_o, 0.0);
   sys[sys_at(2u * h1 + 1u)] = vec4<f32>(q1 + d_1, 0.0);
   sys[sys_at(2u * h2 + 1u)] = vec4<f32>(q2 + d_2, 0.0);
-  let final_oh1 = distance(sys[sys_at(2u * o + 1u)].xyz, sys[sys_at(2u * h1 + 1u)].xyz);
-  let final_oh2 = distance(sys[sys_at(2u * o + 1u)].xyz, sys[sys_at(2u * h2 + 1u)].xyz);
-  let final_hh = distance(sys[sys_at(2u * h1 + 1u)].xyz, sys[sys_at(2u * h2 + 1u)].xyz);
-  if (max(max(abs(final_oh1 - doh), abs(final_oh2 - doh)) / max(doh, 1e-8),
-      abs(final_hh - dhh) / max(dhh, 1e-8)) > 2e-5) {
+  let fo = sys[sys_at(2u * o + 1u)].xyz;
+  let f1 = sys[sys_at(2u * h1 + 1u)].xyz;
+  let f2 = sys[sys_at(2u * h2 + 1u)].xyz;
+  let slack = rounding_slack(fo, max(abs(f1), abs(f2)));
+  if (max(max(abs(distance(fo, f1) - doh), abs(distance(fo, f2) - doh)) - slack, 0.0) / max(doh, 1e-8) > 2e-5
+      || max(abs(distance(f1, f2) - dhh) - slack, 0.0) / max(dhh, 1e-8) > 2e-5) {
     atomicStore(&aux[aux_at(status_idx())], 7u);
   }
   state[state_at(o)] = vec4<f32>(state[state_at(o)].xyz + d_o * inv_dt, state[state_at(o)].w);

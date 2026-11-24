@@ -515,9 +515,14 @@ Records in the paper notes (`ff19sb.md`).
   `glysys::WASM_SNAPSHOT_LIMIT_BYTES`; `from_snapshot_json_limited` takes
   another), and every refusal says what failed. The export check, the
   writers' water loop and the rigid-water targets looked at every term of
-  the system for each water; each is one pass now. 8EM4 (2,178,167 atoms)
-  loads and runs on the CPU (20 minimisation iterations and 10 steps in
-  280 s on 4 threads).
+  the system for each water; each is one pass now. The GPU constraint
+  checks (X-H bonds, SETTLE) allow for the rounding of f32 positions far from
+  the origin (a coordinate above 256 A is held to 1.5e-5 A, so a distance to
+  5e-5 A, beyond their 2e-5 relative tolerance); such a box stopped on its
+  first step ("GPU SETTLE position projection failed its geometry check").
+  8EM4 (2,178,167 atoms) loads and runs on the CPU (20 minimisation
+  iterations and 10 steps in 280 s on 4 threads) and on the GB10 (10 steps
+  in 1.9 s after a 356 s set-up and CPU minimisation; 3.6 GB on the device).
 - The leap-frog integrator's default coupling intervals are GROMACS' (2025,
   `nsttcouple = -1`, `nstpcouple = -1`): 100 steps, or the largest divisor of
   100 that leaves 20 steps per Nose–Hoover period and 200 per
