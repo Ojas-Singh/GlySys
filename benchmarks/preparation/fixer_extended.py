@@ -285,8 +285,8 @@ def run_all(args):
                 continue
             sink.write(json.dumps(row) + "\n")
             sink.flush()
-            print(f"{n}/{len(todo)} {row['id']} {row['category']} pdbfixer={'ok' if row['pdbfixer'].get('ok') else 'FAIL'} "
-                  f"glysys={'ok' if row['glysys'].get('ok') else 'FAIL'}", flush=True)
+            print(f"{n}/{len(todo)} {row['id']} {row['category']} " + " ".join(
+                f"{tool}={'ok' if row[tool].get('ok') else 'FAIL'}" for tool in ("pdbfixer", "glysys") if tool in row), flush=True)
 
 
 NUCLEAR_XH = {"C": 1.09, "N": 1.01, "O": 0.96, "S": 1.34}
