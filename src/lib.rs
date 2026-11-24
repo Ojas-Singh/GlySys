@@ -50,6 +50,7 @@ pub use smirnoff::{
     Assignment, AssignmentError, ForceField as SmallMoleculeForceField, MolAtom, MolBond, Molecule,
     am1_mulliken, atomic_number, molecule_from_component,
 };
+pub use snapshot::WASM_SNAPSHOT_LIMIT_BYTES;
 pub use structure::{
     AppendMap, AtomId, GlycanTree, GlycosylationSite, ResidueAnnotation, ResidueId, Structure,
     StructureAtom, StructureAtomRef, StructureResidue, SystemMetadata, read_pdb, read_pdb_str,
