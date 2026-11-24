@@ -123,7 +123,7 @@ pub(crate) fn build_error(py: Python<'_>, error: BuildError, report: Option<Stri
             ));
             "MissingAtomsError"
         }
-        BuildError::MissingParameter { kind, types } => {
+        BuildError::MissingParameter { kind, types, .. } => {
             attrs.push(("term", Attr::Str(kind.into())));
             attrs.push(("atom_types", Attr::Str(types)));
             "PreparationError"

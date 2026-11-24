@@ -221,6 +221,7 @@ impl ParameterSet {
             .ok_or_else(|| BuildError::MissingParameter {
                 kind: "nonbonded",
                 types: atom_type.to_string(),
+                at: String::new(),
             })
     }
 
@@ -231,6 +232,7 @@ impl ParameterSet {
             .ok_or_else(|| BuildError::MissingParameter {
                 kind: "bond",
                 types: format!("{first}-{second}"),
+                at: String::new(),
             })
     }
 
@@ -244,6 +246,7 @@ impl ParameterSet {
             .ok_or_else(|| BuildError::MissingParameter {
                 kind: "angle",
                 types: format!("{first}-{second}-{third}"),
+                at: String::new(),
             })
     }
 
@@ -251,6 +254,7 @@ impl ParameterSet {
         best_torsions(&self.dihedrals, types, false).ok_or_else(|| BuildError::MissingParameter {
             kind: "dihedral",
             types: types.join("-"),
+            at: String::new(),
         })
     }
 

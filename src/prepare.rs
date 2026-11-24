@@ -765,6 +765,7 @@ impl SystemBuilder {
             }
         }
 
+        let covalent = declared_covalent_partners(&kept, &parsed.conect, &links, &inferred_links);
         let mut atoms = Vec::new();
         let mut residues = Vec::new();
         let mut bonds = Vec::<[usize; 2]>::new();
@@ -878,14 +879,25 @@ impl SystemBuilder {
                         return Err(error);
                     };
                     let first_atom = atoms.len();
-                    let ligand = crate::ligand::parameterize(
-                        residue,
-                        component,
-                        self.small_molecule_force_field()?,
-                        residue_index,
-                        &mut explicit,
-                        first_atom,
-                    )
+                    // A molecule bonded to another residue cannot be
+                    // parameterized on its own: say so before its leaving
+                    // atoms' absence shows up as a radical or a valence.
+                    let ligand = match covalent.get(&residue_index) {
+                        Some(bond) => Err(BuildError::UnsupportedResidue {
+                            residue: residue.reference.to_string(),
+                            reason: format!(
+                                "covalently bound small molecules are not supported ({bond})"
+                            ),
+                        }),
+                        None => crate::ligand::parameterize(
+                            residue,
+                            component,
+                            self.small_molecule_force_field()?,
+                            residue_index,
+                            &mut explicit,
+                            first_atom,
+                        ),
+                    }
                     .map_err(|error| {
                         // A carbohydrate that was not read as GLYCAM: say why
                         // first, the small-molecule failure follows from it.
@@ -1031,7 +1043,22 @@ impl SystemBuilder {
                         })?
                         .apply(template_atom.position)
                 };
-                let (radius, epsilon) = parameters.nonbonded(&template_atom.atom_type)?;
+                let (radius, epsilon) = parameters.nonbonded(&template_atom.atom_type).map_err(
+                    |error| match error {
+                        BuildError::MissingParameter { kind, types, .. } => {
+                            BuildError::MissingParameter {
+                                kind,
+                                types,
+                                at: format!(
+                                    " ({} {})",
+                                    residue.reference.to_string().trim_end(),
+                                    template_atom.name
+                                ),
+                            }
+                        }
+                        error => error,
+                    },
+                )?;
                 let atom_index = atoms.len();
                 atoms.push(Atom {
                     name: template_atom.name.clone(),
@@ -1152,6 +1179,52 @@ impl SystemBuilder {
         }
         bonds.sort_unstable();
         bonds.dedup();
+        let glycam = |atom: usize| {
+            self.templates
+                .glycan(&residues[atoms[atom].residue].name)
+                .is_some()
+        };
+        // GLYCAM06j-1 links a glycan to a protein at Asn ND2, Ser OG, Thr OG1
+        // and Hyp OD1 only (NLN, OLS, OLT, OLP).
+        if let Some(&[first, second]) = bonds.iter().find(|&&[first, second]| {
+            let protein = |atom: usize| {
+                let name = residues[atoms[atom].residue].name.as_str();
+                PROTEIN_RESIDUES.contains(&name) || matches!(name, "NLN" | "OLS" | "OLT" | "OLP")
+            };
+            let site = |atom: usize| {
+                matches!(
+                    (
+                        residues[atoms[atom].residue].name.as_str(),
+                        atoms[atom].name.as_str()
+                    ),
+                    ("NLN", "ND2") | ("OLS", "OG") | ("OLT", "OG1") | ("OLP", "OD1")
+                )
+            };
+            (glycam(first) && protein(second) && !site(second))
+                || (glycam(second) && protein(first) && !site(first))
+        }) {
+            let (sugar, amino) = if glycam(first) {
+                (first, second)
+            } else {
+                (second, first)
+            };
+            let residue = &residues[atoms[amino].residue];
+            return Err(BuildError::UnsupportedResidue {
+                residue: format!(
+                    "{}/{}/{}{}",
+                    residue.chain,
+                    residue.name,
+                    residue.number,
+                    residue.insertion_code.map(String::from).unwrap_or_default()
+                ),
+                reason: format!(
+                    "glycosylation at {} {} (bonded to {}) is not supported: GLYCAM06j-1 links glycans to Asn ND2, Ser OG, Thr OG1 and Hyp OD1 only",
+                    protein_name(&residues[atoms[amino].residue].name),
+                    atoms[amino].name,
+                    atom_label(&atoms, &residues, sugar)
+                ),
+            });
+        }
         unusual_glycan_linkages(&atoms, &residues, &bonds, warnings);
         // Two heavy atoms closer than any bond are two copies of one group
         // (alternate locations kept as separate residues): not a structure.
@@ -3087,6 +3160,72 @@ fn cross(first: [f64; 3], second: [f64; 3]) -> [f64; 3] {
     ]
 }
 
+/// The first covalent bond each residue declares to another residue (CONECT
+/// between residues, LINK and inferred glycosylation links), as the build
+/// makes them: both atoms present, no metal, no SG-SG pair (disulfides are
+/// chosen separately). Keyed by the residue's index; the text names both
+/// atoms, this residue's first.
+fn declared_covalent_partners(
+    residues: &[PdbResidue],
+    conect: &BTreeSet<(u32, u32)>,
+    links: &[pdb::DeclaredLink],
+    inferred: &[pdb::DeclaredLink],
+) -> HashMap<usize, String> {
+    let atom = |residue: usize, name: &str| residues[residue].atoms.iter().find(|a| a.name == name);
+    let by_serial = residues
+        .iter()
+        .enumerate()
+        .flat_map(|(index, residue)| {
+            residue
+                .atoms
+                .iter()
+                .map(move |atom| (atom.serial, (index, atom.name.as_str())))
+        })
+        .collect::<HashMap<_, _>>();
+    let mut pairs = conect
+        .iter()
+        .filter_map(|(first, second)| Some((*by_serial.get(first)?, *by_serial.get(second)?)))
+        .collect::<Vec<_>>();
+    for link in links.iter().chain(inferred) {
+        if let (Some(first), Some(second)) = (
+            find_residue_index(residues, &link.first),
+            find_residue_index(residues, &link.second),
+        ) {
+            pairs.push((
+                (first, link.first_atom.as_str()),
+                (second, link.second_atom.as_str()),
+            ));
+        }
+    }
+    let mut partners = HashMap::new();
+    for ((first, first_name), (second, second_name)) in pairs {
+        if first == second {
+            continue;
+        }
+        let (Some(a), Some(b)) = (atom(first, first_name), atom(second, second_name)) else {
+            continue;
+        };
+        if crate::fix::chemistry::is_metal_element(&a.element)
+            || crate::fix::chemistry::is_metal_element(&b.element)
+            || (a.name == "SG" && b.name == "SG" && a.element == "S" && b.element == "S")
+        {
+            continue;
+        }
+        for (this, this_atom, other, other_atom) in [(first, a, second, b), (second, b, first, a)] {
+            partners.entry(this).or_insert_with(|| {
+                format!(
+                    "{} {} - {} {}",
+                    residues[this].reference.to_string().trim_end(),
+                    this_atom.name,
+                    residues[other].reference.to_string().trim_end(),
+                    other_atom.name
+                )
+            });
+        }
+    }
+    partners
+}
+
 fn find_residue_index(residues: &[PdbResidue], key: &crate::pdb::ResidueKey) -> Option<usize> {
     residues.iter().position(|residue| {
         residue.reference.chain == key.chain
@@ -3366,6 +3505,70 @@ fn order_molecular_components(
 
 type Enumerated = (Vec<Bond>, Vec<Angle>, Vec<Dihedral>, Vec<BTreeSet<usize>>);
 
+/// `A/NAG/1 C1`: an atom of the system with its residue.
+fn atom_label(atoms: &[Atom], residues: &[Residue], atom: usize) -> String {
+    let residue = &residues[atoms[atom].residue];
+    format!(
+        "{}/{}/{}{} {}",
+        residue.chain,
+        residue.name,
+        residue.number,
+        residue.insertion_code.map(String::from).unwrap_or_default(),
+        atoms[atom].name
+    )
+}
+
+/// The amino acid an Amber residue name stands for (HIE -> His, CYX -> Cys).
+fn protein_name(name: &str) -> String {
+    let parent = match name {
+        "HIE" | "HID" | "HIP" => "HIS",
+        "CYX" | "CYM" => "CYS",
+        "ASH" => "ASP",
+        "GLH" => "GLU",
+        "LYN" => "LYS",
+        "NLN" => "ASN",
+        "OLS" => "SER",
+        "OLT" => "THR",
+        "OLP" => "HYP",
+        other => other,
+    };
+    let mut chars = parent.chars();
+    chars
+        .next()
+        .map(|first| first.to_string() + &chars.as_str().to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+/// A missing parameter with the atoms of its term and their residues, so
+/// that the refusal says where the unparameterized chemistry is (a sugar
+/// bonded to a Trp ring carbon, an O-O contact taken as a bond).
+fn at_atoms(error: BuildError, term: &[usize], atoms: &[Atom], residues: &[Residue]) -> BuildError {
+    match error {
+        BuildError::MissingParameter { kind, types, .. } => BuildError::MissingParameter {
+            kind,
+            types,
+            at: format!(
+                " ({})",
+                term.iter()
+                    .map(|&i| {
+                        let residue = &residues[atoms[i].residue];
+                        format!(
+                            "{}/{}/{}{} {}",
+                            residue.chain,
+                            residue.name,
+                            residue.number,
+                            residue.insertion_code.map(String::from).unwrap_or_default(),
+                            atoms[i].name
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" - ")
+            ),
+        },
+        error => error,
+    }
+}
+
 fn enumerate_parameters(
     atoms: &[Atom],
     residues: &[Residue],
@@ -3431,7 +3634,9 @@ fn enumerate_parameters(
             bonds.push(*bond);
             continue;
         }
-        let parameter = parameters.bond(&atoms[first].atom_type, &atoms[second].atom_type)?;
+        let parameter = parameters
+            .bond(&atoms[first].atom_type, &atoms[second].atom_type)
+            .map_err(|error| at_atoms(error, &[first, second], atoms, residues))?;
         bonds.push(Bond {
             atoms: [first, second],
             force: parameter.force,
@@ -3461,11 +3666,13 @@ fn enumerate_parameters(
                     angles.push(*angle);
                     continue;
                 }
-                let parameter = parameters.angle(
-                    &atoms[left].atom_type,
-                    &atoms[center].atom_type,
-                    &atoms[right].atom_type,
-                )?;
+                let parameter = parameters
+                    .angle(
+                        &atoms[left].atom_type,
+                        &atoms[center].atom_type,
+                        &atoms[right].atom_type,
+                    )
+                    .map_err(|error| at_atoms(error, &[left, center, right], atoms, residues))?;
                 angles.push(Angle {
                     atoms: [left, center, right],
                     force: parameter.force,
@@ -3503,12 +3710,15 @@ fn enumerate_parameters(
                     dihedrals.extend(terms.iter().copied());
                     continue;
                 }
-                for parameter in parameters.dihedrals([
-                    &atoms[key[0]].atom_type,
-                    &atoms[key[1]].atom_type,
-                    &atoms[key[2]].atom_type,
-                    &atoms[key[3]].atom_type,
-                ])? {
+                for parameter in parameters
+                    .dihedrals([
+                        &atoms[key[0]].atom_type,
+                        &atoms[key[1]].atom_type,
+                        &atoms[key[2]].atom_type,
+                        &atoms[key[3]].atom_type,
+                    ])
+                    .map_err(|error| at_atoms(error, &key, atoms, residues))?
+                {
                     dihedrals.push(Dihedral {
                         atoms: key,
                         force: parameter.force,

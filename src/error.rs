@@ -27,8 +27,14 @@ pub enum BuildError {
     AmbiguousConnectivity(String),
     #[error("force-field data error: {0}")]
     ForceField(String),
-    #[error("no parameter for {kind} atom types {types}")]
-    MissingParameter { kind: &'static str, types: String },
+    /// `at`: the atoms of the term, with their residues, when known
+    /// (" (A/TRP/45 CD1 - A/0MA/501 C1)"), else empty.
+    #[error("no parameter for {kind} atom types {types}{at}")]
+    MissingParameter {
+        kind: &'static str,
+        types: String,
+        at: String,
+    },
     #[error("solute charge {0:.6} is not within tolerance of an integer{1}")]
     NonIntegralCharge(f64, String),
     #[error("not enough solvent molecules to place {requested} ions (only {available} eligible)")]

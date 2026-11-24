@@ -1145,3 +1145,65 @@ fn hydrogens_of_one_atom_are_placed_apart() {
         assert_eq!(prepared.atom_count(), atoms, "{name}");
     }
 }
+
+/// E3 and E5: a ligand bonded to another residue (5D6L: the acetamide's
+/// methyl C2 to Cys 265 SG) kept the three hydrogens its definition gives
+/// the methyl, two at one point; preparation then failed on the overlap
+/// ("atoms overlap") instead of saying that covalently bound ligands are not
+/// supported, which it now says before parameterizing the ligand.
+#[test]
+fn a_covalently_bound_ligand_is_refused_as_such() {
+    let pdb = include_str!("fixtures/prepare/5d6l_acetamide_on_cys.pdb");
+    let repaired = fixed(pdb, ccd(&["ACM"]));
+    let (distance, first, second) = closest_pair(&repaired, "ACM");
+    assert!(distance > 1.4, "{first}-{second} {distance:.3} A");
+    let methyl = repaired
+        .lines()
+        .filter(|line| line.starts_with("HETATM") && line[17..20].trim() == "ACM")
+        .filter(|line| line[12..16].trim().starts_with("H2"))
+        .count();
+    assert_eq!(methyl, 2, "{repaired}");
+    let error = builder(ccd(&["ACM"]), true)
+        .prepare_pdb_str(pdb)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(
+            "covalently bound small molecules are not supported (A/ACM/1211 C2 - A/CYS/265 SG)"
+        ),
+        "{error}"
+    );
+}
+
+/// E2: a sugar bonded to a residue GLYCAM has no linkage form for (4CJ8: the
+/// GalNAc C1 1.30 A from Gln 192 NE2, bonded by `fix`) was prepared with
+/// the linkage residue's +0.194 unbalanced: "solute charge -0.806 is not
+/// within tolerance of an integer". It is refused by name.
+#[test]
+fn glycosylation_at_an_unsupported_residue_is_refused_by_name() {
+    let pdb = include_str!("fixtures/prepare/4cj8_galnac_on_gln.pdb");
+    let error = builder(ccd(&["NGA"]), true)
+        .prepare_pdb_str(pdb)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("M/GLN/192: glycosylation at Gln NE2 (bonded to M/0VB/1247 C1)")
+            && error.contains("Asn ND2, Ser OG, Thr OG1 and Hyp OD1 only"),
+        "{error}"
+    );
+}
+
+/// E4: a missing bonded parameter names the atoms and residues of its term
+/// (5L1B: the deposit's LINK between Phe 515 O and Phe 517 N, a clash).
+#[test]
+fn a_missing_parameter_names_its_atoms() {
+    let pdb = include_str!("fixtures/prepare/5l1b_link_at_clash.pdb");
+    let error = builder(ComponentLibrary::new(), true)
+        .prepare_pdb_str(pdb)
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        error,
+        "no parameter for bond atom types O-N (A/PHE/515 O - A/PHE/517 N)"
+    );
+}
