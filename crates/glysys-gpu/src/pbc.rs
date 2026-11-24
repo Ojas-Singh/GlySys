@@ -26,7 +26,7 @@ use crate::pbc_pme::{PmeKernel, PmeMesh, PmeShared, PmeSizing};
 use crate::pbc_tiles::{SharedBuffers, TileEngine, TileKernel, TilePacking, TileSizing};
 use glysys::{ParameterizedSystem, Vec3};
 use glysys_energy::pbc::{
-    BoxVectors, NonbondedElectrostatics, classify_waters, molecules, water_equilibrium,
+    BoxVectors, NonbondedElectrostatics, classify_waters, molecules, water_equilibria,
 };
 use glysys_energy::pbc_cluster::{EwaldPairPolynomials, ewald_pair_polynomials};
 use std::collections::BTreeMap;
@@ -258,9 +258,9 @@ impl PbcPacking {
         let restraints = bonded.len();
         let waters_at = bonded.len();
         let waters = classify_waters(system);
-        for water in &waters {
-            let (oh1, oh2, hh) = water_equilibrium(system, *water)
-                .map_err(|_| Error::Input("unsupported rigid-water topology"))?;
+        let equilibria = water_equilibria(system, &waters)
+            .map_err(|_| Error::Input("unsupported rigid-water topology"))?;
+        for (water, &(oh1, oh2, hh)) in waters.iter().zip(&equilibria) {
             if (oh1 - oh2).abs() > 1e-8 {
                 return Err(Error::Input(
                     "GPU SETTLE requires an isosceles water geometry",

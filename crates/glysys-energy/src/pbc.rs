@@ -380,45 +380,72 @@ pub fn classify_waters(system: &ParameterizedSystem) -> Vec<WaterIndices> {
 /// Force-field equilibrium geometry for one rigid water: the two O-H bond
 /// lengths and the H-H distance derived from the H-O-H angle term. Targets
 /// come from the topology so strained snapshots never pin strain into the
-/// constraint manifold (which would pump energy every step).
+/// constraint manifold (which would pump energy every step). It scans the
+/// system's terms: for many waters use [`water_equilibria`].
 pub fn water_equilibrium(
     system: &ParameterizedSystem,
     water: WaterIndices,
 ) -> Result<(f64, f64, f64)> {
-    let [o, h1, h2] = water;
-    let bond_length = |a: usize, b: usize| {
-        system
-            .bonds()
-            .iter()
-            .find(|bond| {
-                let [x, y] = bond.atoms();
-                (x == a && y == b) || (x == b && y == a)
-            })
-            .map(|bond| bond.length())
-    };
-    let (Some(oh1), Some(oh2)) = (bond_length(o, h1), bond_length(o, h2)) else {
-        return Err(EnergyError::InvalidConfiguration(
-            "rigid water needs O-H bond terms".into(),
-        ));
-    };
-    let theta = system
-        .angles()
-        .iter()
-        .find(|angle| {
-            let [a, c, b] = angle.atoms();
-            (a == h1 && c == o && b == h2) || (a == h2 && c == o && b == h1)
-        })
-        .map(|angle| angle.radians());
-    let theta = theta.ok_or_else(|| {
-        EnergyError::InvalidConfiguration("rigid water needs an H-O-H angle term".into())
-    })?;
-    if !(oh1 > 0.3 && oh1 < 3. && oh2 > 0.3 && oh2 < 3. && theta > 0.5 && theta < 2.5) {
-        return Err(EnergyError::InvalidConfiguration(
-            "unphysical water equilibrium geometry".into(),
-        ));
+    Ok(water_equilibria(system, &[water])?[0])
+}
+
+/// [`water_equilibrium`] of every water of `waters`, from one pass over the
+/// bonds and angles: the bond (either atom order) and the H-O-H angle
+/// (either end first) are the first such terms of the system, as one
+/// water's scan finds them. Asking each water to scan every term made
+/// setting up a 2.2M-atom box take hours.
+pub fn water_equilibria(
+    system: &ParameterizedSystem,
+    waters: &[WaterIndices],
+) -> Result<Vec<(f64, f64, f64)>> {
+    let atoms = system.atom_count();
+    let mut in_water = vec![false; atoms];
+    for water in waters {
+        for &atom in water {
+            if atom < atoms {
+                in_water[atom] = true;
+            }
+        }
     }
-    let hh = (oh1 * oh1 + oh2 * oh2 - 2. * oh1 * oh2 * theta.cos()).sqrt();
-    Ok((oh1, oh2, hh))
+    let water_atom = |atom: usize| atom < atoms && in_water[atom];
+    let mut bonds = HashMap::<(usize, usize), f64>::new();
+    for bond in system.bonds() {
+        let [x, y] = bond.atoms();
+        if water_atom(x) && water_atom(y) {
+            bonds.entry((x.min(y), x.max(y))).or_insert(bond.length());
+        }
+    }
+    let mut angles = HashMap::<(usize, usize, usize), f64>::new();
+    for angle in system.angles() {
+        let [a, c, b] = angle.atoms();
+        if water_atom(a) && water_atom(c) && water_atom(b) {
+            angles
+                .entry((c, a.min(b), a.max(b)))
+                .or_insert(angle.radians());
+        }
+    }
+    waters
+        .iter()
+        .map(|&[o, h1, h2]| {
+            let bond_length = |a: usize, b: usize| bonds.get(&(a.min(b), a.max(b))).copied();
+            let (Some(oh1), Some(oh2)) = (bond_length(o, h1), bond_length(o, h2)) else {
+                return Err(EnergyError::InvalidConfiguration(
+                    "rigid water needs O-H bond terms".into(),
+                ));
+            };
+            let theta = angles.get(&(o, h1.min(h2), h1.max(h2))).copied();
+            let theta = theta.ok_or_else(|| {
+                EnergyError::InvalidConfiguration("rigid water needs an H-O-H angle term".into())
+            })?;
+            if !(oh1 > 0.3 && oh1 < 3. && oh2 > 0.3 && oh2 < 3. && theta > 0.5 && theta < 2.5) {
+                return Err(EnergyError::InvalidConfiguration(
+                    "unphysical water equilibrium geometry".into(),
+                ));
+            }
+            let hh = (oh1 * oh1 + oh2 * oh2 - 2. * oh1 * oh2 * theta.cos()).sqrt();
+            Ok((oh1, oh2, hh))
+        })
+        .collect()
 }
 
 /// Connected components over covalent bonds: the whole-molecule grouping used
@@ -1636,6 +1663,39 @@ mod parity_probes {
     }
 
     const TIP3P_OH: f64 = 0.9572;
+
+    /// The rigid-water targets of a box come from one pass over its terms:
+    /// each water scanned every bond and angle, hours for a 2.2M-atom box.
+    #[cfg_attr(debug_assertions, ignore = "timing bound for release builds")]
+    #[test]
+    fn water_targets_of_a_large_box_take_one_pass() {
+        let pdb = include_str!("../../../tests/fixtures/dipeptide.pdb");
+        let options = glysys::BuildOptions {
+            add_water: true,
+            add_ions: false,
+            padding_angstrom: 60.0,
+            ..Default::default()
+        };
+        let system = glysys::SystemBuilder::new(options)
+            .unwrap()
+            .prepare_pdb_str(pdb)
+            .unwrap();
+        let waters = classify_waters(&system);
+        assert!(waters.len() > 50_000, "{}", waters.len());
+        let started = std::time::Instant::now();
+        let targets = water_equilibria(&system, &waters).unwrap();
+        let seconds = started.elapsed().as_secs_f64();
+        assert!(seconds < 1.0, "{seconds:.2} s for {} waters", waters.len());
+        for index in [0, waters.len() / 2, waters.len() - 1] {
+            assert_eq!(
+                targets[index],
+                water_equilibrium(&system, waters[index]).unwrap()
+            );
+        }
+        let (oh1, oh2, hh) = targets[0];
+        assert!((oh1 - TIP3P_OH).abs() < 1e-12 && (oh2 - TIP3P_OH).abs() < 1e-12);
+        assert!((hh - 1.5139).abs() < 1e-3, "{hh}");
+    }
 
     #[test]
     fn excluded_pairs_contribute_nothing() {

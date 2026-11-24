@@ -298,10 +298,7 @@ fn water_targets(
     system: &ParameterizedSystem,
     waters: &[[usize; 3]],
 ) -> Result<Vec<(f64, f64, f64)>> {
-    waters
-        .iter()
-        .map(|w| glysys_energy::pbc::water_equilibrium(system, *w).map_err(Error::Energy))
-        .collect()
+    glysys_energy::pbc::water_equilibria(system, waters).map_err(Error::Energy)
 }
 
 /// Solute heavy-atom positional restraints at the prepared geometry.
