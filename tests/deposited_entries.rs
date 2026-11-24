@@ -1193,6 +1193,45 @@ fn a_clash_one_sugar_refuses_does_not_link_the_other() {
     }
 }
 
+/// E8: a CONECT record between two atoms of one deposited residue stays
+/// inside it. A repaired file lists every atom pair of a heterogen within
+/// 1.95 A; 2DD4's distorted fructose has its O2 1.80 A from its ring O5,
+/// and once the sugar was read as GLYCAM 0CU + ROH (O2 becoming ROH O1) the
+/// record bonded ROH O1 to O5: "no parameter for bond atom types Oh-Os".
+#[test]
+fn a_record_inside_one_deposited_residue_does_not_bond_its_split_parts() {
+    let pdb = include_str!("fixtures/prepare/2dd4_distorted_fructose.pdb");
+    let prepared = builder(ccd(&["FRU"]), true)
+        .prepare_pdb_str(pdb)
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(glycam_readings(&prepared).len(), 1);
+    assert!(prepared.report().solute_charge.abs() < 1.0e-6);
+    for bond in prepared.bonds() {
+        let [a, b] = bond.atoms().map(|atom| prepared.atoms()[atom].element());
+        assert!(!(a == 8 && b == 8), "{}", label(&prepared, bond.atoms()[0]));
+    }
+}
+
+/// E8: two oxygens are never bonded in a carbohydrate. A LINK record between
+/// O4 of one glucose and O1 of another (added to 4ZBC's glucoses for the
+/// test) made GLC 407 a form linked at O1, which GLYCAM does not have.
+#[test]
+fn a_record_between_two_sugar_oxygens_is_not_a_bond() {
+    let pdb = include_str!("fixtures/prepare/glucoses_linked_through_two_oxygens.pdb");
+    for repair in [false, true] {
+        let prepared = builder(ccd(&["GLC"]), repair)
+            .prepare_pdb_str(pdb)
+            .unwrap_or_else(|error| panic!("repair {repair}: {error}"));
+        assert!(prepared.report().solute_charge.abs() < 1.0e-6);
+        assert!(!has_bond_between(&prepared, "B/0GA406/O4", "B/ROH407/O1"));
+        assert!(
+            prepared.report().warnings.iter().any(|w| matches!(w,
+            BuildWarning::ContactNotBonded(m) if m.contains("two oxygens"))),
+            "repair {repair}"
+        );
+    }
+}
+
 /// E2: a sugar bonded to a residue GLYCAM has no linkage form for (4CJ8: the
 /// GalNAc C1 1.30 A from Gln 192 NE2, bonded by `fix`) was prepared with
 /// the linkage residue's +0.194 unbalanced: "solute charge -0.806 is not

@@ -1124,7 +1124,25 @@ impl SystemBuilder {
         // component definition: CONECT records within one residue are not
         // used (a repaired file's CONECT can hold a hydrogen next to a
         // distorted group, 1UWF GOL H2-O2).
+        // A CONECT record between two atoms of one deposited residue stays
+        // inside it, also once a carbohydrate is split into its GLYCAM
+        // residue and an aglycone (ROH, OME) or substituent: the split
+        // bonds them where GLYCAM does. (A repaired file lists every atom
+        // pair of a heterogen within 1.95 A, and a distorted fructose put
+        // its O2, read as ROH O1, 1.80 A from its ring O5.)
+        let deposited_residue = parsed
+            .residues
+            .iter()
+            .enumerate()
+            .flat_map(|(index, residue)| residue.atoms.iter().map(move |atom| (atom.serial, index)))
+            .collect::<HashMap<_, _>>();
         for (first_serial, second_serial) in &parsed.conect {
+            if deposited_residue
+                .get(first_serial)
+                .is_some_and(|residue| deposited_residue.get(second_serial) == Some(residue))
+            {
+                continue;
+            }
             if let (Some(&first), Some(&second)) = (
                 serial_to_atom.get(first_serial),
                 serial_to_atom.get(second_serial),
@@ -1179,11 +1197,31 @@ impl SystemBuilder {
         }
         bonds.sort_unstable();
         bonds.dedup();
+        // Two oxygens are never bonded in a carbohydrate (no peroxide): a
+        // record or contact that bonds an oxygen of a GLYCAM residue to
+        // another oxygen is a clash.
         let glycam = |atom: usize| {
             self.templates
                 .glycan(&residues[atoms[atom].residue].name)
                 .is_some()
         };
+        bonds.retain(|&[first, second]| {
+            let peroxide = atoms[first].element == 8
+                && atoms[second].element == 8
+                && (glycam(first) || glycam(second));
+            if peroxide {
+                warnings.push(BuildWarning::ContactNotBonded(format!(
+                    "{} - {}: {:.2} A, two oxygens (no carbohydrate bond is made there)",
+                    atom_label(&atoms, &residues, first),
+                    atom_label(&atoms, &residues, second),
+                    atoms[first]
+                        .position
+                        .distance2(atoms[second].position)
+                        .sqrt()
+                )));
+            }
+            !peroxide
+        });
         // GLYCAM06j-1 links a glycan to a protein at Asn ND2, Ser OG, Thr OG1
         // and Hyp OD1 only (NLN, OLS, OLT, OLP).
         if let Some(&[first, second]) = bonds.iter().find(|&&[first, second]| {
@@ -1892,6 +1930,11 @@ fn resolve_carbohydrates(
             locate(residues, (&first.0, first.1, &first.2)),
             locate(residues, (&second.0, second.1, &second.2)),
         ) && (candidate(&residues[a.0]) || candidate(&residues[b.0]))
+            // A record between two oxygens is not a carbohydrate bond (no
+            // peroxide); the bond it would make is dropped, with a warning,
+            // once the system is built.
+            && !(atomic_number(&residues[a.0].atoms[a.1].element) == 8
+                && atomic_number(&residues[b.0].atoms[b.1].element) == 8)
         {
             let pair = if a < b { (a, b) } else { (b, a) };
             cross.insert(pair);
