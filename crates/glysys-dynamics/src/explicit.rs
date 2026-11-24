@@ -3675,6 +3675,9 @@ mod tests {
         let mut protocol = leapfrog_npt_protocol(200);
         protocol.pressure_bar = 2000.0;
         protocol.pressure_tau_ps = Some(0.5);
+        // GROMACS' default for this coupling time is every step; every 10
+        // steps each coupling step moves the box ten times as far.
+        protocol.pressure_coupling_interval = Some(10);
         let mut sim = ExplicitSimulation::new(&system, protocol).unwrap();
         let interval = sim.coupling_plan().unwrap().pressure_interval;
         while sim.state.step < 40 || !CouplingPlan::acts_on(sim.state.step - 1, interval) {
