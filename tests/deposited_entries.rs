@@ -1080,3 +1080,68 @@ END
         ]
     );
 }
+
+/// The closest pair of hydrogens of one residue in a repaired structure
+/// (PDB text), with their names.
+fn closest_pair(pdb: &str, residue: &str) -> (f64, String, String) {
+    let atoms = pdb
+        .lines()
+        .filter(|line| line.starts_with("HETATM") || line.starts_with("ATOM"))
+        .filter(|line| line[17..20].trim() == residue && line[76..78].trim() == "H")
+        .map(|line| {
+            let coordinate = |start: usize| line[start..start + 8].trim().parse::<f64>().unwrap();
+            (
+                line[12..16].trim().to_string(),
+                [coordinate(30), coordinate(38), coordinate(46)],
+            )
+        })
+        .collect::<Vec<_>>();
+    let mut closest = (f64::INFINITY, String::new(), String::new());
+    for (index, (first, a)) in atoms.iter().enumerate() {
+        for (second, b) in &atoms[index + 1..] {
+            let distance = (0..3).map(|k| (a[k] - b[k]).powi(2)).sum::<f64>().sqrt();
+            if distance < closest.0 {
+                closest = (distance, first.clone(), second.clone());
+            }
+        }
+    }
+    closest
+}
+
+fn fixed(pdb: &str, components: ComponentLibrary) -> String {
+    glysys::StructureFixer::new(glysys::FixOptions::default())
+        .unwrap()
+        .with_components(components)
+        .fix_pdb_str(pdb)
+        .unwrap()
+        .pdb
+}
+
+/// E3 (final benchmark): `fix` put two or three hydrogens of one atom at one
+/// point. An acetonitrile methyl (4END) took its torsion reference from the
+/// nitrile N, in line with C1-C2, so every hydrogen got the same torsion; a
+/// sulfonamide N next to S=O (6TTF) was taken for a planar amide N, and both
+/// its hydrogens were placed cis. Preparation refused both: "atoms overlap".
+#[test]
+fn hydrogens_of_one_atom_are_placed_apart() {
+    for (pdb, name, atoms) in [
+        (
+            include_str!("fixtures/prepare/4end_acetonitrile.pdb"),
+            "CCN",
+            6,
+        ),
+        (
+            include_str!("fixtures/prepare/6ttf_sulfonamide.pdb"),
+            "LZ2",
+            24,
+        ),
+    ] {
+        let repaired = fixed(pdb, ccd(&[name]));
+        let (distance, first, second) = closest_pair(&repaired, name);
+        assert!(distance > 1.4, "{name}: {first}-{second} {distance:.3} A");
+        let prepared = builder(ccd(&[name]), true)
+            .prepare_pdb_str(pdb)
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        assert_eq!(prepared.atom_count(), atoms, "{name}");
+    }
+}

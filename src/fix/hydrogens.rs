@@ -98,9 +98,11 @@ impl HTemplate {
             .map(|i| {
                 let element = component.atoms[i].element.as_str();
                 unsaturated[i] || component.atoms[i].aromatic
-                    // Amide / aniline / guanidine nitrogens are conjugated.
+                    // Amide / aniline / guanidine nitrogens are conjugated
+                    // with an unsaturated carbon; a sulfonamide or
+                    // phosphoramide N (next to S=O, P=O) stays pyramidal.
                     || (element == "N"
-                        && adjacency[i].iter().any(|&n| unsaturated[n] && component.atoms[n].element != "N"))
+                        && adjacency[i].iter().any(|&n| unsaturated[n] && component.atoms[n].element == "C"))
             })
             .collect();
         Some(Self {
@@ -120,7 +122,7 @@ impl HTemplate {
         })
     }
 
-    fn is_hydrogen(&self, index: usize) -> bool {
+    pub(crate) fn is_hydrogen(&self, index: usize) -> bool {
         matches!(self.elements[index].as_str(), "H" | "D")
     }
 }
@@ -413,39 +415,54 @@ fn place_group(
         (1, _) => {
             let n1 = heavy[0].1;
             let axis = units[0];
-            // Torsion reference: another heavy neighbour of the neighbour.
+            // Torsion reference: another heavy neighbour of the neighbour,
+            // not in line with the neighbour and the parent (a nitrile N of
+            // N#C-CH3 defines no torsion: every hydrogen would get the same
+            // one), neither in the model nor in the template.
             let reference = heavy[0].0.and_then(|n1_index| {
                 template.adjacency[n1_index]
                     .iter()
                     .copied()
                     .filter(|&x| x != parent && !template.is_hydrogen(x))
+                    .filter(|&x| {
+                        !collinear(template.positions[x], template.positions[n1_index], tp)
+                    })
                     .find_map(|x| {
                         present
                             .get(&template.names[x])
+                            .filter(|&&position| !collinear(position, n1, p))
                             .map(|&position| (Some(x), position))
                     })
             });
             let (x_index, x_position) =
                 reference.unwrap_or_else(|| (None, add(n1, any_perpendicular(axis))));
             if planar {
-                // sp2: both hydrogens in the plane of X-N1-P at 120 degrees.
-                return hydrogens
+                // sp2: both hydrogens in the plane of X-N1-P at 120 degrees,
+                // one cis and one trans to X.
+                let mut cis = hydrogens
                     .iter()
                     .enumerate()
-                    .map(|(ordinal, &h)| {
-                        let cis = match (heavy[0].0, x_index) {
-                            (Some(n1_index), Some(x)) => {
-                                dihedral(
-                                    template.positions[h],
-                                    tp,
-                                    template.positions[n1_index],
-                                    template.positions[x],
-                                )
-                                .abs()
-                                    < std::f64::consts::FRAC_PI_2
-                            }
-                            _ => ordinal == 0,
-                        };
+                    .map(|(ordinal, &h)| match (heavy[0].0, x_index) {
+                        (Some(n1_index), Some(x)) => {
+                            dihedral(
+                                template.positions[h],
+                                tp,
+                                template.positions[n1_index],
+                                template.positions[x],
+                            )
+                            .abs()
+                                < std::f64::consts::FRAC_PI_2
+                        }
+                        _ => ordinal == 0,
+                    })
+                    .collect::<Vec<_>>();
+                if cis.len() == 2 && cis[0] == cis[1] {
+                    cis[1] = !cis[0];
+                }
+                return hydrogens
+                    .iter()
+                    .zip(cis)
+                    .map(|(&h, cis)| {
                         let torsion = if cis { 0.0 } else { std::f64::consts::PI };
                         (
                             h,
@@ -519,6 +536,12 @@ fn place_group(
         // No heavy neighbour (or unusual valence): superpose the template frame.
         _ => fallback_by_superposition(template, parent, p, hydrogens, present),
     }
+}
+
+/// Whether `x`, `b` and `c` lie on one line (within about 6 degrees), so that
+/// `x` defines no torsion about the b-c bond.
+fn collinear(x: V, b: V, c: V) -> bool {
+    angle(x, b, c).sin().abs() < 0.1
 }
 
 /// +1/-1: side of the heavy-neighbour plane a hydrogen occupies in the template.

@@ -1439,6 +1439,38 @@ impl StructureFixer {
                 }
             }
         }
+        // A covalent bond to another residue takes the place of a hydrogen
+        // the definition does not mark as leaving (the 8-methyl of an
+        // 8-alpha-histidyl FAD, a methyl bonded to a Cys SG): an atom keeps
+        // the number of neighbours its definition gives it, so the last of
+        // its hydrogens are left off rather than placed onto another.
+        for (parent, partners) in &external {
+            let Some(index) = template.names.iter().position(|name| name == parent) else {
+                continue;
+            };
+            let neighbours = &template.adjacency[index];
+            let heavy = neighbours
+                .iter()
+                .filter(|&&n| {
+                    !template.is_hydrogen(n) && residue.atom(&template.names[n]).is_some()
+                })
+                .count();
+            let hydrogens = neighbours
+                .iter()
+                .copied()
+                .filter(|&n| template.is_hydrogen(n) && !skip.contains(&template.names[n]))
+                .collect::<Vec<_>>();
+            let excess =
+                (heavy + partners.len() + hydrogens.len()).saturating_sub(neighbours.len());
+            for &h in hydrogens
+                .iter()
+                .rev()
+                .filter(|&&h| residue.atom(&template.names[h]).is_none())
+                .take(excess)
+            {
+                skip.insert(template.names[h].clone());
+            }
+        }
         Some((template, skip))
     }
 
