@@ -1940,6 +1940,8 @@ fn resolve_carbohydrates(
     // atom (it was built on top of it before, and the overlap refused): the
     // pair is taken as a bond, as a record would give it.
     let mut stretched = Vec::new();
+    // The contacts each reading takes for clashes, for the check below.
+    let mut read_clashes = HashMap::<usize, Vec<(usize, Vec3)>>::new();
     for (residue_index, residue) in residues.iter().enumerate() {
         if !candidate(residue) || incomplete.contains_key(&residue_key(residue)) {
             continue;
@@ -1949,6 +1951,7 @@ fn resolve_carbohydrates(
         let Ok(identified) = library.identify(residue, bonded) else {
             continue;
         };
+        read_clashes.insert(residue_index, identified.clashes.clone());
         if !identified.rebuilt_anomeric_oxygen {
             continue;
         }
@@ -2012,6 +2015,57 @@ fn resolve_carbohydrates(
             )));
             cross.insert(pair);
             declared_pairs.insert(pair);
+        }
+        outside = contacts(&cross, &declared_pairs, residues);
+    }
+    // A contact found from distance is a bond only if the readings of both
+    // carbohydrates take it for one. Otherwise the residue that would take
+    // it is read as a linked form with no bond made there, and its linkage
+    // oxygen's charge is left unbalanced (4ZBC: GLC 406 C6 1.66 A from GLC
+    // 407 O6, a clash at C6, which made GLC 407 a 6-linked residue; 2A74:
+    // NAG O3 1.34 A from the acetyl methyl of the next NAG). Such a contact
+    // is a clash for both.
+    let clash_read = |residue: usize, atom: usize, position: Vec3| {
+        read_clashes.get(&residue).is_some_and(|read| {
+            read.iter()
+                .any(|&(own, other)| own == atom && other.distance2(position) <= 1.0e-8)
+        })
+    };
+    let one_sided = cross
+        .iter()
+        .copied()
+        .filter(|pair| !declared_pairs.contains(pair))
+        .filter_map(|pair| {
+            let ((ra, aa), (rb, ab)) = pair;
+            if !read_clashes.contains_key(&ra) || !read_clashes.contains_key(&rb) {
+                return None;
+            }
+            let (a, b) = (
+                residues[ra].atoms[aa].position,
+                residues[rb].atoms[ab].position,
+            );
+            match (clash_read(ra, aa, b), clash_read(rb, ab, a)) {
+                (true, false) => Some((pair, (ra, aa, rb, ab))),
+                (false, true) => Some((pair, (rb, ab, ra, aa))),
+                _ => None,
+            }
+        })
+        .collect::<Vec<_>>();
+    if !one_sided.is_empty() {
+        for (pair, (own, own_atom, other, other_atom)) in one_sided {
+            let (atom, partner) = (
+                &residues[own].atoms[own_atom],
+                &residues[other].atoms[other_atom],
+            );
+            warnings.push(BuildWarning::ContactNotBonded(format!(
+                "{} {} - {} {}: {:.2} A, a clash (no carbohydrate bond is made there)",
+                residues[own].reference,
+                atom.name,
+                residues[other].reference,
+                partner.name,
+                atom.position.distance2(partner.position).sqrt()
+            )));
+            cross.remove(&pair);
         }
         outside = contacts(&cross, &declared_pairs, residues);
     }

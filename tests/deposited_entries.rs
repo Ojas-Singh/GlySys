@@ -1175,6 +1175,24 @@ fn a_covalently_bound_ligand_is_refused_as_such() {
     );
 }
 
+/// E1: a contact from distance is a bond only if both carbohydrates take it
+/// for one. 4ZBC's free GLC 406 has its C6 1.66 A from O6 of GLC 407; for
+/// 406 a clash at C6, but 407 was read as 6-linked (6GA + ROH) with no bond
+/// made: solute charge -0.194.
+#[test]
+fn a_clash_one_sugar_refuses_does_not_link_the_other() {
+    let pdb = include_str!("fixtures/prepare/4zbc_glucose_clash.pdb");
+    for repair in [false, true] {
+        let prepared = builder(ccd(&["GLC"]), repair)
+            .prepare_pdb_str(pdb)
+            .unwrap_or_else(|error| panic!("repair {repair}: {error}"));
+        assert_eq!(glycam_readings(&prepared), ["0GA + ROH", "0GA + ROH"]);
+        assert!(prepared.report().solute_charge.abs() < 1.0e-6);
+        assert!(prepared.report().warnings.iter().any(|w| matches!(w,
+            BuildWarning::ContactNotBonded(m) if m.contains("C6") && m.contains("O6"))));
+    }
+}
+
 /// E2: a sugar bonded to a residue GLYCAM has no linkage form for (4CJ8: the
 /// GalNAc C1 1.30 A from Gln 192 NE2, bonded by `fix`) was prepared with
 /// the linkage residue's +0.194 unbalanced: "solute charge -0.806 is not
