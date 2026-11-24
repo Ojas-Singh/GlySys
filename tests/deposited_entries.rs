@@ -1295,6 +1295,17 @@ fn acetyl_caps_away_from_their_chain_and_free_acetyls() {
             .any(|w| matches!(w, BuildWarning::SmallMoleculeParameterized(_)))
     );
     assert!((capped.report().solute_charge - capped.report().solute_charge.round()).abs() < 1e-6);
+    // A C-terminal amide deposited after a TER with its record (6Q85): `fix`
+    // gave the Tyr an OXT, as for a chain end, and preparation, which took
+    // the NH2 for its cap, refused "heavy atom OXT is not present in
+    // template TYR".
+    let amide = builder(ComponentLibrary::new(), true)
+        .prepare_pdb_str(include_str!(
+            "fixtures/prepare/6q85_amide_cap_after_ter.pdb"
+        ))
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(amide.atom_count(), 99);
+    assert!(has_bond_between(&amide, "E/TYR13/C", "E/NHE202/N"));
     let free = builder(ccd(&["ACE"]), true)
         .prepare_pdb_str(include_str!("fixtures/prepare/2yet_free_acetyl.pdb"))
         .unwrap_or_else(|error| panic!("{error}"));

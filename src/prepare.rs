@@ -1633,8 +1633,11 @@ fn protein_caps(residues: &mut [PdbResidue]) -> HashSet<pdb::ResidueKey> {
                     // the first residue of its chain
                     other_index == 0 || !peptide(residues, other_index - 1, other_index)
                 } else {
-                    other_index + 1 == residues.len()
-                        || !peptide(residues, other_index, other_index + 1)
+                    // the last residue of its chain, unless it is a
+                    // C-terminus already (it carries OXT)
+                    (other_index + 1 == residues.len()
+                        || !peptide(residues, other_index, other_index + 1))
+                        && position(candidate, "OXT").is_none()
                 }
         });
         match (name.as_str(), target) {

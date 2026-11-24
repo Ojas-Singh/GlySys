@@ -39,9 +39,31 @@ pub(crate) fn residue_template<'a>(
                 };
                 return cap.map(|template| (template, None));
             }
-            // A cap is a bonded neighbour, not a chain end.
-            let first = first && !residue.prev.is_some_and(|p| work.residues[p].is_cap());
-            let last = last && !residue.next.is_some_and(|n| work.residues[n].is_cap());
+            // A cap is a bonded neighbour, not a chain end: next to the
+            // residue, or bonded to it by a record where it was deposited
+            // elsewhere (6Q85: NH2 202 after the chain's ligands, `LINK C
+            // DTY E 13 - N NH2 E 202`).
+            let capped = |own: &str, cap: &str| {
+                work.bonds.iter().any(|((a, atom_a), (b, atom_b))| {
+                    [((a, atom_a), (b, atom_b)), ((b, atom_b), (a, atom_a))]
+                        .into_iter()
+                        .any(|((this, this_atom), (other, other_atom))| {
+                            *this == residue.uid
+                                && this_atom == own
+                                && other_atom == cap
+                                && work
+                                    .residues
+                                    .iter()
+                                    .any(|candidate| candidate.uid == *other && candidate.is_cap())
+                        })
+                })
+            };
+            let first = first
+                && !residue.prev.is_some_and(|p| work.residues[p].is_cap())
+                && !capped("N", "C");
+            let last = last
+                && !residue.next.is_some_and(|n| work.residues[n].is_cap())
+                && !capped("C", "N");
             if let Some(template) = templates.protein(&amber, first, last) {
                 return Some((template, None));
             }
