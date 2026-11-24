@@ -1265,11 +1265,11 @@ fn a_missing_parameter_names_its_atoms() {
     );
 }
 
-/// E6: an ACE cap deposited after its chain (7ZBE: ACE 401, `LINK N MET A 1
-/// - C ACE A 401`) is ff14SB's ACE before Met 1; it went to the generic
-/// force field as acetaldehyde ("1 hydrogens are missing (H)"). A free
-/// acetyl bonded to nothing (2YET) is its chemical component, and `fix`
-/// gives it the component's hydrogens.
+/// E6: an ACE cap deposited after its chain (7ZBE: ACE 401, with a LINK
+/// from its C to the N of Met 1) is ff14SB's ACE before Met 1; it went to
+/// the generic force field as acetaldehyde ("1 hydrogens are missing (H)").
+/// A free acetyl bonded to nothing (2YET) is its chemical component, and
+/// `fix` gives it the component's hydrogens.
 #[test]
 fn acetyl_caps_away_from_their_chain_and_free_acetyls() {
     let capped = builder(ccd(&["ACE"]), true)
