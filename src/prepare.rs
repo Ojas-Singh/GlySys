@@ -1562,6 +1562,78 @@ fn protein_caps(residues: &mut [PdbResidue]) -> HashSet<pdb::ResidueKey> {
             .map(|atom| atom.name.clone())
             .collect::<BTreeSet<_>>()
     };
+    // A cap deposited away from its residue (7ZBE: ACE 401 after the chain,
+    // `LINK N MET A 1 - C ACE A 401`) moves next to it: before the first
+    // residue of a chain whose N its C bonds, after the last residue whose
+    // C its N bonds.
+    let bonded_atoms = |first: &PdbResidue,
+                        first_atom: &str,
+                        second: &PdbResidue,
+                        second_atom: &str| {
+        matches!((position(first, first_atom), position(second, second_atom)), (Some(a), Some(b)) if a.distance2(b) <= 2.0 * 2.0)
+    };
+    let protein =
+        |residue: &PdbResidue| PROTEIN_RESIDUES.contains(&residue.reference.name.as_str());
+    let peptide = |residues: &[PdbResidue], first: usize, second: usize| {
+        residues[first].reference.chain == residues[second].reference.chain
+            && protein(&residues[first])
+            && protein(&residues[second])
+            && bonded_atoms(&residues[first], "C", &residues[second], "N")
+    };
+    let cap_keys = residues
+        .iter()
+        .filter(|residue| matches!(residue.reference.name.as_str(), "ACE" | "NME" | "NH2"))
+        .map(residue_key)
+        .collect::<Vec<_>>();
+    for key in cap_keys {
+        let Some(index) = residues
+            .iter()
+            .position(|residue| residue_key(residue) == key)
+        else {
+            continue;
+        };
+        let name = residues[index].reference.name.clone();
+        let (own, other) = if name == "ACE" {
+            ("C", "N")
+        } else {
+            ("N", "C")
+        };
+        let in_place = if name == "ACE" {
+            index + 1 < residues.len()
+                && protein(&residues[index + 1])
+                && residues[index + 1].reference.chain == residues[index].reference.chain
+                && bonded_atoms(&residues[index], "C", &residues[index + 1], "N")
+        } else {
+            index > 0
+                && protein(&residues[index - 1])
+                && residues[index - 1].reference.chain == residues[index].reference.chain
+                && bonded_atoms(&residues[index - 1], "C", &residues[index], "N")
+        };
+        if in_place {
+            continue;
+        }
+        let target = (0..residues.len()).find(|&other_index| {
+            let candidate = &residues[other_index];
+            other_index != index
+                && protein(candidate)
+                && candidate.reference.chain == residues[index].reference.chain
+                && bonded_atoms(&residues[index], own, candidate, other)
+                && if name == "ACE" {
+                    // the first residue of its chain
+                    other_index == 0 || !peptide(residues, other_index - 1, other_index)
+                } else {
+                    other_index + 1 == residues.len()
+                        || !peptide(residues, other_index, other_index + 1)
+                }
+        });
+        match (name.as_str(), target) {
+            ("ACE", Some(target)) if target > index => residues[index..target].rotate_left(1),
+            ("ACE", Some(target)) => residues[target..=index].rotate_right(1),
+            (_, Some(target)) if target > index => residues[index..=target].rotate_left(1),
+            (_, Some(target)) => residues[target + 1..=index].rotate_right(1),
+            _ => {}
+        }
+    }
     let mut caps = HashSet::new();
     for index in 0..residues.len() {
         let names = heavy(&residues[index]);

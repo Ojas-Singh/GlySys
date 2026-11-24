@@ -1,0 +1,24 @@
+REMARK   1 CUT FROM PDB 7ZBE: A/1-3 AND THE N-TERMINAL ACETYL A/ACE/401, DEPOSITED
+REMARK   1 AFTER THE CHAIN WITH LINK N MET A 1 - C ACE A 401
+LINK         N   MET A   1                 C   ACE A 401     1555   1555  1.34  
+ATOM      1  N   MET A   1      16.279  34.502   5.181  1.00 69.54           N  
+ATOM      2  CA  MET A   1      15.891  33.433   6.107  1.00 55.09           C  
+ATOM      3  C   MET A   1      16.637  32.132   5.825  1.00 57.04           C  
+ATOM      4  O   MET A   1      16.688  31.625   4.697  1.00 58.73           O  
+ATOM      5  CB  MET A   1      14.381  33.192   6.056  1.00 64.85           C  
+ATOM      6  N   ASN A   2      17.240  31.609   6.878  1.00 54.91           N  
+ATOM      7  CA  ASN A   2      18.072  30.425   6.807  1.00 43.10           C  
+ATOM      8  C   ASN A   2      17.306  29.150   7.141  1.00 39.12           C  
+ATOM      9  O   ASN A   2      17.899  28.067   7.157  1.00 39.10           O  
+ATOM     10  CB  ASN A   2      19.260  30.626   7.745  1.00 44.37           C  
+ATOM     11  CG  ASN A   2      20.264  31.647   7.197  1.00 44.96           C  
+ATOM     12  OD1 ASN A   2      21.084  31.294   6.358  1.00 42.61           O  
+ATOM     13  ND2 ASN A   2      20.201  32.909   7.668  1.00 45.73           N  
+ATOM     14  N   GLY A   3      16.006  29.261   7.408  1.00 35.31           N  
+ATOM     15  CA  GLY A   3      15.187  28.137   7.824  1.00 29.57           C  
+ATOM     16  C   GLY A   3      13.972  28.005   6.932  1.00 34.61           C  
+ATOM     17  O   GLY A   3      13.913  28.639   5.876  1.00 35.15           O  
+HETATM 5030  C   ACE A 401      17.543  34.882   4.959  1.00 77.70           C  
+HETATM 5031  O   ACE A 401      18.520  34.368   5.498  1.00 83.34           O  
+HETATM 5032  CH3 ACE A 401      17.718  36.004   3.982  1.00 77.76           C  
+END

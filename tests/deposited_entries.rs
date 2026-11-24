@@ -1264,3 +1264,31 @@ fn a_missing_parameter_names_its_atoms() {
         "no parameter for bond atom types O-N (A/PHE/515 O - A/PHE/517 N)"
     );
 }
+
+/// E6: an ACE cap deposited after its chain (7ZBE: ACE 401, `LINK N MET A 1
+/// - C ACE A 401`) is ff14SB's ACE before Met 1; it went to the generic
+/// force field as acetaldehyde ("1 hydrogens are missing (H)"). A free
+/// acetyl bonded to nothing (2YET) is its chemical component, and `fix`
+/// gives it the component's hydrogens.
+#[test]
+fn acetyl_caps_away_from_their_chain_and_free_acetyls() {
+    let capped = builder(ccd(&["ACE"]), true)
+        .prepare_pdb_str(include_str!("fixtures/prepare/7zbe_displaced_acetyl.pdb"))
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(residue_names(&capped)[..2], ["ACE", "MET"]);
+    assert!(has_bond_between(&capped, "A/ACE401/C", "A/MET1/N"));
+    assert!(
+        !capped
+            .report()
+            .warnings
+            .iter()
+            .any(|w| matches!(w, BuildWarning::SmallMoleculeParameterized(_)))
+    );
+    assert!((capped.report().solute_charge - capped.report().solute_charge.round()).abs() < 1e-6);
+    let free = builder(ccd(&["ACE"]), true)
+        .prepare_pdb_str(include_str!("fixtures/prepare/2yet_free_acetyl.pdb"))
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(free.atom_count(), 7);
+    assert!(free.report().warnings.iter().any(|w| matches!(w,
+        BuildWarning::SmallMoleculeParameterized(m) if m.contains("ACE"))));
+}

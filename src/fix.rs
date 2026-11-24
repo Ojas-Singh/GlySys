@@ -1233,6 +1233,20 @@ impl StructureFixer {
         for index in 0..work.residues.len() {
             let residue = &work.residues[index];
             let source = match residue.kind {
+                // A cap bonded to nothing (2YET: free acetyl groups) is not
+                // an Amber cap but its chemical component (acetaldehyde for
+                // ACE), which `prepare` parameterizes with its own hydrogens.
+                ResidueKind::Protein
+                    if residue.is_cap()
+                        && residue.prev.is_none()
+                        && residue.next.is_none()
+                        && Self::external_neighbors(work, index).is_empty() =>
+                {
+                    self.component_template(work, index).or_else(|| {
+                        complete::residue_template(&self.templates, work, index)
+                            .map(|(template, _)| (HTemplate::from_amber(template), HashSet::new()))
+                    })
+                }
                 ResidueKind::Protein | ResidueKind::Nucleic => {
                     complete::residue_template(&self.templates, work, index)
                         .map(|(template, _)| (HTemplate::from_amber(template), HashSet::new()))
