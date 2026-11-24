@@ -486,6 +486,20 @@ Records in the paper notes (`ff19sb.md`).
   glysys-md checkpoint in Python and a Python checkpoint in `glysys-md
   resume`. Fingerprints are unchanged.
 - A checkpoint whose energy does not match the system says both energies.
+- The leap-frog integrator's default coupling intervals are GROMACS' (2025,
+  `nsttcouple = -1`, `nstpcouple = -1`): 100 steps, or the largest divisor of
+  100 that leaves 20 steps per Nose–Hoover period and 200 per
+  Parrinello–Rahman period (`glysys_dynamics::coupling::
+  default_temperature_interval`, `default_pressure_interval`; grompp 2025.4
+  gives the same on 27 time step and coupling time combinations). For the
+  GOTW recipe (τ_T 1 ps, τ_p 5 ps) that is 25 and 10 steps at 2 fs, as
+  before, and 10 and 5 steps at 4 fs, where GlySys used 12 and 10. With its
+  own 4 fs intervals the pressure-ensemble check of a water box (400 bar
+  apart) deviated by 6.7 sigma, with GROMACS' by 2.7 sigma (GROMACS 1.0).
+  `glysys-md` writes the intervals into the protocol it resolves from .mdp
+  files; intervals a file or protocol sets are kept. A leap-frog checkpoint
+  of an earlier build whose protocol sets no interval resumes with these
+  defaults.
 
 ### Hydrogen mass repartitioning and 4 fs steps
 

@@ -25,19 +25,56 @@
 use super::{Result, SimulationProtocol, invalid};
 use serde::{Deserialize, Serialize};
 
-/// Longest interval between thermostat updates, when the coupling time
-/// allows it: GROMACS 2026 chooses `nsttcouple` this way (25 steps for a
-/// 1 ps coupling time and a 2 fs step).
-pub const LONGEST_TEMPERATURE_INTERVAL: usize = 100;
-/// GROMACS' default `nstpcouple`.
+/// Interval between coupling updates when the coupling time sets no shorter
+/// one: GROMACS' `c_defaultNstTCouple` and `c_defaultNstPCouple`.
+pub const LONGEST_COUPLING_INTERVAL: usize = 100;
+/// Integration steps per coupling period GROMACS asks of the default
+/// interval (`c_minimumStepsPerPeriodNoseHoover`).
+pub const NOSE_HOOVER_STEPS_PER_PERIOD: f64 = 20.0;
+/// The same for the Parrinello–Rahman barostat
+/// (`c_minimumStepsPerPeriodParrinelloRahman`), which needs many more steps
+/// per period to avoid resonances.
+pub const PARRINELLO_RAHMAN_STEPS_PER_PERIOD: f64 = 200.0;
+/// Interval of the pressure calculation when there is no barostat.
 pub const DEFAULT_PRESSURE_INTERVAL: usize = 10;
 /// GROMACS' default `nstcomm`.
 pub const DEFAULT_COM_REMOVAL_INTERVAL: usize = 100;
 pub const DEFAULT_PRESSURE_TAU_PS: f64 = 5.0;
 /// Isothermal compressibility of water, bar⁻¹.
 pub const WATER_COMPRESSIBILITY_PER_BAR: f64 = 4.5e-5;
-/// A coupling must act at least this many times per coupling period.
+/// A requested coupling interval must act at least this many times per
+/// coupling period.
 const STEPS_PER_PERIOD: f64 = 20.0;
+
+/// GROMACS' default coupling interval (`nsttcouple = -1`, `nstpcouple = -1`;
+/// `ir_optimal_nsttcouple` and `ir_optimal_nstpcouple` of GROMACS 2025):
+/// 100 steps if that leaves `steps_per_period` steps per coupling time,
+/// otherwise the largest divisor of 100 that does not exceed
+/// `tau / (steps_per_period dt)` (at least 1). For Nose–Hoover with
+/// τ_T = 1 ps this is 25 steps at 2 fs and 10 at 4 fs; for
+/// Parrinello–Rahman with τ_p = 5 ps, 10 at 2 fs and 5 at 4 fs.
+pub fn gromacs_default_interval(tau_ps: f64, dt_ps: f64, steps_per_period: f64) -> usize {
+    let wanted = LONGEST_COUPLING_INTERVAL;
+    if wanted as f64 * dt_ps <= tau_ps / steps_per_period {
+        return wanted;
+    }
+    let mut steps = ((tau_ps / (dt_ps * steps_per_period) + 0.001) as usize).max(1);
+    while !wanted.is_multiple_of(steps) {
+        steps -= 1;
+    }
+    steps
+}
+
+/// Default Nose–Hoover interval of a leap-frog protocol: GROMACS' rule for
+/// the shortest coupling time of its groups.
+pub fn default_temperature_interval(shortest_tau_ps: f64, dt_ps: f64) -> usize {
+    gromacs_default_interval(shortest_tau_ps, dt_ps, NOSE_HOOVER_STEPS_PER_PERIOD)
+}
+
+/// Default Parrinello–Rahman interval of a leap-frog protocol: GROMACS' rule.
+pub fn default_pressure_interval(pressure_tau_ps: f64, dt_ps: f64) -> usize {
+    gromacs_default_interval(pressure_tau_ps, dt_ps, PARRINELLO_RAHMAN_STEPS_PER_PERIOD)
+}
 
 /// Thermostat and barostat variables carried from step to step.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -286,7 +323,7 @@ impl CouplingPlan {
             .fold(f64::INFINITY, f64::min);
         let temperature_interval = interval(
             protocol.temperature_coupling_interval,
-            LONGEST_TEMPERATURE_INTERVAL,
+            default_temperature_interval(shortest_tau, dt_ps),
             shortest_tau,
             dt_ps,
             "temperature",
@@ -296,7 +333,7 @@ impl CouplingPlan {
         let pressure_interval = if has_pressure_coupling {
             interval(
                 protocol.pressure_coupling_interval,
-                DEFAULT_PRESSURE_INTERVAL,
+                default_pressure_interval(pressure_tau_ps, dt_ps),
                 pressure_tau_ps,
                 dt_ps,
                 "pressure",
@@ -393,8 +430,9 @@ impl CouplingPlan {
     }
 }
 
-/// Coupling interval: the requested one if it resolves the coupling period,
-/// otherwise the default shortened to do so.
+/// Coupling interval: the requested one if it acts at least 20 times per
+/// coupling period, otherwise an error; without a request, `default`
+/// (GROMACS' rule, which already resolves the period).
 fn interval(
     requested: Option<usize>,
     default: usize,
@@ -408,7 +446,7 @@ fn interval(
             "{what} coupling every {steps} steps is too coarse for tau = {tau_ps} ps; use at most {longest}"
         ))),
         Some(steps) => Ok(steps),
-        None => Ok(default.min(longest)),
+        None => Ok(default),
     }
 }
 
@@ -513,6 +551,85 @@ mod tests {
         assert!(CouplingPlan::acts_on(1, 10) && CouplingPlan::acts_on(11, 10));
         assert!(!CouplingPlan::acts_on(0, 10) && !CouplingPlan::acts_on(10, 10));
         assert!(CouplingPlan::acts_on(0, 1));
+    }
+
+    /// GROMACS 2025's `nsttcouple = -1` / `nstpcouple = -1` intervals (its
+    /// `ir_optimal_nst*couple`, as grompp 2025.4 writes them). GlySys used 20
+    /// steps per period at most 100 steps for the thermostat (12 at 4 fs)
+    /// and 10 steps for Parrinello-Rahman at any time step.
+    #[test]
+    fn default_intervals_follow_gromacs() {
+        // dt (ps), tau-t, tau-p (ps), nsttcouple, nstpcouple: grompp 2025.4
+        // with both left at -1 (results/fixes-3/intervals/table.txt)
+        let grompp: [(f64, f64, f64, usize, usize); 27] = [
+            (0.001, 1.0, 5.0, 50, 25),
+            (0.001, 1.0, 2.0, 50, 10),
+            (0.001, 1.0, 1.0, 50, 5),
+            (0.001, 0.5, 5.0, 25, 25),
+            (0.001, 0.5, 2.0, 25, 10),
+            (0.001, 0.5, 1.0, 25, 5),
+            (0.001, 0.1, 5.0, 5, 25),
+            (0.001, 0.1, 2.0, 5, 10),
+            (0.001, 0.1, 1.0, 5, 5),
+            (0.002, 1.0, 5.0, 25, 10),
+            (0.002, 1.0, 2.0, 25, 5),
+            (0.002, 1.0, 1.0, 25, 2),
+            (0.002, 0.5, 5.0, 10, 10),
+            (0.002, 0.5, 2.0, 10, 5),
+            (0.002, 0.5, 1.0, 10, 2),
+            (0.002, 0.1, 5.0, 2, 10),
+            (0.002, 0.1, 2.0, 2, 5),
+            (0.002, 0.1, 1.0, 2, 2),
+            (0.004, 1.0, 5.0, 10, 5),
+            (0.004, 1.0, 2.0, 10, 2),
+            (0.004, 1.0, 1.0, 10, 1),
+            (0.004, 0.5, 5.0, 5, 5),
+            (0.004, 0.5, 2.0, 5, 2),
+            (0.004, 0.5, 1.0, 5, 1),
+            (0.004, 0.1, 5.0, 1, 5),
+            (0.004, 0.1, 2.0, 1, 2),
+            (0.004, 0.1, 1.0, 1, 1),
+        ];
+        for (dt, tau_t, tau_p, nsttcouple, nstpcouple) in grompp {
+            assert_eq!(
+                default_temperature_interval(tau_t, dt),
+                nsttcouple,
+                "tau-t {tau_t} ps, dt {dt} ps"
+            );
+            assert_eq!(
+                default_pressure_interval(tau_p, dt),
+                nstpcouple,
+                "tau-p {tau_p} ps, dt {dt} ps"
+            );
+        }
+        assert_eq!(default_temperature_interval(10.0, 0.002), 100);
+        assert_eq!(default_pressure_interval(0.1, 0.004), 1);
+
+        // the GOTW recipe (tau-t 1 ps, tau-p 5 ps) at 4 fs: every 10 and 5
+        // steps, as GROMACS chooses; a protocol's own intervals are kept
+        let (is_water, constraints) = atoms();
+        let mut four = protocol();
+        four.timestep_fs = 4.0;
+        four.pressure_coupling = PressureCoupling::ParrinelloRahman;
+        four.production_ensemble = Ensemble::Npt;
+        four.pressure_tau_ps = Some(5.0);
+        let plan = CouplingPlan::new(&four, &is_water, &constraints).unwrap();
+        assert!(plan.has_pressure_coupling);
+        assert_eq!((plan.temperature_interval, plan.pressure_interval), (10, 5));
+        four.timestep_fs = 2.0;
+        let plan = CouplingPlan::new(&four, &is_water, &constraints).unwrap();
+        assert_eq!(
+            (plan.temperature_interval, plan.pressure_interval),
+            (25, 10)
+        );
+        four.timestep_fs = 4.0;
+        four.temperature_coupling_interval = Some(12);
+        four.pressure_coupling_interval = Some(10);
+        let plan = CouplingPlan::new(&four, &is_water, &constraints).unwrap();
+        assert_eq!(
+            (plan.temperature_interval, plan.pressure_interval),
+            (12, 10)
+        );
     }
 
     #[test]

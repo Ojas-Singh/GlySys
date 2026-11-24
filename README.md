@@ -378,8 +378,10 @@ and whose hydrogens outside rigid water all carry at least 3.024 Da, and
 refuses it otherwise; implicit solvent stays at 2 fs. Nothing else is tied to
 2 fs: the pair lists are rebuilt when an atom has moved half the skin, the
 Nose–Hoover and Parrinello–Rahman intervals follow from the coupling times
-and the step (12 steps for τ = 1 ps at 4 fs), and the Monte Carlo barostat
-tries a volume every `barostatInterval` steps, as OpenMM's does.
+and the step as GROMACS chooses them when `nsttcouple` and `nstpcouple` are
+not set (25 and 10 steps at 2 fs, 10 and 5 at 4 fs, for τ_T = 1 ps and
+τ_p = 5 ps), and the Monte Carlo barostat tries a volume every
+`barostatInterval` steps, as OpenMM's does.
 
 Measured in November 2026 on a shared DGX Spark (GB10 GPU, 20 Arm cores, other
 users' jobs running), with the G16774YZ N-glycan of the GOTW example (18

@@ -279,11 +279,17 @@ pub struct SimulationProtocol {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub com_groups: Vec<String>,
     /// Steps between Nose–Hoover updates (GROMACS `nsttcouple`). Absent
-    /// means twenty updates per coupling time, at most 100 steps apart.
+    /// means GROMACS' default (`nsttcouple = -1`): 100 steps, or the largest
+    /// divisor of 100 that leaves 20 steps per coupling time (25 steps for
+    /// τ_T = 1 ps at 2 fs, 10 at 4 fs); see
+    /// [`coupling::default_temperature_interval`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temperature_coupling_interval: Option<usize>,
     /// Steps between Parrinello–Rahman updates (GROMACS `nstpcouple`).
-    /// Absent means 10.
+    /// Absent means GROMACS' default (`nstpcouple = -1`): 100 steps, or the
+    /// largest divisor of 100 that leaves 200 steps per coupling time (10
+    /// steps for τ_p = 5 ps at 2 fs, 5 at 4 fs); see
+    /// [`coupling::default_pressure_interval`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pressure_coupling_interval: Option<usize>,
     /// Steps between removals of center-of-mass motion (GROMACS `nstcomm`).
