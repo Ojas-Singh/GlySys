@@ -23,6 +23,9 @@ package.
   `ParameterizedSystem::subsystem` and `without_charges`, a fused energy and
   gradient pass and cached pair and torsion tables. A subsystem keeps its CMAP
   terms and virtual sites, and the fused pass includes them.
+  Pair tables are kept up to 2,900 atoms only; past that the pairs are walked
+  one after another (their table ran a WebAssembly module out of memory at
+  about 12,000 atoms).
 - `BuildOptions::lone_residues` takes an amino acid bonded to no other residue
   (refused otherwise), as a region cut out of a protein can leave one: the
   N-terminal template with an open carbonyl carbon, named in a `lone_residue`

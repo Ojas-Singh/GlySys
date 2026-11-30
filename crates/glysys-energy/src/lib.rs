@@ -357,6 +357,16 @@ fn fused_torsion_angle() -> bool {
     *ON.get_or_init(|| std::env::var_os("GLYSYS_FUSED_TORSION_ANGLE").is_some())
 }
 
+/// Largest system whose cutoff-free pairs and their constants are kept between
+/// calls (64 bytes a pair, 256 MB here). A docking search evaluates one glycan
+/// millions of times; a 12,000-atom glycoprotein is evaluated once, and its
+/// list ran a WebAssembly module out of its 4 GiB.
+const CACHED_PAIR_ATOMS: usize = 2_900;
+
+fn caches_pairs(atoms: usize) -> bool {
+    atoms <= CACHED_PAIR_ATOMS
+}
+
 /// The non-bonded constants of one atom pair: fixed by the two atoms' parameters, so they are
 /// computed once per pair rather than on every energy call.
 #[derive(Clone, Copy)]
@@ -566,8 +576,14 @@ impl<'a> EnergyEvaluator<'a> {
             return;
         }
         let n = coordinates.len();
-        for &(first, second, scee, scnb) in self.pair_list(n) {
-            visit(first as usize, second as usize, (scee, scnb));
+        if caches_pairs(n) {
+            for &(first, second, scee, scnb) in self.pair_list(n) {
+                visit(first as usize, second as usize, (scee, scnb));
+            }
+        } else {
+            self.walk_pairs(n, |first, second, scale| {
+                visit(first as usize, second as usize, scale)
+            });
         }
     }
 
@@ -594,8 +610,8 @@ impl<'a> EnergyEvaluator<'a> {
         coordinates: &[Vec3],
         mut visit: impl FnMut(usize, usize, PairConstants),
     ) {
-        if !self.active_terms_only && self.options.cutoff.is_none() {
-            let n = coordinates.len();
+        let n = coordinates.len();
+        if !self.active_terms_only && self.options.cutoff.is_none() && caches_pairs(n) {
             let pairs = self.pair_list(n);
             let constants = self.pair_constants.get_or_init(|| {
                 pairs
@@ -648,45 +664,47 @@ impl<'a> EnergyEvaluator<'a> {
     /// change between calls, and a docking search makes millions of them.
     fn pair_list(&self, n: usize) -> &[(u32, u32, f64, f64)] {
         self.pairs.get_or_init(|| {
-            let exclusions = self.system.exclusions();
             let mut out = Vec::new();
-            let mut rows = vec![Vec::new(); n];
-            for (&(first, second), &scale) in &self.one_four {
-                rows[first].push((second, scale));
-            }
-            const EXCLUDED: u8 = 1;
-            const SCALED: u8 = 2;
-            let mut marks = vec![0u8; n];
-            let mut scales = vec![(1.0, 1.0); n];
-            for first in 0..n {
-                for &second in exclusions[first].range(first + 1..) {
-                    marks[second] = EXCLUDED;
-                }
-                for &(second, scale) in &rows[first] {
-                    marks[second] = SCALED;
-                    scales[second] = scale;
-                }
-                for second in first + 1..n {
-                    match marks[second] {
-                        0 => out.push((first as u32, second as u32, 1.0, 1.0)),
-                        SCALED => out.push((
-                            first as u32,
-                            second as u32,
-                            scales[second].0,
-                            scales[second].1,
-                        )),
-                        _ => {}
-                    }
-                }
-                for &second in exclusions[first].range(first + 1..) {
-                    marks[second] = 0;
-                }
-                for &(second, _) in &rows[first] {
-                    marks[second] = 0;
-                }
-            }
+            self.walk_pairs(n, |first, second, (scee, scnb)| {
+                out.push((first, second, scee, scnb));
+            });
             out
         })
+    }
+
+    /// Those pairs one after another, with nothing stored.
+    fn walk_pairs(&self, n: usize, mut visit: impl FnMut(u32, u32, (f64, f64))) {
+        let exclusions = self.system.exclusions();
+        let mut rows = vec![Vec::new(); n];
+        for (&(first, second), &scale) in &self.one_four {
+            rows[first].push((second, scale));
+        }
+        const EXCLUDED: u8 = 1;
+        const SCALED: u8 = 2;
+        let mut marks = vec![0u8; n];
+        let mut scales = vec![(1.0, 1.0); n];
+        for first in 0..n {
+            for &second in exclusions[first].range(first + 1..) {
+                marks[second] = EXCLUDED;
+            }
+            for &(second, scale) in &rows[first] {
+                marks[second] = SCALED;
+                scales[second] = scale;
+            }
+            for second in first + 1..n {
+                match marks[second] {
+                    0 => visit(first as u32, second as u32, (1.0, 1.0)),
+                    SCALED => visit(first as u32, second as u32, scales[second]),
+                    _ => {}
+                }
+            }
+            for &second in exclusions[first].range(first + 1..) {
+                marks[second] = 0;
+            }
+            for &(second, _) in &rows[first] {
+                marks[second] = 0;
+            }
+        }
     }
 
     /// Calculate only cross nonbonded interactions between two disjoint atom
@@ -2295,6 +2313,26 @@ mod tests {
     /// The cached selected-atoms pair list must reproduce, exactly and in order, the sequence the
     /// uncached path visited: the non-bonded energies are summed in that order, so a different
     /// sequence would move the last bits of the result.
+    #[test]
+    fn large_systems_stream_their_pairs_as_the_list_has_them() {
+        let system = SystemBuilder::new(BuildOptions {
+            add_water: false,
+            add_ions: false,
+            ..BuildOptions::default()
+        })
+        .unwrap()
+        .prepare_pdb_str(include_str!("../../../tests/fixtures/crambin.pdb"))
+        .unwrap();
+        let evaluator = EnergyEvaluator::new(&system, EnergyOptions::default()).unwrap();
+        let mut walked = Vec::new();
+        evaluator.walk_pairs(system.atom_count(), |a, b, (scee, scnb)| {
+            walked.push((a, b, scee, scnb))
+        });
+        assert_eq!(walked, evaluator.pair_list(system.atom_count()));
+        // nothing is kept for a system past the limit
+        assert!(caches_pairs(CACHED_PAIR_ATOMS) && !caches_pairs(CACHED_PAIR_ATOMS + 1));
+    }
+
     #[test]
     fn cached_active_pairs_match_the_uncached_sequence() {
         let system = system();
