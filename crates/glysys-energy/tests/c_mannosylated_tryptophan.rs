@@ -43,7 +43,7 @@ fn moved(coordinates: &[Vec3], atom: usize, axis: usize, step: f64) -> Vec<Vec3>
 #[test]
 fn the_energy_is_what_openmm_gives_the_prmtop() {
     // OpenMM 8.6.1, Reference platform, no cutoff, on GlySys' own prmtop and inpcrd of this
-    // system (results/c-mannose/parity/awt_ff14/comparison.json, kcal/mol): bonds, angles,
+    // system (results/c-mannose/parity/awt_ff14_merged/comparison.json, kcal/mol): bonds, angles,
     // proper and improper torsions, Lennard-Jones (nonbonded + 1-4) and electrostatics
     // (nonbonded + 1-4).
     let system = cutout();
@@ -57,23 +57,19 @@ fn the_energy_is_what_openmm_gives_the_prmtop() {
     .unwrap();
     let c = evaluator.components(&system.coordinates()).unwrap();
     for (name, actual, expected) in [
-        ("bonds", c.bonds, 9.031713904624493),
-        ("angles", c.angles, 18.546205012308956),
+        ("bonds", c.bonds, 8.73790268795039),
+        ("angles", c.angles, 19.085518530012997),
         ("proper torsions", c.proper_torsions, 36.839853858940096),
-        (
-            "improper torsions",
-            c.improper_torsions,
-            0.44366814976775304,
-        ),
+        ("improper torsions", c.improper_torsions, 0.3562719470971684),
         (
             "van der Waals",
             c.van_der_waals,
-            52.35283184817134 - 11.964403917620173,
+            52.25270610682074 - 12.049477279920035,
         ),
         (
             "electrostatics",
             c.electrostatics,
-            405.3547638644859 - 313.3714465107119,
+            405.7520825610413 - 313.6645621217743,
         ),
     ] {
         assert!(
