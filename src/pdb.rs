@@ -1294,6 +1294,16 @@ pub(crate) fn is_c_mannosyl_trp<'a>(name: &str, atoms: impl IntoIterator<Item = 
     seen.iter().all(|found| *found)
 }
 
+/// A residue of a protein chain by name: the wwPDB, Amber and GLYCAM amino
+/// acids, and the C-mannosylated tryptophan with a tryptophan's atoms.
+pub(crate) fn is_protein_residue(residue: &PdbResidue) -> bool {
+    PROTEIN_RESIDUES.contains(&residue.reference.name.as_str())
+        || is_c_mannosyl_trp(
+            &residue.reference.name,
+            residue.atoms.iter().map(|atom| atom.name.as_str()),
+        )
+}
+
 pub(crate) fn is_water(name: &str) -> bool {
     matches!(name, "HOH" | "WAT" | "TIP" | "TP3")
 }

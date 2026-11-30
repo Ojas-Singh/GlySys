@@ -149,10 +149,8 @@ impl Structure {
                         && residue.reference.number == link.second.number
                         && residue.reference.insertion_code == link.second.insertion_code
                 })?;
-                let first_is_protein =
-                    crate::pdb::PROTEIN_RESIDUES.contains(&first.reference.name.as_str());
-                let second_is_protein =
-                    crate::pdb::PROTEIN_RESIDUES.contains(&second.reference.name.as_str());
+                let first_is_protein = crate::pdb::is_protein_residue(first);
+                let second_is_protein = crate::pdb::is_protein_residue(second);
                 match (first_is_protein, second_is_protein) {
                     (true, false) => Some(GlycosylationSite {
                         protein_residue: residue_id(&first.reference),
@@ -798,9 +796,7 @@ fn linked_glycan_residues(parsed: &ParsedPdb, root: &ResidueId) -> BTreeSet<Resi
                     && residue.reference.number == link.first.number
                     && residue.reference.insertion_code == link.first.insertion_code
             })
-            .is_some_and(|residue| {
-                !crate::pdb::PROTEIN_RESIDUES.contains(&residue.reference.name.as_str())
-            });
+            .is_some_and(|residue| !crate::pdb::is_protein_residue(residue));
         let second_glycan = parsed
             .residues
             .iter()
@@ -809,9 +805,7 @@ fn linked_glycan_residues(parsed: &ParsedPdb, root: &ResidueId) -> BTreeSet<Resi
                     && residue.reference.number == link.second.number
                     && residue.reference.insertion_code == link.second.insertion_code
             })
-            .is_some_and(|residue| {
-                !crate::pdb::PROTEIN_RESIDUES.contains(&residue.reference.name.as_str())
-            });
+            .is_some_and(|residue| !crate::pdb::is_protein_residue(residue));
         if first_glycan && second_glycan {
             adjacency
                 .entry(first.clone())
@@ -832,8 +826,7 @@ fn linked_glycan_residues(parsed: &ParsedPdb, root: &ResidueId) -> BTreeSet<Resi
                 number: residue.reference.number,
                 insertion_code: residue.reference.insertion_code,
             };
-            let is_glycan =
-                !crate::pdb::PROTEIN_RESIDUES.contains(&residue.reference.name.as_str());
+            let is_glycan = !crate::pdb::is_protein_residue(residue);
             residue
                 .atoms
                 .iter()
@@ -881,8 +874,7 @@ fn bonded_chain_residues(parsed: &ParsedPdb, root: &ResidueId) -> BTreeSet<Resid
         .residues
         .iter()
         .filter(|residue| {
-            residue.reference.chain == root.chain
-                && !crate::pdb::PROTEIN_RESIDUES.contains(&residue.reference.name.as_str())
+            residue.reference.chain == root.chain && !crate::pdb::is_protein_residue(residue)
         })
         .collect();
     let bonded = |a: &PdbResidue, b: &PdbResidue| {
@@ -931,7 +923,7 @@ fn conect_glycosylation_sites(parsed: &ParsedPdb) -> Vec<GlycosylationSite> {
         .iter()
         .flat_map(|residue| {
             let residue_id = residue_id(&residue.reference);
-            let protein = crate::pdb::PROTEIN_RESIDUES.contains(&residue.reference.name.as_str());
+            let protein = crate::pdb::is_protein_residue(residue);
             let residue_name = residue.reference.name.clone();
             residue.atoms.iter().map(move |atom| {
                 (
@@ -1083,7 +1075,7 @@ pub fn write_mmcif_string(structure: &Structure) -> String {
     let mut atoms = Vec::new();
     let mut polymer_next = BTreeMap::<&str, usize>::new();
     for residue in residues {
-        let polymer = crate::pdb::PROTEIN_RESIDUES.contains(&residue.reference.name.as_str())
+        let polymer = crate::pdb::is_protein_residue(residue)
             || crate::pdb::NUCLEIC_RESIDUES.contains(&residue.reference.name.as_str());
         let polymer_index = polymer.then(|| {
             let next = polymer_next
@@ -1095,7 +1087,7 @@ pub fn write_mmcif_string(structure: &Structure) -> String {
         for atom in &residue.atoms {
             index_of_serial.insert(atom.serial, atoms.len());
             atoms.push(CifAtom {
-                hetero: !crate::pdb::PROTEIN_RESIDUES.contains(&residue.reference.name.as_str()),
+                hetero: !crate::pdb::is_protein_residue(residue),
                 name: &atom.name,
                 altloc: None,
                 residue_name: &residue.reference.name,
@@ -1190,7 +1182,7 @@ pub fn write_pdb_string(structure: &Structure) -> String {
         output.push_str(&format_link(structure, link));
     }
     for (index, residue) in structure.parsed.residues.iter().enumerate() {
-        let record = if crate::pdb::PROTEIN_RESIDUES.contains(&residue.reference.name.as_str()) {
+        let record = if crate::pdb::is_protein_residue(residue) {
             "ATOM  "
         } else {
             "HETATM"

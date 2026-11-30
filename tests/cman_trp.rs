@@ -407,3 +407,18 @@ fn the_files_for_amber_and_gromacs_name_the_pair() {
             .any(|l| l.starts_with("HETATM") && l.contains(" ChA "))
     );
 }
+
+#[test]
+fn the_structure_lists_the_site_under_either_naming() {
+    // ReGlyco and other callers name the pair TRP and MAN, or TRC and ChA as `fix --naming
+    // amber` writes them
+    for pdb in [CUTOUT.to_string(), fixed(CUTOUT, Naming::Amber)] {
+        let structure = glysys::read_pdb_str(&pdb, &BuildOptions::default()).unwrap();
+        let sites = &structure.metadata().glycosylation_sites;
+        assert_eq!(sites.len(), 1, "{sites:?}");
+        assert_eq!(sites[0].protein_atom, "CD1");
+        assert_eq!(sites[0].glycan_atom, "C1");
+        assert_eq!(sites[0].protein_residue.number, 8);
+        assert_eq!(sites[0].glycan_residue.number, 1008);
+    }
+}
