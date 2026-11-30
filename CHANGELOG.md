@@ -28,6 +28,8 @@ package.
   N-terminal template with an open carbonyl carbon, named in a `lone_residue`
   warning.
 - crabWURCS 0.4.0.
+- A missing C-terminal OXT is built opposite the carbonyl O. `prepare` without
+  `--fix` superposed the template's carboxylate, which put it 0.1-0.95 A from O.
 
 ### PDBx/mmCIF and structures beyond the PDB format's limits
 

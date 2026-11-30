@@ -1331,3 +1331,32 @@ fn acetyl_caps_away_from_their_chain_and_free_acetyls() {
     assert!(free.report().warnings.iter().any(|w| matches!(w,
         BuildWarning::SmallMoleculeParameterized(m) if m.contains("ACE"))));
 }
+
+/// A chain end deposited without OXT gets one opposite its O, not on it: the
+/// template's carboxylate is turned about CA-C, and superposing it put OXT
+/// 0.1-0.95 A from O (A/ALA/129 of 7P5B's cut-out at 0.10 A).
+#[test]
+fn a_rebuilt_terminal_oxygen_lies_opposite_the_carbonyl_oxygen() {
+    let pdb: String = include_str!("fixtures/crambin.pdb")
+        .lines()
+        .filter(|line| !(line.starts_with("ATOM") && line[12..16].trim() == "OXT"))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    let prepared = builder(ComponentLibrary::new(), false)
+        .prepare_pdb_str(&pdb)
+        .unwrap();
+    // OXT is the last atom of the chain's last residue, and only there
+    let atoms = prepared.atoms();
+    let last = atoms.iter().rposition(|a| a.name() == "OXT").unwrap();
+    let find = |name: &str| {
+        let index = atoms[..=last].iter().rposition(|a| a.name() == name);
+        atoms[index.unwrap()].position()
+    };
+    let distance = |a: glysys::Vec3, b: glysys::Vec3| {
+        ((a.x - b.x).powi(2) + (a.y - b.y).powi(2) + (a.z - b.z).powi(2)).sqrt()
+    };
+    let (alpha, carbon, oxygen, oxt) = (find("CA"), find("C"), find("O"), find("OXT"));
+    assert!((distance(carbon, oxt) - 1.25).abs() < 1e-9);
+    assert!((2.0..2.4).contains(&distance(oxygen, oxt)));
+    assert!((2.2..2.6).contains(&distance(alpha, oxt)));
+}

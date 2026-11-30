@@ -1045,6 +1045,11 @@ impl SystemBuilder {
                     template_atom_index,
                 ) {
                     position
+                } else if let Some(position) = (template_atom.name == "OXT")
+                    .then(|| terminal_oxygen_position(&actual))
+                    .flatten()
+                {
+                    position
                 } else {
                     hydrogen_transform(template, residue, template_atom_index)
                         .or(protein_heavy_transform)
@@ -1805,6 +1810,30 @@ fn without_coordination_records(parsed: &ParsedPdb) -> ParsedPdb {
             && !atoms.contains(&(link.second.clone(), link.second_atom.clone()))
     });
     parsed
+}
+
+/// Where the OXT of a carboxylate goes: in the plane of CA, C and O, on the
+/// other side of O, 1.25 A from C. The template's own frame is no guide: its
+/// carboxylate is turned about CA-C, which put OXT 0.1-0.95 A from O.
+fn terminal_oxygen_position(actual: &HashMap<&str, &pdb::PdbAtom>) -> Option<Vec3> {
+    let position = |name: &str| actual.get(name).map(|atom| atom.position);
+    let (alpha, carbon, oxygen) = (position("CA")?, position("C")?, position("O")?);
+    let unit = |to: Vec3| {
+        let length = to.distance2(carbon).sqrt();
+        (length > 0.5).then(|| Vec3 {
+            x: (to.x - carbon.x) / length,
+            y: (to.y - carbon.y) / length,
+            z: (to.z - carbon.z) / length,
+        })
+    };
+    let (a, o) = (unit(alpha)?, unit(oxygen)?);
+    let (x, y, z) = (-a.x - o.x, -a.y - o.y, -a.z - o.z);
+    let length = (x * x + y * y + z * z).sqrt();
+    (length > 0.2).then(|| Vec3 {
+        x: carbon.x + 1.25 * x / length,
+        y: carbon.y + 1.25 * y / length,
+        z: carbon.z + 1.25 * z / length,
+    })
 }
 
 /// (5'-terminal, 3'-terminal) for nucleotides, from O3'-P connectivity.
