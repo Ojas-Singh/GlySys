@@ -22,6 +22,11 @@ pub(crate) const GLYCAM_GAG_LIB: &str = include_str!("../data/amber/lib/GLYCAM_0
 pub(crate) const GLYCAM_GMML2_LIB: &str =
     include_str!("../data/amber/lib/GLYCAM_06k_gmml2_additions.lib");
 
+// C-mannosylated tryptophan (TRC) and its alpha-D-mannopyranosyl residue (ChA),
+// supplied by the repository owner; see data/amber/PROVENANCE.md.
+pub(crate) const CMAN_TRP_LIB: &str = include_str!("../data/amber/lib/cman_trp.lib");
+pub(crate) const CMAN_TRP_FRCMOD: &str = include_str!("../data/amber/parm/frcmod.cman_trp");
+
 pub(crate) const PARM10: &str = include_str!("../data/amber/parm/parm10.dat");
 pub(crate) const FF14SB: &str = include_str!("../data/amber/parm/frcmod.ff14SB");
 pub(crate) const GLYCAM: &str = include_str!("../data/amber/parm/GLYCAM_06j.dat");

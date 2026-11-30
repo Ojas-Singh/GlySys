@@ -96,6 +96,13 @@ impl ParameterSet {
     }
 
     pub(crate) fn load_stack(stack: Stack) -> Result<Self> {
+        Self::load_stack_with(stack, true)
+    }
+
+    /// [`Self::load_stack`], with or without the terms of the C-mannosyl-Trp
+    /// link (`linkage`: the lines of `frcmod.cman_trp` that hold CW-Cg), which
+    /// no other system uses.
+    fn load_stack_with(stack: Stack, linkage: bool) -> Result<Self> {
         let mut parameters = Self::default();
         match stack.protein {
             ProteinForceField::Ff14sb => {
@@ -105,6 +112,10 @@ impl ParameterSet {
                 parameters.parse_frcmod(amber_data::DNA_OL15_FRCMOD)?;
                 parameters.parse_frcmod(amber_data::FF14SB)?;
                 parameters.parse_legacy(amber_data::GLYCAM)?;
+                if linkage {
+                    parameters
+                        .parse_frcmod(&linkage_lines(amber_data::CMAN_TRP_FRCMOD, CMAN_LINK))?;
+                }
             }
             ProteinForceField::Ff19sb => {
                 parameters.parse_legacy(amber_data::PARM19)?;
@@ -116,6 +127,10 @@ impl ParameterSet {
                 }
                 if stack.glycam {
                     parameters.parse_legacy(amber_data::GLYCAM)?;
+                    if linkage {
+                        parameters
+                            .parse_frcmod(&linkage_lines(amber_data::CMAN_TRP_FRCMOD, CMAN_LINK))?;
+                    }
                 }
             }
         }
@@ -682,6 +697,90 @@ impl ParameterSet {
     }
 }
 
+/// The atom types of the bond between Trp CD1 (`CW`) and the anomeric carbon
+/// of a C-glycosyl residue (`Cg`).
+pub(crate) const CMAN_LINK: [&str; 2] = ["CW", "Cg"];
+
+/// The lines of an frcmod whose term holds `pair` as two bonded atoms: the
+/// bond itself, an angle or a proper torsion with the pair in adjacent
+/// positions, an improper whose centre (third position) is one of the pair
+/// and holds the other. The frcmod for C-mannosylated tryptophan
+/// restates ff14SB and GLYCAM06j-1 terms taken from a prmtop; loading only
+/// the lines of the new bond leaves every system without it as it was (the
+/// restated lines are checked against the embedded parameters by a test).
+/// The title line, torsion continuation lines of a kept line, and nothing
+/// else (no mass, no Lennard-Jones line) are kept.
+pub(crate) fn linkage_lines(contents: &str, pair: [&str; 2]) -> String {
+    let adjacent = |types: &[String]| {
+        types.windows(2).any(|window| {
+            (window[0] == pair[0] && window[1] == pair[1])
+                || (window[0] == pair[1] && window[1] == pair[0])
+        })
+    };
+    let mut kept = String::new();
+    let mut section = Section::None;
+    let mut previous = false;
+    for (number, line) in contents.lines().enumerate() {
+        if number == 0 {
+            kept.push_str(line);
+            kept.push('\n');
+            continue;
+        }
+        let trimmed = line.trim();
+        let keyword = if trimmed.len() >= 4 && trimmed.chars().all(|c| c.is_ascii_alphabetic()) {
+            &trimmed[..4]
+        } else {
+            trimmed
+        };
+        let next = match keyword {
+            "MASS" => Some(Section::Mass),
+            "BOND" => Some(Section::Bond),
+            "ANGL" => Some(Section::Angle),
+            "DIHE" => Some(Section::Dihedral),
+            "IMPR" => Some(Section::Improper),
+            "NONB" => Some(Section::Nonbond),
+            "CMAP" => Some(Section::Cmap),
+            _ => None,
+        };
+        if let Some(next) = next {
+            section = next;
+            previous = false;
+            if matches!(
+                next,
+                Section::Bond | Section::Angle | Section::Dihedral | Section::Improper
+            ) {
+                kept.push_str(line);
+                kept.push('\n');
+            }
+            continue;
+        }
+        let code = line.split('!').next().unwrap_or("");
+        let take = match section {
+            Section::Bond => parse_typed_values(code, 2).is_some_and(|(types, _)| adjacent(&types)),
+            Section::Angle => {
+                parse_typed_values(code, 3).is_some_and(|(types, _)| adjacent(&types))
+            }
+            Section::Dihedral => match parse_typed_values(code, 4) {
+                Some((types, _)) => adjacent(&types),
+                None => previous && !code.trim().is_empty(),
+            },
+            Section::Improper => parse_typed_values(code, 4).is_some_and(|(types, _)| {
+                // atoms 1, 2 and 4 are bonded to the centre, atom 3
+                let outer = [&types[0], &types[1], &types[3]];
+                (types[2] == pair[0] && outer.iter().any(|atom| **atom == pair[1]))
+                    || (types[2] == pair[1] && outer.iter().any(|atom| **atom == pair[0]))
+            }),
+            _ => false,
+        };
+        previous = take;
+        if take {
+            kept.push_str(line);
+            kept.push('\n');
+        }
+    }
+    kept
+}
+
 fn split_blocks(contents: &str) -> Vec<Vec<&str>> {
     let mut blocks = Vec::new();
     let mut current = Vec::new();
@@ -974,6 +1073,189 @@ mod tests {
             }
         }
         assert!(checked > 1000);
+    }
+
+    /// The frcmod for C-mannosylated tryptophan restates ff14SB and
+    /// GLYCAM06j-1 terms (it comes from a prmtop). Only the lines with the
+    /// CW-Cg bond are loaded; every other line must say what the embedded
+    /// files already say, or loading it would change other systems. One
+    /// torsion and six impropers differ from the embedded files, and are the
+    /// reason the rest is not loaded.
+    #[test]
+    fn cman_frcmod_other_lines_restate_the_base_parameters() {
+        for protein in [ProteinForceField::Ff14sb, ProteinForceField::Ff19sb] {
+            let stack = Stack {
+                protein,
+                water: WaterModel::Tip3p,
+                nucleic: protein == ProteinForceField::Ff14sb,
+                glycam: true,
+            };
+            let base = ParameterSet::load_stack_with(stack, false).unwrap();
+            let mut all = ParameterSet::default();
+            all.parse_frcmod(amber_data::CMAN_TRP_FRCMOD).unwrap();
+            let mut linkage = ParameterSet::default();
+            linkage
+                .parse_frcmod(&linkage_lines(amber_data::CMAN_TRP_FRCMOD, CMAN_LINK))
+                .unwrap();
+            // what the linkage lines are: one bond, five angles, fourteen
+            // torsions and one improper
+            assert_eq!(linkage.bonds.len(), 1);
+            assert_eq!(linkage.angles.len(), 5);
+            let mut patterns = linkage
+                .dihedrals
+                .iter()
+                .map(|(pattern, _)| pattern.clone())
+                .collect::<Vec<_>>();
+            patterns.dedup();
+            assert_eq!(patterns.len(), 14);
+            assert_eq!(linkage.impropers.len(), 1);
+            assert!(linkage.masses.is_empty() && linkage.nonbonded.is_empty());
+            // none of them is known to the base
+            for key in linkage.bonds.keys() {
+                assert!(base.bonds.get(key).is_none(), "{key:?}");
+            }
+            for key in linkage.angles.keys() {
+                assert!(base.angles.get(key).is_none(), "{key:?}");
+            }
+            // every other line is the base's
+            let (mut bonds, mut angles, mut torsions, mut impropers) = (0, 0, 0, 0);
+            for (key, value) in &all.bonds {
+                if linkage.bonds.contains_key(key) {
+                    continue;
+                }
+                let known = base.bonds[key];
+                assert_eq!(
+                    (known.force, known.length),
+                    (value.force, value.length),
+                    "{key:?}"
+                );
+                bonds += 1;
+            }
+            for (key, value) in &all.angles {
+                if linkage.angles.contains_key(key) {
+                    continue;
+                }
+                let known = base.angle(&key[0], &key[1], &key[2]).unwrap();
+                assert_eq!(
+                    (known.force, known.degrees),
+                    (value.force, value.degrees),
+                    "{key:?}"
+                );
+                angles += 1;
+            }
+            let terms = |parameters: &[TorsionParameter]| {
+                let mut terms = parameters
+                    .iter()
+                    .map(|t| {
+                        (
+                            t.periodicity,
+                            format!(
+                                "{:.6} {:.3} {} {}",
+                                t.force, t.phase_degrees, t.scee, t.scnb
+                            ),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                terms.sort();
+                terms
+            };
+            let mut differing = Vec::new();
+            let restated = all
+                .dihedrals
+                .iter()
+                .map(|(pattern, _)| pattern.clone())
+                .collect::<std::collections::BTreeSet<_>>();
+            for pattern in restated {
+                if linkage.dihedrals.iter().any(|(own, _)| *own == pattern) {
+                    continue;
+                }
+                let own = all
+                    .dihedrals
+                    .iter()
+                    .filter(|(candidate, _)| *candidate == pattern)
+                    .map(|(_, term)| *term)
+                    .collect::<Vec<_>>();
+                let known = base
+                    .dihedrals(pattern.each_ref().map(String::as_str))
+                    .unwrap();
+                if terms(&own) != terms(&known) {
+                    differing.push(pattern.join("-"));
+                }
+                torsions += 1;
+            }
+            // torsions in file order: H1-CX-C-O of every amino acid is 0.8,
+            // 0.0, 0.08 in ff14SB and the file gives it all zeros
+            assert_eq!(differing, ["O-C-CX-H1"]);
+            let mut other_order = 0;
+            for (pattern, term, _) in &all.impropers {
+                if linkage.impropers.iter().any(|(own, _, _)| own == pattern) {
+                    continue;
+                }
+                let outer = [&pattern[0], &pattern[1], &pattern[3]].map(String::as_str);
+                let found = base.amber_improper(&pattern[2], outer).unwrap();
+                assert_eq!(
+                    (
+                        found.parameter.force,
+                        found.parameter.phase_degrees,
+                        found.parameter.periodicity
+                    ),
+                    (term.force, term.phase_degrees, term.periodicity),
+                    "{pattern:?}"
+                );
+                // the same parameters on another line (outer atoms in
+                // another order, or a wildcard line)
+                if found.line.each_ref().map(String::as_str)
+                    != pattern.each_ref().map(String::as_str)
+                {
+                    other_order += 1;
+                }
+                impropers += 1;
+            }
+            assert_eq!(other_order, 6);
+            for (atom_type, value) in &all.nonbonded {
+                assert_eq!(base.nonbonded(atom_type).unwrap(), *value, "{atom_type}");
+            }
+            for (atom_type, mass) in &all.masses {
+                assert!(
+                    (base.masses[atom_type] - mass).abs() < 1.0e-9,
+                    "{atom_type}"
+                );
+            }
+            assert_eq!((bonds, angles, torsions, impropers), (24, 42, 64, 7));
+        }
+    }
+
+    #[test]
+    fn cman_link_terms_are_loaded_only_with_their_pair() {
+        let parameters = ParameterSet::load().unwrap();
+        assert_eq!(parameters.bond("CW", "Cg").unwrap().length, 1.516);
+        assert!(parameters.angle("NA", "CW", "Cg").is_ok());
+        assert!(parameters.dihedrals(["CW", "Cg", "Os", "Cg"]).is_ok());
+        // no other pair of these types gained a term
+        let without = ParameterSet::load_stack_with(
+            Stack {
+                protein: ProteinForceField::Ff14sb,
+                water: WaterModel::Tip3p,
+                nucleic: true,
+                glycam: true,
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(parameters.bonds.len(), without.bonds.len() + 1);
+        assert_eq!(parameters.angles.len(), without.angles.len() + 5);
+        assert_eq!(parameters.masses.len(), without.masses.len());
+        assert_eq!(parameters.nonbonded.len(), without.nonbonded.len());
+        assert!(without.bond("CW", "Cg").is_err());
+        // ff19SB without GLYCAM has none of it
+        let ff19 = ParameterSet::load_stack(Stack {
+            protein: ProteinForceField::Ff19sb,
+            water: WaterModel::Opc,
+            nucleic: false,
+            glycam: false,
+        })
+        .unwrap();
+        assert!(ff19.bond("CW", "Cg").is_err());
     }
 
     #[test]
