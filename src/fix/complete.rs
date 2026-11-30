@@ -91,8 +91,13 @@ pub(crate) fn residue_template<'a>(
                 (
                     template,
                     Some(format!(
-                        "{}: no terminal {amber} template; built as an internal residue",
-                        residue.label()
+                        "{}: no terminal {amber} template; built as an internal residue{}",
+                        residue.label(),
+                        if amber == crate::forcefield::C_MANNOSYL_TRP {
+                            " (the C-mannosyl library has no terminal TRC, `prepare` refuses a C-mannosylated tryptophan at a chain end)"
+                        } else {
+                            ""
+                        }
                     )),
                 )
             })

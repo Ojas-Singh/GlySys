@@ -188,6 +188,10 @@ pub(crate) fn assign(
                 "SER" if bonded_to_glycan("OG") => (Some("OLS".into()), "O-glycosylated".into()),
                 "THR" if bonded_to_glycan("OG1") => (Some("OLT".into()), "O-glycosylated".into()),
                 "HYP" if bonded_to_glycan("OD1") => (Some("OLP".into()), "O-glycosylated".into()),
+                // C-mannosylation: the sugar is on CD1, which has no hydrogen
+                "TRP" if bonded_to_glycan("CD1") => {
+                    (Some("TRC".into()), "C-glycosylated at CD1".into())
+                }
                 _ => (None, String::new()),
             }
         };

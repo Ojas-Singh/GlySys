@@ -7,13 +7,27 @@ use glysys_gpu::{
 #[test]
 #[ignore = "requires a Vulkan adapter"]
 fn full_energy_and_obc2_parity() {
+    energy_and_obc2_parity(include_str!("../../../tests/fixtures/dipeptide.pdb"));
+}
+
+/// ALA-TRC-THR of PDB 3T5O with its C-linked mannose ChA: the terms of the CD1 - C1 link on
+/// the GPU against the CPU's.
+#[test]
+#[ignore = "requires a Vulkan adapter"]
+fn c_mannosylated_tryptophan_energy_and_obc2_parity() {
+    energy_and_obc2_parity(include_str!(
+        "../../../tests/fixtures/cman/3t5o_ala7_trp8_thr9_man1008.pdb"
+    ));
+}
+
+fn energy_and_obc2_parity(pdb: &str) {
     let system = SystemBuilder::new(BuildOptions {
         add_water: false,
         add_ions: false,
         ..Default::default()
     })
     .unwrap()
-    .prepare_pdb_str(include_str!("../../../tests/fixtures/dipeptide.pdb"))
+    .prepare_pdb_str(pdb)
     .unwrap();
     for (obc2, active, cutoff, restrained) in [
         (false, false, None, false),

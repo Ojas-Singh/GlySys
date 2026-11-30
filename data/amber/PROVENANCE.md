@@ -79,3 +79,55 @@ every template with crabWURCS: GLYCAM-Web's galactofuranoses (`xLU`, `xLD`)
 have C5 inverted (L-altro), and `xYn` (named beta-D-GlcpN, charged unlike
 `xYN`) is built alpha. These centres do not decide the residue and are
 reported when an input follows them (`carbohydrate::LIBRARY_STEREO_ERRORS`).
+
+
+## C-mannosylated tryptophan (the authors' laboratory)
+
+These parameters were developed in the authors' laboratory and are distributed
+under this repository's licence (AGPL-3.0-only, with the commercial-licence
+option of `COMMERCIAL-LICENSE.md`), unlike the AmberTools files above. They
+build on ff14SB and GLYCAM06j-1, whose terms they restate.
+
+Two files are copied unmodified:
+
+| file | sha256 | holds |
+|---|---|---|
+| `lib/cman_trp.lib` | `ba07aefd810e8109b334cb7c67b2b19d10e20ac88872b384690f4f4a87335526` | OFF units `TRC` and `ChA` |
+| `parm/frcmod.cman_trp` | `26f480e570ce6ddbba32fc11707453bed3fad77f1b2ef0e1303d14bc50b50bc2` | frcmod, title "Force field parameters from C-man_trp.prmtop" |
+
+- `TRC` is ff14SB's tryptophan without HD1: its CD1 (type `CW`) is the atom
+  that bonds to the sugar, head N and tail C as in `amino12.lib`, all atoms,
+  types and charges equal to `TRP`'s except that HD1 (type H4, charge 0.2062)
+  is absent, so the residue sums to -0.2062. It has no N- or C-terminal form.
+- `ChA` is the alpha-D-mannopyranosyl residue whose C1 bonds to CD1: GLYCAM
+  06j-1's `0MA` (same atoms, names, types and order; `H1` on C1 typed `H2`,
+  other C-H hydrogens `H1`, charge 0 on hydrogens bonded to carbon as GLYCAM
+  has them) with the charge of C1 0.4452 instead of 0.4330, so it sums to
+  +0.2062, which makes the pair neutral. It has no head or tail atom: the
+  C1-CD1 bond is made by `bond` in LEaP, here by the link between the two
+  residues.
+- The frcmod is a ParmEd-style dump of that prmtop (IDIVF 1, the barrier per
+  term, SCEE/SCNB on every torsion line) and restates ff14SB and GLYCAM06j-1
+  terms. GlySys loads **only the lines that hold the bond CW-Cg as two bonded
+  atoms** (`forcefield::linkage_lines`): 1 bond (`Cg-CW` 321.0 kcal/mol/A^2,
+  1.516 A), 5 angles (`C*-CW-Cg`, `CW-Cg-Cg`, `CW-Cg-Os`, `NA-CW-Cg`,
+  `CW-Cg-H2`), 14 torsions (four of them, with CT-C*, CB-C*, CN-NA, H-NA on
+  the CW side, equal what ff14SB's wildcard torsions `X-C*-CW-X` and
+  `X-CW-NA-X` give) and 1 improper (`C*-NA-CW-Cg`). They are the only terms
+  with the pair `CW`-`Cg`, which no other residue combination produces, so
+  loading them changes no system without a C-mannosylated tryptophan.
+- The other lines (24 bonds, 42 angles, 64 torsions, 7 impropers, 20 masses,
+  20 Lennard-Jones types) restate ff14SB/GLYCAM06j-1 and are not loaded. A test
+  (`cman_frcmod_other_lines_restate_the_base_parameters`) compares each with
+  the embedded parameters, ff14SB and ff19SB: all are identical except
+  (a) the torsion `O-C-CX-H1`, which the file gives as three terms of zero
+  (n = 1, 2, 3) where ff14SB and ff19SB give 0.8 (n = 1), 0.0 (n = 2) and 0.08
+  (n = 3, phase 180), and (b) six impropers (`CA-CB-CN-NA`, `C*-CA-CB-CN`,
+  `CN-CW-NA-H`, `CA-CN-CA-HA`, `CA-CA-CA-HA`, `CA-CB-CA-HA`) that have
+  ff14SB's parameters on a line with the outer atoms in another order, or on
+  the wildcard line, so that loading them would change the atom order tleap
+  writes for every tryptophan. Neither is part of the link, and the file's
+  zeros look like three terms of one pattern collapsed when the frcmod was
+  written; ff14SB's values are kept.
+- The atom types are GLYCAM06j-1's (`Cg`, `Os`, `Oh`, `Ho`, `H1`, `H2`) and
+  ff14SB's, so no atom type is added.

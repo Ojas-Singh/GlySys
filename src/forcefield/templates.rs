@@ -33,6 +33,13 @@ impl Template {
     }
 }
 
+/// The tryptophan of the C-mannosyl library (`data/amber/lib/cman_trp.lib`):
+/// no HD1, its CD1 (type CW) bonded to the anomeric carbon of [`C_MANNOSYL`].
+pub(crate) const C_MANNOSYL_TRP: &str = "TRC";
+/// Its alpha-D-mannopyranosyl residue: GLYCAM's `0MA` with the charge of C1
+/// changed (0.4452 for 0.4330), whose C1 bonds to a carbon, not an oxygen.
+pub(crate) const C_MANNOSYL: &str = "ChA";
+
 #[derive(Debug)]
 pub(crate) struct TemplateSet {
     central: HashMap<String, Template>,
@@ -69,6 +76,13 @@ impl TemplateSet {
         let mut c_terminal = parse_off(amber_data::AMINO_C)?;
         let protein_only = [central.clone(), n_terminal.clone(), c_terminal.clone()];
         central.extend(parse_off(amber_data::GLYCAM_AMINO)?);
+        // The C-mannosylated tryptophan (TRC, no terminal forms) and
+        // its mannosyl residue (ChA); the parameters of the link they make
+        // are loaded with GLYCAM's (`ParameterSet`).
+        let mut cman = parse_off(amber_data::CMAN_TRP_LIB)?;
+        if let Some(template) = cman.remove(C_MANNOSYL_TRP) {
+            central.insert(C_MANNOSYL_TRP.into(), template);
+        }
         n_terminal.extend(parse_off(amber_data::GLYCAM_AMINO_N)?);
         c_terminal.extend(parse_off(amber_data::GLYCAM_AMINO_C)?);
         let mut glycans = parse_prep(amber_data::GLYCAM_PREP)?;
@@ -89,6 +103,7 @@ impl TemplateSet {
         }
         // GLYCAM-Web's current library: add what 06j-1 lacks and take its
         // corrections (the extraction script lists them).
+        glycans.extend(cman);
         let web = parse_off(amber_data::GLYCAM_GMML2_LIB)?;
         let glycam_web = web.keys().cloned().collect();
         glycans.extend(web);

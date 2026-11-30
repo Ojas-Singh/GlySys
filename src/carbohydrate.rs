@@ -695,6 +695,24 @@ const MIN_CHIRAL_VOLUME: f64 = 0.3;
 /// refined model.
 pub(crate) const COINCIDENT: f64 = 0.8;
 
+/// The GLYCAM residue a sugar bonded through its anomeric carbon to Trp CD1
+/// is built as: `ChA` (the C-mannosyl library) for alpha-D-mannose
+/// read as `0MA`; otherwise why no residue exists for it.
+pub(crate) fn c_glycosyl_form(form: &str) -> std::result::Result<&'static str, String> {
+    match form {
+        "0MA" => Ok(crate::forcefield::C_MANNOSYL),
+        _ if form.get(1..) == Some("MA") => Err(format!(
+            "the sugar bonded to Trp CD1 also has another residue bonded to it (read as GLYCAM {form}); only a single alpha-D-mannopyranosyl residue (ChA) is parameterized"
+        )),
+        _ if form.get(1..) == Some("MB") => Err(format!(
+            "the sugar bonded to Trp CD1 is read from its atoms as beta-D-mannopyranose (GLYCAM {form}), not the alpha-D-mannopyranose (0MA) the C-mannosyl parameters are for"
+        )),
+        _ => Err(format!(
+            "the sugar bonded to Trp CD1 is read from its atoms as GLYCAM {form}, not the alpha-D-mannopyranose (0MA) the C-mannosyl parameters are for"
+        )),
+    }
+}
+
 /// What the atom of another residue in a [`Contact`] belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Partner {
@@ -742,7 +760,7 @@ pub(crate) fn partner_kind(residue: &str, atom: &str) -> Partner {
         | ("SER" | "OLS", "OG")
         | ("THR" | "OLT", "OG1")
         | ("HYP" | "OLP", "OD1")
-        | ("TRP", "CD1") => Partner::GlycosylationSite,
+        | ("TRP" | "TRC", "CD1") => Partner::GlycosylationSite,
         _ if crate::pdb::PROTEIN_RESIDUES.contains(&residue)
             || crate::pdb::NUCLEIC_RESIDUES.contains(&residue)
             || crate::fix::chemistry::DNA.contains(&residue)
@@ -872,6 +890,11 @@ impl CarbohydrateLibrary {
     pub(crate) fn new(templates: &TemplateSet) -> Self {
         let mut grouped: BTreeMap<(String, Vec<(String, u8)>), Vec<&Template>> = BTreeMap::new();
         for template in templates.glycans() {
+            // The C-glycosyl residue is read as the residue it is a variant of
+            // (0MA) and named afterwards (`c_glycosyl_form`).
+            if template.name == crate::forcefield::C_MANNOSYL {
+                continue;
+            }
             let Some(suffix) = template.name.get(1..) else {
                 continue;
             };
@@ -2240,6 +2263,19 @@ fn chiral_volume(centre: Vec3, a: Vec3, b: Vec3, c: Vec3) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_alpha_d_mannose_has_a_c_glycosyl_residue() {
+        assert_eq!(c_glycosyl_form("0MA"), Ok(crate::forcefield::C_MANNOSYL));
+        for (form, mentions) in [
+            ("0MB", "beta-D-mannopyranose"),
+            ("2MA", "another residue"),
+            ("0GA", "GLYCAM 0GA"),
+        ] {
+            let reason = c_glycosyl_form(form).unwrap_err();
+            assert!(reason.contains(mentions), "{form}: {reason}");
+        }
+    }
+
     use super::*;
     use crate::pdb::PdbAtom;
     use crate::report::ResidueRef;

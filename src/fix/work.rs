@@ -226,7 +226,19 @@ pub(crate) fn load(
             .filter(|atom| !matches!(atom.element.as_str(), "H" | "D"))
             .map(|atom| atom.name.as_str())
             .collect::<Vec<_>>();
-        let (name, variant) = chemistry::residue_alias_of(&residue.reference.name, &heavy_names);
+        // Amber's names for the C-mannosylated pair: TRC is the amino acid
+        // only with a tryptophan's atoms (the wwPDB's TRC is tricarballylic
+        // acid), ChA the sugar of GLYCAM's 0MA with its C1 charge changed.
+        let (name, variant) = if crate::pdb::is_c_mannosyl_trp(
+            &residue.reference.name,
+            heavy_names.iter().copied(),
+        ) {
+            ("TRP".to_string(), Some("TRC"))
+        } else if residue.reference.name == crate::forcefield::C_MANNOSYL {
+            ("0MA".to_string(), None)
+        } else {
+            chemistry::residue_alias_of(&residue.reference.name, &heavy_names)
+        };
         let heavy = heavy_names.len();
         let key = ResidueKey {
             chain: residue.reference.chain.clone(),
@@ -432,7 +444,12 @@ pub(crate) fn infer_glycan_bonds(
     let mut points = Vec::new();
     for (index, residue) in work.residues.iter().enumerate() {
         for atom in &residue.atoms {
-            if matches!(atom.element.as_str(), "O" | "N") {
+            // the glycosidic atom, or the CD1 of a tryptophan (C-mannosylation)
+            if matches!(atom.element.as_str(), "O" | "N")
+                || (residue.kind == ResidueKind::Protein
+                    && residue.name == "TRP"
+                    && atom.name == "CD1")
+            {
                 points.push((index, atom.name.clone(), atom.position));
             }
         }

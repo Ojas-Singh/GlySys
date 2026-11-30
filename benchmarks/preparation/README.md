@@ -96,3 +96,26 @@ AMBER/bin/python entry_to_simulation.py openmm --selection selection.json --out 
 python3 entry_to_simulation.py grompp --selection selection.json --out runs --gmx GMX
 python3 entry_to_simulation.py summarize --selection selection.json --out runs
 ```
+
+## C-mannosylated tryptophan (TRC, ChA)
+
+```console
+# 1. the entries: RCSB search (UniProt C-linked (Man) accessions, text, sequence motif, non-polymer MAN/BMA), struct_conn, coordinates
+python3 cman_survey.py candidates --out S && python3 cman_survey.py verify --out S
+AMBER/bin/python cman_survey.py coordinates --out S      # then S/final_list.json = the union of S/entries.json and S/entries_by_coordinates.json
+python3 cman_survey.py run --out S --glysys BIN --ccd-cache R/ccd/cache      # prepare --fix --no-water on each entry -> S/runs.json
+
+# 2. test peptides (tleap + the library's pose + OpenMM minimization) and tleap parity
+AMBER/bin/python cman_peptide.py --out P/capped --amberhome AMBER --data ../../data/amber        # --uncapped for NALA-ALA-TRC-ALA-CALA
+AMBER/bin/python cman_parity.py build --name NAME --input P/capped/relaxed.pdb --out OUT --glysys BIN \
+    --glysys-data /abs/path/to/data/amber --amberhome AMBER --fix --ff ff14sb|ff19sb --ccd-cache R/ccd/cache   # --frcmod full: the whole file
+AMBER/bin/python cman_parity.py compare --name NAME --out OUT
+
+# 3. rings and dynamics: Cremer-Pople puckering, glysys-md run summary, OpenMM from the prmtop
+AMBER/bin/python ring_pucker.py FILE.pdb
+MD/bin/python cman_md_summary.py RUN_DIR --out summary.json        # RUN_DIR of `glysys-md run ... --trajectory dcd --trajectory-atoms solute`
+AMBER/bin/python openmm_cman.py PREPARED_DIR --ps 20 --platform CPU --out openmm.json
+
+# 4. outputs of systems without C-mannose, byte for byte, between two builds
+python3 identity_check.py --old OLD_BIN --new NEW_BIN --out OUT --ccd-cache R/ccd/cache --list spec.json
+```

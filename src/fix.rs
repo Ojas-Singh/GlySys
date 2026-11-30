@@ -487,6 +487,29 @@ impl StructureFixer {
             }
             report.hydrogen_contacts = relax::hydrogen_clashes(&work);
         }
+        // The sugar of a C-mannosylated tryptophan is ChA of the C-mannosyl library, not
+        // 0MA (whose C1 charge assumes a glycosidic oxygen).
+        {
+            let partners = work.explicit_partners();
+            let index_of = work.index_of();
+            for (index, name) in &mut glycam_names {
+                let residue = &work.residues[*index];
+                let on_trp = partners
+                    .get(&(residue.uid, "C1".to_string()))
+                    .is_some_and(|bonded| {
+                        bonded.iter().any(|(uid, atom)| {
+                            atom == "CD1"
+                                && index_of.get(uid).is_some_and(|&other| {
+                                    work.residues[other].variant.as_deref()
+                                        == Some(crate::forcefield::C_MANNOSYL_TRP)
+                                })
+                        })
+                    });
+                if on_trp && name == "0MA" {
+                    *name = crate::forcefield::C_MANNOSYL.to_string();
+                }
+            }
+        }
         for (index, residue) in work.residues.iter_mut().enumerate() {
             if residue.template.is_none()
                 && let Some(name) = glycam_names.get(&index)
@@ -650,6 +673,7 @@ impl StructureFixer {
                 Some("OLS") => "OG",
                 Some("OLT") => "OG1",
                 Some("OLP") => "OD1",
+                Some("TRC") => "CD1",
                 _ => continue,
             };
             let Some(anchor) = residue.position(attachment) else {

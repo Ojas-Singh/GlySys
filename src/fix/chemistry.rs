@@ -126,6 +126,7 @@ pub(crate) fn atom_alias(residue: &str, name: &str, nucleic: bool) -> String {
     }
     match (residue, name.as_str()) {
         (_, "OT1") | (_, "OC1") | (_, "O1") if !nucleic => "O".into(),
+        ("NME", "CH3") => "C".into(),
         (_, "OT2") | (_, "OC2") | (_, "O2") | (_, "OT") if !nucleic => "OXT".into(),
         ("ILE", "CD") => "CD1".into(),
         _ => name,
