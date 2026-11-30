@@ -196,6 +196,38 @@ Output changes:
 
 Changes:
 
+- `glysys_energy::grid::DockingGrid`: the glycan-receptor interaction of a prepared
+  system tabulated on a grid for a rigid receptor (Amber/GLYCAM Lennard-Jones
+  per ligand atom class, Coulomb potential per unit charge, constant or
+  Mehler-Solmajer distance-dependent screening), with trilinear energies and
+  gradients. A search tool: on the lectin pocket test it agrees with the exact
+  evaluator to 0.7 kcal/mol on average for poses below +10 kcal/mol. The
+  Lennard-Jones grids hold `asinh(E)`, which halves the error of storing `E`.
+- `GridOptions::flexible_hydroxyls`: receptor O-H and S-H hydrogens are carried as 12 rotamers
+  about their C-O axis, left out of the tabulated potential, and enter the docking energy as a
+  Boltzmann-weighted minimum over the rotamers. GlySys places hydroxyl hydrogens where they are
+  farthest from their neighbours, which turns a donor away from its acceptor: in prepared deposited
+  glycan complexes only half of the close donor-acceptor pairs keep a hydrogen-bonding geometry. On 40 development
+  lectin sites it did not improve redocking over letting the glycan's own hydroxyl rotations vary (17 vs 19 sites with
+  the deposited pose within 2 A; an oracle placement of the receptor hydroxyls gave 20), so it is opt-in.
+- `GridOptions::extra_sources`: point sources that are not atoms of the system (a Lennard-Jones sphere with an optional charge, and whether it counts
+  as a polar N or O for the polar reward), for example crystal waters the structure fixer removed. Default none.
+- `GridOptions::lj_cap` and `GridOptions::polar_reward`: a ceiling on the van der Waals energy a ligand atom feels at a grid
+  point (a soft wall for tight contacts) and a Gaussian reward for each ligand O or N atom near receptor N and O atoms,
+  tabulated as one extra scalar grid. Both default off. Empirical terms, in the spirit of docking scoring functions; they
+  change the energy and gradient of the grid only.
+- `GridOptions::metal_coordination`: a Gaussian reward for ligand oxygens at coordination distance of a receptor
+  metal ion, added to the generic terms. Under the distance-dependent screening a metal-bound sugar is held by
+  the attraction of its oxygens but pushed off by the ion's repulsion of the neighbouring carbons and hydroxyl hydrogens,
+  and the deposited pose of calcium-dependent lectin sites drifts 3-4 A when relaxed; the depth is an empirical,
+  tunable parameter.
+- `ScreenedInternal` and `ParameterizedSystem::without_charges`: the electrostatic energy among the atoms of one
+  molecule with the same distance-dependent screening a `DockingGrid` uses for its receptor interaction (non-excluded
+  pairs, 1-4 pairs scaled by `scee`). With a constant screening it reproduces the exact evaluator. A docked glycan then
+  pays the same for a hydrogen bond to itself as to the protein; a constant dielectric inside and a sigmoidal one outside
+  rewards folding hydroxyls back onto the sugar.
+- `ParameterizedSystem::subsystem`: a system of chosen atoms with the terms among
+  them, so a docked glycan's internal energy is that of its own small system.
 - `src/carbohydrate.rs`: carbohydrate identification by induced subgraph
   match, stereocentre configuration, linkage form and aglycone/substituent
   split. It replaces the 12-name CCD table in `prepare` and in the fixer.

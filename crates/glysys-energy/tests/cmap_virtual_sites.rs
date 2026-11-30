@@ -143,3 +143,50 @@ fn opc_box_gradient_includes_the_extra_points() {
         );
     }
 }
+
+#[test]
+fn the_fused_traversal_and_a_subsystem_keep_the_cmap_terms() {
+    let system = crambin(false);
+    let options = EnergyOptions {
+        obc2: None,
+        ..EnergyOptions::default()
+    };
+    let coordinates = system.coordinates();
+    let evaluator = EnergyEvaluator::new(&system, options.clone()).unwrap();
+    let separate = evaluator.energy_and_gradient(&coordinates).unwrap();
+    let zero = Vec3 {
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+    };
+    let mut fused = vec![zero; coordinates.len()];
+    let energy = evaluator
+        .total_and_gradient_into(&coordinates, &mut fused)
+        .unwrap();
+    assert!((energy - separate.components.total()).abs() < 1e-9);
+    for (a, b) in fused.iter().zip(separate.gradients.as_ref().unwrap()) {
+        for axis in 0..3 {
+            assert!((component(*a, axis) - component(*b, axis)).abs() < 1e-9);
+        }
+    }
+    // the whole solute as a subsystem is the solute
+    let all: Vec<usize> = (0..coordinates.len()).collect();
+    let copy = system.subsystem(&all).unwrap();
+    assert_eq!(copy.cmaps().len(), system.cmaps().len());
+    let copied = EnergyEvaluator::new(&copy, options)
+        .unwrap()
+        .components(&coordinates)
+        .unwrap();
+    assert_eq!(copied.cmap, separate.components.cmap);
+    // and one without its first ten residues keeps only the CMAP terms inside it
+    let first = system.cmaps()[10].atoms()[0];
+    let part: Vec<usize> = (first..coordinates.len()).collect();
+    let cut = system.subsystem(&part).unwrap();
+    let inside = system
+        .cmaps()
+        .iter()
+        .filter(|cmap| cmap.atoms().iter().all(|&atom| atom >= first))
+        .count();
+    assert_eq!(cut.cmaps().len(), inside);
+    assert!(inside < system.cmaps().len());
+}

@@ -51,6 +51,9 @@ pub(crate) struct ParameterSet {
     nonbonded_aliases: HashMap<String, String>,
     /// CMAP grids in the order the parameter files define them.
     cmaps: Vec<CmapParameter>,
+    /// Torsion lookups already answered, by the four types joined: a lookup scans every pattern,
+    /// and a system or the template check asks the same few hundred type quadruples thousands of times.
+    torsion_cache: std::sync::Mutex<HashMap<String, Option<Vec<TorsionParameter>>>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -251,11 +254,29 @@ impl ParameterSet {
     }
 
     pub(crate) fn dihedrals(&self, types: [&str; 4]) -> Result<Vec<TorsionParameter>> {
-        best_torsions(&self.dihedrals, types, false).ok_or_else(|| BuildError::MissingParameter {
-            kind: "dihedral",
-            types: types.join("-"),
-            at: String::new(),
-        })
+        self.cached_dihedral(types)
+            .ok_or_else(|| BuildError::MissingParameter {
+                kind: "dihedral",
+                types: types.join("-"),
+                at: String::new(),
+            })
+    }
+
+    /// `best_torsions` over the proper patterns, remembered per query (the patterns do not change once
+    /// loaded, so the answer is the same every time).
+    fn cached_dihedral(&self, types: [&str; 4]) -> Option<Vec<TorsionParameter>> {
+        // atom types never contain a NUL, so it separates them unambiguously
+        let key = types.join("\0");
+        let mut cache = self
+            .torsion_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(found) = cache.get(&key) {
+            return found.clone();
+        }
+        let found = best_torsions(&self.dihedrals, types, false);
+        cache.insert(key, found.clone());
+        found
     }
 
     /// The improper torsion of a centre of type `center` bonded to atoms of
@@ -519,6 +540,11 @@ impl ParameterSet {
         section: Section,
         lines: impl Iterator<Item = &'a str>,
     ) -> Result<()> {
+        // the patterns may change: forget the answers given so far
+        self.torsion_cache
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
         for raw in lines {
             let line = raw.split('!').next().unwrap_or("").trim_end();
             if line.trim().is_empty()
@@ -912,6 +938,42 @@ mod tests {
         assert_eq!(parameters.bond("OW", "EP").unwrap().length, 0.15939833);
         assert_eq!(parameters.nonbonded("Na+").unwrap(), (1.467, 0.02960343));
         assert_eq!(parameters.mass("EP", 0), 0.0);
+    }
+
+    #[test]
+    fn cached_torsion_lookups_answer_as_the_scan_does() {
+        let parameters = ParameterSet::load().unwrap();
+        let templates = super::super::TemplateSet::load().unwrap();
+        let show = |t: &Option<Vec<TorsionParameter>>| format!("{t:?}");
+        let mut checked = 0;
+        for template in templates.glycans() {
+            let types: Vec<&str> = template
+                .atoms
+                .iter()
+                .map(|a| a.atom_type.as_str())
+                .collect();
+            let mut neighbors = vec![Vec::new(); types.len()];
+            for &[a, b] in &template.bonds {
+                neighbors[a].push(b);
+                neighbors[b].push(a);
+            }
+            for &[second, third] in &template.bonds {
+                for &first in neighbors[second].iter().filter(|&&a| a != third) {
+                    for &fourth in neighbors[third]
+                        .iter()
+                        .filter(|&&a| a != second && a != first)
+                    {
+                        let q = [types[first], types[second], types[third], types[fourth]];
+                        let scan = best_torsions(&parameters.dihedrals, q, false);
+                        // the first lookup fills the cache, the second reads it
+                        assert_eq!(show(&parameters.dihedrals(q).ok()), show(&scan));
+                        assert_eq!(show(&parameters.dihedrals(q).ok()), show(&scan));
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(checked > 1000);
     }
 
     #[test]
