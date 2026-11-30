@@ -18,6 +18,7 @@ fn pocket() -> Pocket {
         add_water: false,
         add_ions: false,
         repair: true,
+        lone_residues: true,
         ..BuildOptions::default()
     })
     .unwrap()
@@ -485,6 +486,7 @@ fn metal_coordination_is_a_consistent_local_well() {
         add_water: false,
         add_ions: false,
         repair: true,
+        lone_residues: true,
         ..BuildOptions::default()
     })
     .unwrap()
@@ -591,6 +593,7 @@ fn soft_wall_and_polar_reward_are_consistent_and_one_sided() {
         add_water: false,
         add_ions: false,
         repair: true,
+        lone_residues: true,
         ..BuildOptions::default()
     })
     .unwrap()
@@ -711,6 +714,7 @@ fn an_extra_source_acts_where_it_is_and_nowhere_else() {
         add_water: false,
         add_ions: false,
         repair: true,
+        lone_residues: true,
         ..BuildOptions::default()
     })
     .unwrap()
@@ -772,6 +776,7 @@ fn coulomb_floor_removes_fusion_wells_under_the_soft_wall() {
         add_water: false,
         add_ions: false,
         repair: true,
+        lone_residues: true,
         ..BuildOptions::default()
     })
     .unwrap()
@@ -862,6 +867,7 @@ fn metal_oxygen_contact_holds_a_coordinating_oxygen_at_the_crystal_distance() {
         add_water: false,
         add_ions: false,
         repair: true,
+        lone_residues: true,
         ..BuildOptions::default()
     })
     .unwrap()
@@ -1034,6 +1040,7 @@ fn energy_is_the_weighted_sum_of_the_recorded_terms() {
         add_water: false,
         add_ions: false,
         repair: true,
+        lone_residues: true,
         ..BuildOptions::default()
     })
     .unwrap()
