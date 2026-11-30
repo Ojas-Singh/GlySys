@@ -215,8 +215,7 @@ fn a_sugar_the_atoms_read_as_beta_is_refused_not_built_as_alpha() {
     // 3OJY deposits BMA, beta-D-mannose, and its C1 is a beta centre
     let error = builder(BuildOptions::default())
         .prepare_pdb_str(BETA)
-        .err()
-        .expect("beta C-mannose is refused")
+        .expect_err("beta C-mannose is refused")
         .to_string();
     assert!(error.contains("Trp CD1"), "{error}");
     assert!(error.contains("beta-D-mannopyranose"), "{error}");
@@ -233,8 +232,7 @@ fn a_c_mannosylated_tryptophan_at_a_chain_end_is_refused() {
         .join("\n");
     let error = builder(BuildOptions::default())
         .prepare_pdb_str(&first)
-        .err()
-        .expect("terminal TRC is refused")
+        .expect_err("terminal TRC is refused")
         .to_string();
     assert!(error.contains("N terminus"), "{error}");
     assert!(error.contains("TRC"), "{error}");
@@ -246,8 +244,7 @@ fn a_c_mannosylated_tryptophan_at_a_chain_end_is_refused() {
         .join("\n");
     let error = builder(BuildOptions::default())
         .prepare_pdb_str(&last)
-        .err()
-        .expect("terminal TRC is refused")
+        .expect_err("terminal TRC is refused")
         .to_string();
     assert!(error.contains("C terminus"), "{error}");
 }
