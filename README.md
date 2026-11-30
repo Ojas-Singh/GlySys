@@ -708,7 +708,26 @@ chemistry that has nothing to do with the link (an incomplete NAG, a lone
 amino acid, a sugar GLYCAM lacks). The 203 prepared rings, by their
 Cremer-Pople angle: 174 4C1, 15 1C4 (3T5O, 4E0S, 6S0B, 8G04, 8U18), 10 half
 chairs or envelopes and 4 boats or skew boats.
-@@MD@@
+Dynamics (`benchmarks/preparation/cman_md_summary.py`, `openmm_cman.py`):
+`glysys-md` ran PDB 7R85 (2 sites; ff14SB, TIP3P, 0.15 M NaCl, 21,616 atoms) for
+100 ps on 6 CPU threads with the GOTW recipe at 2 fs (1,000 steepest-descent
+steps, 20 ps NVT, 30 ps NPT, 50 ps production; Nose-Hoover and
+Parrinello-Rahman). Over the second half of the three stages the temperature
+averages 300.1, 300.0 and 299.9 K (SD 2.2, 2.1, 2.5 K), the density 1.007 g/mL
+in production, and the potential energy holds (SD 139 kcal/mol over the
+production stage). Of its two rings, one stays 4C1 (200 of 200 frames) and one,
+deposited as a skew boat (Cremer-Pople theta 76 degrees), goes to 4C1 within 2 ps
+and stays (197 of 200 frames). A five-residue cut-out of 3T5O around a 1C4 sugar
+(5,175 atoms, same protocol) holds 299.9, 300.1 and 299.4 K and keeps the ring
+1C4 in 199 of 200 frames (theta 149 to 179 degrees). OpenMM 8.6.1 from the same
+`system.prmtop` and `system.inpcrd` (Langevin middle, 300 K, 2 fs, PME, 20 ps,
+CPU) holds 300.1 K, with the same ring in its skew boat (theta 68 to 92
+degrees) where `glysys-md` relaxed it: the two engines minimize and start
+differently (`glysys-md`'s first NVT frames are at 524, 189, 392 K), and 20 ps
+is short for a ring flip. GROMACS 2025.4 `grompp` accepts `system.top` and
+`system.gro` of both systems, and `glysys-md verify-gromacs` finds the
+counts of tleap's prmtop (890 bonds, 1,608 angles, 3,906 dihedral terms, 2,347
+1-4 pairs for 7R85).
 
 ## Generic force field for everything else (`prepare`)
 
