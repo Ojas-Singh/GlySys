@@ -592,6 +592,24 @@ END
             .to_string();
         assert!(error.contains("free amino acid"), "{error}");
     }
+
+    // a caller working on a cut-out region can take it, and is told
+    let options = BuildOptions {
+        add_water: false,
+        add_ions: false,
+        lone_residues: true,
+        ..BuildOptions::default()
+    };
+    let prepared = SystemBuilder::new(options)
+        .unwrap()
+        .prepare_pdb_str(pdb)
+        .unwrap();
+    assert!((prepared.report().solute_charge - 1.0).abs() < 1.0e-6);
+    let warnings = serde_json::to_string(&prepared.report().warnings).unwrap();
+    assert!(
+        warnings.contains("lone_residue") && warnings.contains("C/GLY/601"),
+        "{warnings}"
+    );
 }
 
 /// D20: a sulfur bonds one other.  1IGY lists hinge CYS D240 in two SSBOND
