@@ -1360,3 +1360,20 @@ fn a_rebuilt_terminal_oxygen_lies_opposite_the_carbonyl_oxygen() {
     assert!((2.0..2.4).contains(&distance(oxygen, oxt)));
     assert!((2.2..2.6).contains(&distance(alpha, oxt)));
 }
+
+/// An NME cap is prepared whether its methyl carbon is called C (wwPDB, Amber)
+/// or CH3 (CHARMM): the code renamed C to CH3, which Amber's template lacks.
+#[test]
+fn an_nme_cap_is_prepared_under_either_name_of_its_methyl_carbon() {
+    let wwpdb = include_str!("fixtures/prepare/ace_ala_nme.pdb");
+    for pdb in [wwpdb.to_string(), wwpdb.replace(" C   NME", " CH3 NME")] {
+        for repair in [false, true] {
+            let prepared = builder(ComponentLibrary::new(), repair)
+                .prepare_pdb_str(&pdb)
+                .unwrap_or_else(|error| panic!("repair {repair}: {error}"));
+            assert_eq!(prepared.atoms().len(), 22);
+            assert!(prepared.report().solute_charge.abs() < 1.0e-6);
+            assert!(has_bond_between(&prepared, "A/ALA2/C", "A/NME3/N"));
+        }
+    }
+}

@@ -1850,8 +1850,9 @@ fn protein_caps(residues: &mut [PdbResidue]) -> HashSet<pdb::ResidueKey> {
             caps.insert(residue_key(residue));
             if residue.reference.name == "NME" {
                 for atom in &mut residues[index].atoms {
-                    if atom.name == "C" {
-                        atom.name = "CH3".into();
+                    // Amber's NME calls its methyl carbon C
+                    if atom.name == "CH3" {
+                        atom.name = "C".into();
                     }
                 }
             }

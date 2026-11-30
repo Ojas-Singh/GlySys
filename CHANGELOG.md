@@ -28,6 +28,8 @@ package.
   N-terminal template with an open carbonyl carbon, named in a `lone_residue`
   warning.
 - crabWURCS 0.4.0.
+- A peptide with an NME cap is prepared, its methyl carbon named C or CH3 (it
+  was refused as missing that carbon).
 - A missing C-terminal OXT is built opposite the carbonyl O. `prepare` without
   `--fix` superposed the template's carboxylate, which put it 0.1-0.95 A from O.
 
