@@ -24,8 +24,15 @@ pub(crate) const RESORT_STEPS: u32 = 64;
 pub(crate) const STAGES: u64 = 4;
 const BLOCK: u32 = 32;
 const WIDE: u32 = 32_768;
-/// Bytes of `TileConfig`: twelve vec4 and the two Ewald polynomials.
-const UNIFORM_BYTES: u64 = 320;
+/// Bytes of the `TileConfig` header: twelve vec4 and the two Ewald
+/// polynomials.
+const HEADER_BYTES: u64 = 320;
+/// Element (vec4) of `TileConfig` that holds the box of the first replica;
+/// the other replicas' boxes follow.
+pub(crate) const BOX_ELEMENT: u32 = (HEADER_BYTES / 16) as u32;
+/// Bytes of `TileConfig`: the header and a box for every replica a batch may
+/// have.
+const UNIFORM_BYTES: u64 = HEADER_BYTES + 16 * crate::pbc::MAX_REPLICAS as u64;
 
 /// Entry points with the global bindings each one statically uses. Automatic
 /// pipeline layouts are derived from the shader, so a bind group must supply
@@ -40,13 +47,13 @@ pub(crate) const KERNELS: [(&str, &[u32]); 16] = [
     ("scan_add", &[0, 5]),
     ("bucket_scatter", &[0, 5]),
     ("bucket_order", &[0, 5]),
-    ("block_bounds", &[0, 1, 5, 6]),
-    ("tile_build", &[0, 3, 5, 6]),
-    ("far_exclusions", &[0, 3, 5, 6]),
+    ("block_bounds", &[0, 1, 2, 5, 6]),
+    ("tile_build", &[0, 2, 3, 5, 6]),
+    ("far_exclusions", &[0, 2, 3, 5, 6]),
     ("finish_rebuild", &[0, 2, 5]),
-    ("nb_tiles", &[0, 1, 2, 3, 6, 7, 12, 13]),
+    ("nb_tiles", &[0, 1, 2, 3, 6, 7, 12, 13, 14]),
     ("bonded_terms", &[0, 1, 2, 3, 7, 9, 10]),
-    ("finalize_forces", &[0, 2, 7, 8, 12]),
+    ("finalize_forces", &[0, 2, 6, 7, 8, 12, 14]),
 ];
 
 /// Pipelines in creation order. Variants of one entry point differ only in
@@ -503,11 +510,22 @@ pub(crate) struct TileSizing {
     /// Tiles reserved per block (the diagonal tile included).
     pub stride: u32,
     pub capacity: u32,
+    /// Workgroups sharing one block's tiles in the pair kernel.
+    pub pair_splits: u32,
     pub layout: WorkLayout,
 }
 
 impl TileSizing {
-    pub fn new(n: u32, box_xyz: [f64; 3], list_radius: f64) -> Result<Self, Error> {
+    /// `splits`: workgroups per block of the pair kernel, 0 to choose from
+    /// the number of blocks of all `replicas` systems of a batch (1 for one
+    /// system).
+    pub fn new_batched(
+        n: u32,
+        box_xyz: [f64; 3],
+        list_radius: f64,
+        splits: u32,
+        replicas: u32,
+    ) -> Result<Self, Error> {
         let blocks = n.div_ceil(BLOCK).max(1);
         let longest = box_xyz.iter().copied().fold(0.0f64, f64::max);
         let bits =
@@ -543,6 +561,7 @@ impl TileSizing {
             scan_groups,
             stride,
             capacity,
+            pair_splits: pair_splits(splits, blocks.saturating_mul(replicas.max(1))),
             layout,
         })
     }
@@ -556,8 +575,17 @@ impl TileSizing {
         self.layout.words * 4
     }
 
+    /// Fixed-point words: bonded gradients (6 per atom), nine energies (2
+    /// each).
     pub fn accumulator_words(&self) -> u64 {
         6 * u64::from(self.n) + 2 * 9
+    }
+
+    /// Elements of `part_grad`: one per block atom and workgroup sharing its
+    /// block (the first workgroup's part goes to `pair_grad`, so its
+    /// elements stay unused).
+    pub fn part_grad_elements(&self) -> u64 {
+        32 * u64::from(self.blocks) * u64::from(self.pair_splits)
     }
 }
 
@@ -571,6 +599,24 @@ pub(crate) fn wide_groups(groups: u32) -> (u32, u32) {
     }
 }
 
+/// Workgroups the pair kernel should have at least, if it can, so that a
+/// small system keeps the device busy: measured on the GB10 (48 SMs), where
+/// 3 to 6 workgroups per block of a 7,714-atom box all take the same time.
+const PAIR_WORKGROUP_TARGET: u32 = 1024;
+/// Most workgroups sharing one block's tiles.
+const MAX_PAIR_SPLITS: u32 = 8;
+
+/// Workgroups per block of the pair kernel: `requested`, or with 0 enough
+/// for [`PAIR_WORKGROUP_TARGET`], from 1 to [`MAX_PAIR_SPLITS`].
+fn pair_splits(requested: u32, blocks: u32) -> u32 {
+    let chosen = if requested == 0 {
+        PAIR_WORKGROUP_TARGET.div_ceil(blocks.max(1))
+    } else {
+        requested
+    };
+    chosen.clamp(1, MAX_PAIR_SPLITS)
+}
+
 pub(crate) struct TileEngine {
     pub sizing: TileSizing,
     pub packing_counts: [u32; 6],
@@ -582,6 +628,7 @@ pub(crate) struct TileEngine {
     pub acc: wgpu::Buffer,
     _terms: wgpu::Buffer,
     pub pair_grad: wgpu::Buffer,
+    _part_grad: wgpu::Buffer,
     pipelines: Vec<wgpu::ComputePipeline>,
     bind_groups: Vec<wgpu::BindGroup>,
     cutoff: f32,
@@ -591,6 +638,8 @@ pub(crate) struct TileEngine {
     /// Shortens the displacement that triggers a rebuild; a barostat that
     /// changes the box between rebuilds takes its allowance from the skin.
     pub skin_margin: f32,
+    /// Workgroups that share one block's tiles in the pair kernel.
+    pub pair_splits: u32,
     ewald: Option<EwaldPairPolynomials>,
     /// Excluded-pair corrections: all, those outside rigid waters, offset.
     corrections: [u32; 3],
@@ -613,14 +662,28 @@ pub(crate) struct SharedBuffers<'a> {
 }
 
 impl TileEngine {
-    /// Bytes allocated by [`Self::new`] for a sizing and packing.
-    pub fn allocation_bytes(sizing: &TileSizing, packing: &TilePacking) -> u64 {
-        sizing.work_bytes()
-            + 32 * u64::from(sizing.blocks)
-            + 512 * u64::from(sizing.blocks)
-            + 16 * u64::from(sizing.n)
-            + 4 * sizing.accumulator_words()
-            + 16 * u64::from(sizing.n)
+    /// Bytes of one replica in each buffer that holds one copy per replica:
+    /// `work`, `blocks`, the accumulators, `pair_grad` and `part_grad`.
+    pub fn replica_binding_bytes(sizing: &TileSizing) -> [u64; 5] {
+        [
+            sizing.work_bytes(),
+            16 * Self::blocks_elements(sizing),
+            4 * sizing.accumulator_words(),
+            16 * u64::from(sizing.n),
+            16 * sizing.part_grad_elements(),
+        ]
+    }
+
+    /// `blocks`: two vec4 per block, a cached position per block slot, then
+    /// the sorted slot of every atom.
+    fn blocks_elements(sizing: &TileSizing) -> u64 {
+        34 * u64::from(sizing.blocks) + u64::from(sizing.n)
+    }
+
+    /// Bytes allocated by [`Self::new`] for a sizing and packing and a batch
+    /// of `replicas` systems.
+    pub fn allocation_bytes(sizing: &TileSizing, packing: &TilePacking, replicas: u32) -> u64 {
+        Self::replica_binding_bytes(sizing).iter().sum::<u64>() * u64::from(replicas)
             + 16 * packing.atoms.len() as u64
             + 16 * packing.terms.len().max(1) as u64
             + 12 * STAGES
@@ -639,9 +702,13 @@ impl TileEngine {
         list_radius: f32,
         status_word: u32,
         rebuild_word: u32,
+        replicas: crate::pbc::Replicas,
     ) -> Self {
         use wgpu::util::DeviceExt;
         let storage = wgpu::BufferUsages::STORAGE;
+        let copies = u64::from(replicas.count);
+        let [work_bytes, blocks_bytes, acc_bytes, grad_bytes, part_bytes] =
+            Self::replica_binding_bytes(&sizing);
         // A barostat kernel rewrites the box through a storage binding.
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("pbc tiles config"),
@@ -651,29 +718,33 @@ impl TileEngine {
         });
         let work = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("pbc tiles work"),
-            size: sizing.work_bytes(),
+            size: copies * work_bytes,
             usage: storage | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
+        // the sorted slot of every atom has an element of its own, so that
+        // every invocation writes an element it alone owns
         let blocks = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("pbc tiles blocks"),
-            size: 32 * u64::from(sizing.blocks)
-                + 16 * 32 * u64::from(sizing.blocks)
-                // the sorted slot of every atom: one element each, so that
-                // every invocation writes an element it alone owns
-                + 16 * u64::from(sizing.n),
+            size: copies * blocks_bytes,
             usage: storage | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
         let acc = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("pbc tiles accumulators"),
-            size: 4 * sizing.accumulator_words(),
+            size: copies * acc_bytes,
             usage: storage | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let pair_grad = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("pbc tiles pair gradients"),
-            size: 16 * u64::from(sizing.n),
+            size: copies * grad_bytes,
+            usage: storage,
+            mapped_at_creation: false,
+        });
+        let part_grad = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pbc tiles split pair gradients"),
+            size: copies * part_bytes,
             usage: storage,
             mapped_at_creation: false,
         });
@@ -701,11 +772,13 @@ impl TileEngine {
         // Unused order slots in the final partial block stay invalid; every
         // resort rewrites only the first `n` slots.
         let order = vec![u32::MAX; (sizing.blocks * BLOCK) as usize];
-        queue.write_buffer(
-            &work,
-            u64::from(sizing.layout.order) * 4,
-            bytemuck::cast_slice(&order),
-        );
+        for replica in 0..copies {
+            queue.write_buffer(
+                &work,
+                replica * work_bytes + u64::from(sizing.layout.order) * 4,
+                bytemuck::cast_slice(&order),
+            );
+        }
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("GlySys PBC tiles"),
             source: wgpu::ShaderSource::Wgsl(include_str!("pbc_tiles.wgsl").into()),
@@ -726,15 +799,27 @@ impl TileEngine {
                 11 => args.as_entire_binding(),
                 12 => pair_grad.as_entire_binding(),
                 13 => work.as_entire_binding(),
-                _ => unreachable!("pbc_tiles.wgsl declares bindings 0..=13"),
+                14 => part_grad.as_entire_binding(),
+                _ => unreachable!("pbc_tiles.wgsl declares bindings 0..=14"),
             }
         };
         let mut pipelines = Vec::with_capacity(TileKernel::ALL.len());
         let mut bind_groups = Vec::with_capacity(TileKernel::ALL.len());
+        let strides = [
+            ("WORK_STRIDE", sizing.layout.words),
+            ("BLOCKS_STRIDE", Self::blocks_elements(&sizing)),
+            ("ACC_STRIDE", sizing.accumulator_words()),
+            ("GRAD_STRIDE", u64::from(sizing.n)),
+            ("PART_STRIDE", sizing.part_grad_elements()),
+        ];
         for kernel in TileKernel::ALL {
             let mut constants = kernel.constants().to_vec();
             if ewald.is_some() && kernel.has_electrostatics() {
                 constants.push(("PME", 1.0));
+            }
+            if replicas.count > 1 {
+                constants.extend(replicas.constants(&["SYS", "AUX", "OUT", "BCOORDS"]));
+                constants.extend(strides.iter().map(|&(name, value)| (name, value as f64)));
             }
             let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(kernel.entry()),
@@ -785,6 +870,7 @@ impl TileEngine {
             acc,
             _terms: terms,
             pair_grad,
+            _part_grad: part_grad,
             pipelines,
             bind_groups,
             cutoff: electro[1],
@@ -792,6 +878,7 @@ impl TileEngine {
             crf: electro[3],
             list_radius,
             skin_margin: 0.0,
+            pair_splits: sizing.pair_splits,
             ewald,
             corrections: [
                 packing.corrections,
@@ -823,7 +910,9 @@ impl TileEngine {
         match kernel {
             TileKernel::CheckRebuild | TileKernel::Finalize => self.sizing.n.div_ceil(128).max(1),
             TileKernel::PrepareArgs => 1,
-            TileKernel::PairForces | TileKernel::PairEnergy => self.sizing.blocks,
+            TileKernel::PairForces | TileKernel::PairEnergy => {
+                self.sizing.blocks * self.pair_splits
+            }
             TileKernel::BondedDynamicsForces | TileKernel::BondedDynamicsEnergy => {
                 self.terms(false).div_ceil(64).max(1)
             }
@@ -865,23 +954,32 @@ impl TileEngine {
         }
     }
 
-    /// Rewrite the engine uniform for the current box; `resort` schedules a
-    /// spatial resort before the next evaluation.
-    pub fn upload(&self, queue: &wgpu::Queue, box_xyz: [f32; 3], resort: bool) {
+    /// Rewrite the engine uniform for the current box of one replica (the
+    /// shared header and that replica's box); `resort` schedules a spatial
+    /// resort of every replica before the next evaluation (the cadence is
+    /// shared, as each replica would keep it alone).
+    pub fn upload_replica(
+        &self,
+        queue: &wgpu::Queue,
+        replica: u32,
+        box_xyz: [f32; 3],
+        resort: bool,
+    ) {
         let s = &self.sizing;
         let l = &s.layout;
         let grid = s.grid();
         let half_skin = 0.5 * (self.list_radius - self.cutoff - self.skin_margin).max(0.0);
         let [exceptions, bonds, angles, torsions, free_bonds, free_angles] = self.packing_counts;
-        let mut words = [0u32; (UNIFORM_BYTES / 4) as usize];
+        let mut words = [0u32; (HEADER_BYTES / 4) as usize];
         let head: [u32; 40] = [
             s.n,
             s.blocks,
             s.stride,
             self.far[1],
-            box_xyz[0].to_bits(),
-            box_xyz[1].to_bits(),
-            box_xyz[2].to_bits(),
+            // the boxes are per replica, after the header
+            0,
+            0,
+            0,
             self.cutoff.to_bits(),
             self.krf.to_bits(),
             self.crf.to_bits(),
@@ -889,7 +987,7 @@ impl TileEngine {
             half_skin.to_bits(),
             grid[0],
             grid[1],
-            0,
+            self.pair_splits,
             s.buckets,
             l.order,
             l.bucket_of,
@@ -928,6 +1026,11 @@ impl TileEngine {
             }
         }
         queue.write_buffer(&self.uniform, 0, bytemuck::cast_slice(&words));
+        queue.write_buffer(
+            &self.uniform,
+            HEADER_BYTES + 16 * u64::from(replica),
+            bytemuck::cast_slice(&[box_xyz[0], box_xyz[1], box_xyz[2], 0.0]),
+        );
         if resort {
             self.resort_pending
                 .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -977,14 +1080,27 @@ mod tests {
 
     #[test]
     fn sizing_fits_dense_water_and_tiny_boxes() {
-        let water = TileSizing::new(12_132, [49.4, 49.4, 49.4], 10.5).unwrap();
+        let water = TileSizing::new_batched(12_132, [49.4, 49.4, 49.4], 10.5, 0, 1).unwrap();
         assert_eq!(water.blocks, 380);
         assert!(water.stride >= 80, "stride {}", water.stride);
         assert_eq!(water.capacity, water.stride * water.blocks);
         assert!(water.buckets >= 16 * 16 * 16);
-        let tiny = TileSizing::new(5, [20.0, 20.0, 20.0], 6.0).unwrap();
+        // 1024 workgroups at least: three per block.
+        assert_eq!(water.pair_splits, 3);
+        assert_eq!(water.part_grad_elements(), 32 * 3 * 380);
+        let one = TileSizing::new_batched(12_132, [49.4, 49.4, 49.4], 10.5, 1, 1).unwrap();
+        assert_eq!(one.pair_splits, 1);
+        let many = TileSizing::new_batched(12_132, [49.4, 49.4, 49.4], 10.5, 99, 1).unwrap();
+        assert_eq!(many.pair_splits, 8);
+        let tiny = TileSizing::new_batched(5, [20.0, 20.0, 20.0], 6.0, 0, 1).unwrap();
         assert_eq!(tiny.blocks, 1);
         assert!(tiny.capacity >= 2);
+        assert_eq!(tiny.pair_splits, 8);
+        // A batch counts the blocks of every replica: four replicas of 380
+        // blocks reach the target with one workgroup per block.
+        let batch = TileSizing::new_batched(12_132, [49.4, 49.4, 49.4], 10.5, 0, 4).unwrap();
+        assert_eq!(batch.pair_splits, 1);
+        assert_eq!(batch.capacity, water.capacity);
     }
 
     #[test]

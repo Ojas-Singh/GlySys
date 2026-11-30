@@ -5,10 +5,11 @@
 //! and, for each block I, the atoms of every other block that lie within
 //! cutoff + skin of block I's box. Those atoms are packed into 32-wide tiles,
 //! preceded by block I's own diagonal tile, with one exclusion mask per block
-//! atom. Each pair is evaluated from both of its blocks, so a block writes its
-//! own pair gradients and the pair kernel needs no atomics or j-scatter.
-//! Excluded and 1-4 pairs are masked here; 1-4 pairs are evaluated by the
-//! per-term bonded kernel with their Amber scales (OpenMM exceptions).
+//! atom. Each pair is evaluated from both of its blocks, so a block's pair
+//! gradients are computed by the workgroups of that block alone, without
+//! atomics or a j-scatter. Excluded and 1-4 pairs are masked here; 1-4 pairs
+//! are evaluated by the per-term bonded kernel with their Amber scales
+//! (OpenMM exceptions).
 //!
 //! Electrostatics are reaction field or, with `PME`, the direct-space part of
 //! particle-mesh Ewald: regular pairs use `qq erfc(alpha r)/r` and every
@@ -29,9 +30,9 @@
 
 struct TileConfig {
   sizes: vec4<u32>,     // atoms, blocks, tiles per block, far-exclusion offset in `atoms`
-  box_: vec4<f32>,      // Lx, Ly, Lz, cutoff
+  box_: vec4<f32>,      // unused (boxes below), unused, unused, cutoff
   rf: vec4<f32>,        // krf, crf, list radius (cutoff + skin), half skin
-  grid: vec4<u32>,      // sort cells per axis (2^bits), bits, spare, bucket count
+  grid: vec4<u32>,      // sort cells per axis (2^bits), bits, pair workgroups per block, bucket count
   work: vec4<u32>,      // `work` offsets: order, bucket of atom, counts, starts
   work2: vec4<u32>,     // `work` offsets: scan partials, block tiles, tile atoms, tile masks
   work3: vec4<u32>,     // `work` offsets: reference positions, counters; aux status, aux rebuild
@@ -44,6 +45,8 @@ struct TileConfig {
   // fitted on the host): alpha^3 P_F and alpha P_V of the Ewald pair term.
   ewald_force: array<vec4<f32>, 4>,
   ewald_energy: array<vec4<f32>, 4>,
+  // Box lengths (A) of every replica of a batch; `box_.xyz` is not used.
+  boxes: array<vec4<f32>, MAX_REPLICAS>,
 }
 
 struct Special { other: u32, scee: f32, scnb: f32, spare: u32 }
@@ -72,10 +75,46 @@ struct Special { other: u32, scee: f32, scnb: f32, spare: u32 }
 // The same `work` buffer viewed without atomics for kernels that only read
 // it. Atomic loads of shared words would serialize across workgroups.
 @group(0) @binding(13) var<storage, read> work_ro: array<u32>;
+// The block atoms' pair gradients from the second and later of the
+// workgroups that share a block's tiles, index (S block + w) 32 + lane.
+@group(0) @binding(14) var<storage, read_write> part_grad: array<vec4<f32>>;
 
 override COMPUTE_ENERGY: bool = false;
 override INCLUDE_CONSTRAINED: bool = true;
 override PME: bool = false;
+
+// Batched replicas (docs/batched-replicas.md). The replica of a workgroup is
+// its z index; every buffer that holds per-replica data holds the replicas
+// one after another, each in the single-system layout, at these strides
+// (elements of the buffer). One system: REPLICAS = 1, and the replica is the
+// constant 0, so the offsets fold away.
+override REPLICAS: u32 = 1u;
+override SYS_STRIDE: u32 = 0u;
+override AUX_STRIDE: u32 = 0u;
+override WORK_STRIDE: u32 = 0u;
+override BLOCKS_STRIDE: u32 = 0u;
+override ACC_STRIDE: u32 = 0u;
+override OUT_STRIDE: u32 = 0u;
+override BCOORDS_STRIDE: u32 = 0u;
+override GRAD_STRIDE: u32 = 0u;
+override PART_STRIDE: u32 = 0u;
+const MAX_REPLICAS: u32 = 256u;
+
+var<private> replica: u32;
+// First statement of every entry point: the replica of this invocation.
+fn enter(z: u32) { replica = select(0u, z, REPLICAS > 1u); }
+fn sys_at(k: u32) -> u32 { return replica * SYS_STRIDE + k; }
+fn aux_at(k: u32) -> u32 { return replica * AUX_STRIDE + k; }
+fn work_at(k: u32) -> u32 { return replica * WORK_STRIDE + k; }
+fn blocks_at(k: u32) -> u32 { return replica * BLOCKS_STRIDE + k; }
+fn acc_at(k: u32) -> u32 { return replica * ACC_STRIDE + k; }
+fn out_at(k: u32) -> u32 { return replica * OUT_STRIDE + k; }
+fn bc_at(k: u32) -> u32 { return replica * BCOORDS_STRIDE + k; }
+fn grad_at(k: u32) -> u32 { return replica * GRAD_STRIDE + k; }
+fn part_at(k: u32) -> u32 { return replica * PART_STRIDE + k; }
+fn box_lengths() -> vec3<f32> { return tc.boxes[replica].xyz; }
+fn status_word() -> u32 { return aux_at(tc.work3.z); }
+fn rebuild_word() -> u32 { return aux_at(tc.work3.w); }
 
 const U32MAX: u32 = 4294967295u;
 const COULOMB: f32 = 332.063713299;
@@ -86,10 +125,11 @@ fn n_blocks() -> u32 { return tc.sizes.y; }
 fn wide_index(group: vec3<u32>) -> u32 { return group.x + group.y * WIDE; }
 
 fn min_image(d: vec3<f32>) -> vec3<f32> {
-  return d - tc.box_.xyz * round(d / tc.box_.xyz);
+  let l = box_lengths();
+  return d - l * round(d / l);
 }
 
-fn position(atom: u32) -> vec3<f32> { return sys[2u * atom + 1u].xyz; }
+fn position(atom: u32) -> vec3<f32> { return sys[sys_at(2u * atom + 1u)].xyz; }
 
 // Degree-15 polynomial by Estrin's scheme, operation for operation the CPU
 // cluster kernel's `ewald_polynomial`.
@@ -110,11 +150,11 @@ fn estrin16(c0: vec4<f32>, c1: vec4<f32>, c2: vec4<f32>, c3: vec4<f32>, u: f32) 
 // may rewrite the whole vector, so two invocations writing different
 // components of one vec4 race, and on Metal the loser's slot is lost. Each
 // atom's element is written whole by the one invocation that owns the atom.
-fn sorted_idx(slot: u32) -> u32 { return 2u * n_blocks() + slot; }
-fn rank_idx(atom: u32) -> u32 { return 34u * n_blocks() + atom; }
+fn sorted_idx(slot: u32) -> u32 { return blocks_at(2u * n_blocks() + slot); }
+fn rank_idx(atom: u32) -> u32 { return blocks_at(34u * n_blocks() + atom); }
 fn rank_of(atom: u32) -> u32 { return bitcast<u32>(blocks[rank_idx(atom)].x); }
 
-fn order_at(slot: u32) -> u32 { return atomicLoad(&work[tc.work.x + slot]); }
+fn order_at(slot: u32) -> u32 { return atomicLoad(&work[work_at(tc.work.x + slot)]); }
 
 // ---------------------------------------------------------------------------
 // 64-bit fixed point in two u32 words: value = (hi:lo) * 2^-32, truncated
@@ -134,29 +174,48 @@ fn f32_from_fixed(lo: u32, hi: u32) -> f32 {
   return f32(bitcast<i32>(hi)) + f32(lo) * 2.3283064365386963e-10;
 }
 
+// The words hold values in (-2^31, 2^31) (kcal/mol, or kcal/mol/A for a
+// gradient). A term or a running sum beyond that would saturate or wrap
+// around into a wrong value of either sign, which a minimiser takes for a
+// real one (a clash at 1e11 kcal/mol read as -2.1e9); such an evaluation is
+// flagged instead, and the host refuses it.
 fn acc_add(word: u32, v: f32) {
   if (v == 0.0) { return; }
+  if (!(abs(v) < 2147483520.0)) {
+    atomicStore(&aux[status_word()], STATUS_FIXED_RANGE);
+    return;
+  }
   let x = fixed_from_f32(v);
-  let old = atomicAdd(&acc[word], x.x);
+  let old = atomicAdd(&acc[acc_at(word)], x.x);
   let carry = select(0u, 1u, old + x.x < old);
   let hi = x.y + carry;
-  if (hi != 0u) { atomicAdd(&acc[word + 1u], hi); }
+  if (hi != 0u) {
+    // Signed overflow of the high word: both operands of one sign and a
+    // result of the other. (A sum that passes the limit on its way to a
+    // representable total is flagged too; no physical total comes near.)
+    let before = atomicAdd(&acc[acc_at(word) + 1u], hi);
+    let after = before + hi;
+    if (((before ^ hi) & 0x80000000u) == 0u && ((before ^ after) & 0x80000000u) != 0u) {
+      atomicStore(&aux[status_word()], STATUS_FIXED_RANGE);
+    }
+  }
 }
 
 fn acc_read(word: u32) -> f32 {
-  return f32_from_fixed(atomicLoad(&acc[word]), atomicLoad(&acc[word + 1u]));
+  return f32_from_fixed(atomicLoad(&acc[acc_at(word)]), atomicLoad(&acc[acc_at(word) + 1u]));
 }
 
 fn acc_clear(word: u32) {
-  atomicStore(&acc[word], 0u);
-  atomicStore(&acc[word + 1u], 0u);
+  atomicStore(&acc[acc_at(word)], 0u);
+  atomicStore(&acc[acc_at(word) + 1u], 0u);
 }
 
 const STATUS_NONFINITE: u32 = 4u;
+const STATUS_FIXED_RANGE: u32 = 11u;
 
 fn add_gradient(atom: u32, g: vec3<f32>) {
   if (!all(abs(g) < vec3<f32>(1e18))) {
-    atomicStore(&aux[tc.work3.z], STATUS_NONFINITE);
+    atomicStore(&aux[status_word()], STATUS_NONFINITE);
     return;
   }
   acc_add(6u * atom, g.x);
@@ -174,42 +233,60 @@ fn energy_word(slot: u32) -> u32 { return 6u * n_atoms() + 2u * slot; }
 
 @compute @workgroup_size(128)
 fn check_rebuild(@builtin(global_invocation_id) id: vec3<u32>) {
+  enter(id.z);
   let i = id.x;
   if (i >= n_atoms()) { return; }
   let p = position(i);
   if (!all(abs(p) < vec3<f32>(1e20))) {
-    atomicStore(&aux[tc.work3.z], STATUS_NONFINITE);
+    atomicStore(&aux[status_word()], STATUS_NONFINITE);
     return;
   }
-  if (atomicLoad(&aux[tc.work3.w]) != 0u) { return; }
-  let k = tc.work3.x + 3u * i;
+  if (atomicLoad(&aux[rebuild_word()]) != 0u) { return; }
+  let k = work_at(tc.work3.x + 3u * i);
   let r = bitcast<vec3<f32>>(vec3<u32>(
     atomicLoad(&work[k]), atomicLoad(&work[k + 1u]), atomicLoad(&work[k + 2u])));
   let d = min_image(p - r);
-  if (dot(d, d) >= tc.rf.w * tc.rf.w) { atomicStore(&aux[tc.work3.w], 1u); }
+  if (dot(d, d) >= tc.rf.w * tc.rf.w) { atomicStore(&aux[rebuild_word()], 1u); }
 }
 
-fn counter_idx(slot: u32) -> u32 { return tc.work3.y + slot; }
+fn counter_idx(slot: u32) -> u32 { return work_at(tc.work3.y + slot); }
 // counters: 1 tile overflow.
 
-fn write_args(stage: u32, groups: u32) {
+fn write_args(stage: u32, groups: u32, replicas: u32) {
   let x = min(groups, WIDE);
   args[3u * stage] = x;
   args[3u * stage + 1u] = select(1u, (groups + WIDE - 1u) / WIDE, groups > WIDE);
-  args[3u * stage + 2u] = 1u;
+  args[3u * stage + 2u] = replicas;
   if (groups == 0u) { args[3u * stage + 1u] = 1u; }
 }
 
 // Indirect stages: 0 block bounds, 1 tile build, 2 far exclusions, 3 finish.
 // The spatial resort is scheduled by the host on a fixed step cadence and
 // always forces a rebuild, so only the rebuild depends on the device flag.
+// A batch dispatches the stages for every replica when any one of them
+// rebuilds; the workgroups of the others leave at once (`keeps_list`).
 @compute @workgroup_size(1)
 fn prepare_args() {
-  let rebuild = atomicLoad(&aux[tc.work3.w]) != 0u;
-  write_args(0u, select(0u, n_blocks(), rebuild));
-  write_args(1u, select(0u, n_blocks(), rebuild));
-  write_args(2u, select(0u, tc.dyn_terms.w, rebuild));
-  write_args(3u, select(0u, 1u, rebuild));
+  var rebuild = false;
+  for (var r = 0u; r < REPLICAS; r++) {
+    rebuild = rebuild || atomicLoad(&aux[r * AUX_STRIDE + tc.work3.w]) != 0u;
+  }
+  let replicas = select(1u, REPLICAS, rebuild);
+  write_args(0u, select(0u, n_blocks(), rebuild), replicas);
+  write_args(1u, select(0u, n_blocks(), rebuild), replicas);
+  write_args(2u, select(0u, tc.dyn_terms.w, rebuild), replicas);
+  write_args(3u, select(0u, 1u, rebuild), replicas);
+}
+
+var<workgroup> list_flag: u32;
+
+// Whether this workgroup's replica keeps its pair list in a rebuild stage
+// that another replica needs. Every invocation calls it in uniform control
+// flow; one system never gets here without its flag set.
+fn keeps_list(lid: u32) -> bool {
+  if (REPLICAS == 1u) { return false; }
+  if (lid == 0u) { list_flag = atomicLoad(&aux[rebuild_word()]); }
+  return workgroupUniformLoad(&list_flag) == 0u;
 }
 
 // ---------------------------------------------------------------------------
@@ -256,27 +333,32 @@ fn hilbert_index(cell: vec3<u32>, bits: u32) -> u32 {
 }
 
 fn bucket_of(p: vec3<f32>) -> u32 {
-  let l = tc.box_.xyz;
+  let l = box_lengths();
   let w = p - l * floor(p / l);
   let g = f32(tc.grid.x);
   let c = vec3<u32>(clamp(floor(w * g / l), vec3<f32>(0.0), vec3<f32>(g - 1.0)));
-  return hilbert_index(c, tc.grid.y);
+  // Bounded whatever a non-finite position does to the clamp: the bucket
+  // indexes this replica's counts, and a batch holds other replicas' next
+  // to them (a valid cell's index is always below the bucket count).
+  return min(hilbert_index(c, tc.grid.y), tc.grid.w - 1u);
 }
 
 // A resort changes block membership, so it always forces a list rebuild.
 @compute @workgroup_size(128)
 fn bucket_clear(@builtin(global_invocation_id) id: vec3<u32>) {
-  if (id.x == 0u) { atomicStore(&aux[tc.work3.w], 1u); }
-  if (id.x < tc.grid.w) { atomicStore(&work[tc.work.z + id.x], 0u); }
+  enter(id.z);
+  if (id.x == 0u) { atomicStore(&aux[rebuild_word()], 1u); }
+  if (id.x < tc.grid.w) { atomicStore(&work[work_at(tc.work.z + id.x)], 0u); }
 }
 
 @compute @workgroup_size(128)
 fn bucket_count(@builtin(global_invocation_id) id: vec3<u32>) {
+  enter(id.z);
   let i = id.x;
   if (i >= n_atoms()) { return; }
   let b = bucket_of(position(i));
-  atomicStore(&work[tc.work.y + i], b);
-  atomicAdd(&work[tc.work.z + b], 1u);
+  atomicStore(&work[work_at(tc.work.y + i)], b);
+  atomicAdd(&work[work_at(tc.work.z + b)], 1u);
 }
 
 var<workgroup> scan_tmp: array<u32, 256>;
@@ -297,33 +379,35 @@ fn scan256(lid: u32, value: u32) -> u32 {
 // Exclusive prefix of the bucket counts, 1024 buckets per workgroup.
 @compute @workgroup_size(256)
 fn scan_local(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+  enter(group.z);
   let buckets = tc.grid.w;
   let base = (group.x * 256u + lid) * 4u;
   var local: array<u32, 4>;
   var sum = 0u;
   for (var k = 0u; k < 4u; k++) {
     var count = 0u;
-    if (base + k < buckets) { count = atomicLoad(&work[tc.work.z + base + k]); }
+    if (base + k < buckets) { count = atomicLoad(&work[work_at(tc.work.z + base + k)]); }
     local[k] = sum;
     sum += count;
   }
   let inclusive = scan256(lid, sum);
   let exclusive = inclusive - sum;
   for (var k = 0u; k < 4u; k++) {
-    if (base + k < buckets) { atomicStore(&work[tc.work.w + base + k], exclusive + local[k]); }
+    if (base + k < buckets) { atomicStore(&work[work_at(tc.work.w + base + k)], exclusive + local[k]); }
   }
-  if (lid == 255u) { atomicStore(&work[tc.work2.x + group.x], inclusive); }
+  if (lid == 255u) { atomicStore(&work[work_at(tc.work2.x + group.x)], inclusive); }
 }
 
 @compute @workgroup_size(256)
-fn scan_partials(@builtin(local_invocation_index) lid: u32) {
+fn scan_partials(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+  enter(group.z);
   let groups = tc.dyn_terms.z;
   var local: array<u32, 8>;
   var sum = 0u;
   for (var k = 0u; k < 8u; k++) {
     let index = lid * 8u + k;
     var value = 0u;
-    if (index < groups) { value = atomicLoad(&work[tc.work2.x + index]); }
+    if (index < groups) { value = atomicLoad(&work[work_at(tc.work2.x + index)]); }
     local[k] = sum;
     sum += value;
   }
@@ -331,52 +415,55 @@ fn scan_partials(@builtin(local_invocation_index) lid: u32) {
   let exclusive = inclusive - sum;
   for (var k = 0u; k < 8u; k++) {
     let index = lid * 8u + k;
-    if (index < groups) { atomicStore(&work[tc.work2.x + index], exclusive + local[k]); }
+    if (index < groups) { atomicStore(&work[work_at(tc.work2.x + index)], exclusive + local[k]); }
   }
-  if (lid == 255u) { atomicStore(&work[tc.work.w + tc.grid.w], inclusive); }
+  if (lid == 255u) { atomicStore(&work[work_at(tc.work.w + tc.grid.w)], inclusive); }
 }
 
 @compute @workgroup_size(256)
 fn scan_add(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
-  let offset = atomicLoad(&work[tc.work2.x + group.x]);
+  enter(group.z);
+  let offset = atomicLoad(&work[work_at(tc.work2.x + group.x)]);
   let base = (group.x * 256u + lid) * 4u;
   for (var k = 0u; k < 4u; k++) {
-    if (base + k < tc.grid.w) { atomicAdd(&work[tc.work.w + base + k], offset); }
+    if (base + k < tc.grid.w) { atomicAdd(&work[work_at(tc.work.w + base + k)], offset); }
   }
 }
 
 @compute @workgroup_size(128)
 fn bucket_scatter(@builtin(global_invocation_id) id: vec3<u32>) {
+  enter(id.z);
   let i = id.x;
   if (i >= n_atoms()) { return; }
-  let b = atomicLoad(&work[tc.work.y + i]);
-  let slot = atomicLoad(&work[tc.work.w + b]) + atomicSub(&work[tc.work.z + b], 1u) - 1u;
-  atomicStore(&work[tc.work.x + slot], i);
+  let b = atomicLoad(&work[work_at(tc.work.y + i)]);
+  let slot = atomicLoad(&work[work_at(tc.work.w + b)]) + atomicSub(&work[work_at(tc.work.z + b)], 1u) - 1u;
+  atomicStore(&work[work_at(tc.work.x + slot)], i);
 }
 
 // Scatter order within a cell depends on atomic timing; restoring ascending
 // atom index makes the final order a pure function of the positions.
 @compute @workgroup_size(128)
 fn bucket_order(@builtin(global_invocation_id) id: vec3<u32>) {
+  enter(id.z);
   let b = id.x;
   if (b >= tc.grid.w) { return; }
-  let start = atomicLoad(&work[tc.work.w + b]);
-  let end = atomicLoad(&work[tc.work.w + b + 1u]);
+  let start = atomicLoad(&work[work_at(tc.work.w + b)]);
+  let end = atomicLoad(&work[work_at(tc.work.w + b + 1u)]);
   // Physical cells hold a few atoms. Only pathological inputs (many
   // coincident atoms) exceed this bound; they keep scatter order rather than
   // risk a quadratic sort tripping a device watchdog.
   if (end - start > 256u) { return; }
   for (var k = start + 1u; k < end; k++) {
-    let value = atomicLoad(&work[tc.work.x + k]);
+    let value = atomicLoad(&work[work_at(tc.work.x + k)]);
     var m = k;
     loop {
       if (m <= start) { break; }
-      let previous = atomicLoad(&work[tc.work.x + m - 1u]);
+      let previous = atomicLoad(&work[work_at(tc.work.x + m - 1u)]);
       if (previous <= value) { break; }
-      atomicStore(&work[tc.work.x + m], previous);
+      atomicStore(&work[work_at(tc.work.x + m)], previous);
       m -= 1u;
     }
-    atomicStore(&work[tc.work.x + m], value);
+    atomicStore(&work[work_at(tc.work.x + m)], value);
   }
 }
 
@@ -389,6 +476,8 @@ var<workgroup> bb_high: array<vec3<f32>, 32>;
 
 @compute @workgroup_size(32)
 fn block_bounds(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+  enter(group.z);
+  if (keeps_list(lid)) { return; }
   let block = wide_index(group);
   if (block >= n_blocks()) { return; }
   let anchor = position(order_at(32u * block));
@@ -402,7 +491,7 @@ fn block_bounds(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocati
     low = relative;
     high = relative;
     let bits = bitcast<vec3<u32>>(p);
-    let k = tc.work3.x + 3u * atom;
+    let k = work_at(tc.work3.x + 3u * atom);
     atomicStore(&work[k], bits.x);
     atomicStore(&work[k + 1u], bits.y);
     atomicStore(&work[k + 2u], bits.z);
@@ -427,9 +516,9 @@ fn block_bounds(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocati
     let center = anchor + 0.5 * (bb_low[0] + bb_high[0]);
     let half_extent = 0.5 * (bb_high[0] - bb_low[0]);
     let reach = half_extent + vec3<f32>(tc.box_.w + tc.rf.w);
-    let per_pair = any(reach >= 0.5 * tc.box_.xyz);
-    blocks[2u * block] = vec4<f32>(center, select(0.0, 1.0, per_pair));
-    blocks[2u * block + 1u] = vec4<f32>(half_extent, 0.0);
+    let per_pair = any(reach >= 0.5 * box_lengths());
+    blocks[blocks_at(2u * block)] = vec4<f32>(center, select(0.0, 1.0, per_pair));
+    blocks[blocks_at(2u * block + 1u)] = vec4<f32>(half_extent, 0.0);
   }
 }
 
@@ -469,20 +558,20 @@ fn ballot64(lid: u32, flag: bool) -> vec2<u32> {
 
 fn box_gap2(a: u32, b: u32) -> f32 {
   let gap = max(
-    abs(min_image(blocks[2u * a].xyz - blocks[2u * b].xyz))
-      - blocks[2u * a + 1u].xyz - blocks[2u * b + 1u].xyz,
+    abs(min_image(blocks[blocks_at(2u * a)].xyz - blocks[blocks_at(2u * b)].xyz))
+      - blocks[blocks_at(2u * a + 1u)].xyz - blocks[blocks_at(2u * b + 1u)].xyz,
     vec3<f32>(0.0));
   return dot(gap, gap);
 }
 
 fn atom_gap2(block: u32, p: vec3<f32>) -> f32 {
-  let gap = max(abs(min_image(p - blocks[2u * block].xyz)) - blocks[2u * block + 1u].xyz,
+  let gap = max(abs(min_image(p - blocks[blocks_at(2u * block)].xyz)) - blocks[blocks_at(2u * block + 1u)].xyz,
     vec3<f32>(0.0));
   return dot(gap, gap);
 }
 
-fn tile_atom_idx(tile: u32, slot: u32) -> u32 { return tc.work2.z + 32u * tile + slot; }
-fn tile_mask_idx(tile: u32, slot: u32) -> u32 { return tc.work2.w + 32u * tile + slot; }
+fn tile_atom_idx(tile: u32, slot: u32) -> u32 { return work_at(tc.work2.z + 32u * tile + slot); }
+fn tile_mask_idx(tile: u32, slot: u32) -> u32 { return work_at(tc.work2.w + 32u * tile + slot); }
 
 var<workgroup> tb_block_atom: array<u32, 32>;
 var<workgroup> tb_block_window: array<vec2<u32>, 32>;
@@ -530,6 +619,8 @@ fn clear_window_exclusions(partner: u32, tile: u32, slot: u32) {
 // commutative, so the lists are a pure function of the rebuild positions.
 @compute @workgroup_size(64)
 fn tile_build(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+  enter(group.z);
+  if (keeps_list(lid)) { return; }
   let block = wide_index(group);
   if (block >= n_blocks()) { return; }
   let blocks_total = n_blocks();
@@ -609,8 +700,8 @@ fn tile_build(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation
     if (lid == 0u) { atomicStore(&work[counter_idx(1u)], 1u); }
   }
   if (lid == 0u) {
-    atomicStore(&work[tc.work2.y + 2u * block], start);
-    atomicStore(&work[tc.work2.y + 2u * block + 1u], tiles);
+    atomicStore(&work[work_at(tc.work2.y + 2u * block)], start);
+    atomicStore(&work[work_at(tc.work2.y + 2u * block + 1u)], tiles);
   }
   if (tiles == 0u) { return; }
   for (var slot = total + lid; slot < 32u * (tiles - 1u); slot += 64u) {
@@ -645,14 +736,16 @@ fn tile_build(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation
 // scans a's block tiles for c and clears that slot in a's row.
 @compute @workgroup_size(64)
 fn far_exclusions(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+  enter(group.z);
+  if (keeps_list(lid)) { return; }
   let index = wide_index(group);
   if (index >= tc.dyn_terms.w) { return; }
   let pair = bitcast<vec2<u32>>(atoms[tc.sizes.w + index].xy);
   let rank = rank_of(pair.x);
   let block = rank / 32u;
   let row = rank % 32u;
-  let start = atomicLoad(&work[tc.work2.y + 2u * block]);
-  let tiles = atomicLoad(&work[tc.work2.y + 2u * block + 1u]);
+  let start = atomicLoad(&work[work_at(tc.work2.y + 2u * block)]);
+  let tiles = atomicLoad(&work[work_at(tc.work2.y + 2u * block + 1u)]);
   for (var slot = lid; slot < 32u * tiles; slot += 64u) {
     if (atomicLoad(&work[tile_atom_idx(start, slot)]) == pair.y) {
       atomicAnd(&work[tile_mask_idx(start + slot / 32u, row)], ~(1u << (slot % 32u)));
@@ -663,15 +756,19 @@ fn far_exclusions(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invoca
 // An overflowed list stays dirty, so a retry cannot reuse partial tiles; the
 // sticky capacity status reaches the host at its next poll.
 @compute @workgroup_size(1)
-fn finish_rebuild() {
+fn finish_rebuild(@builtin(workgroup_id) group: vec3<u32>) {
+  enter(group.z);
+  // A replica that keeps its list (one system is only dispatched here when
+  // its flag is set).
+  if (REPLICAS > 1u && atomicLoad(&aux[rebuild_word()]) == 0u) { return; }
   let overflow = atomicLoad(&work[counter_idx(1u)]) != 0u;
   atomicStore(&work[counter_idx(1u)], 0u);
   if (overflow) {
-    if (atomicLoad(&aux[tc.work3.z]) == 0u) { atomicStore(&aux[tc.work3.z], 3u); }
+    if (atomicLoad(&aux[status_word()]) == 0u) { atomicStore(&aux[status_word()], 3u); }
     return;
   }
-  atomicStore(&aux[tc.work3.w], 0u);
-  atomicAdd(&aux[tc.work3.w + 1u], 1u);
+  atomicStore(&aux[rebuild_word()], 0u);
+  atomicAdd(&aux[rebuild_word() + 1u], 1u);
 }
 
 // ---------------------------------------------------------------------------
@@ -689,18 +786,25 @@ var<workgroup> pair_red2: array<vec4<f32>, 128>;
 
 @compute @workgroup_size(128)
 fn nb_tiles(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
-  let block = wide_index(group);
+  enter(group.z);
+  // `tc.grid.z` workgroups may share a block's tiles (tile t goes to
+  // workgroup t mod the count): the first stores the block atoms' gradients
+  // in `pair_grad`, the others for their lanes in `part_grad`.
+  let splits = max(tc.grid.z, 1u);
+  let index = wide_index(group);
+  let block = index / splits;
+  let split = index - block * splits;
   if (block >= n_blocks()) { return; }
   if (lid == 0u) {
-    tile_range = vec2<u32>(work_ro[tc.work2.y + 2u * block], work_ro[tc.work2.y + 2u * block + 1u]);
+    tile_range = vec2<u32>(work_ro[work_at(tc.work2.y + 2u * block)], work_ro[work_at(tc.work2.y + 2u * block + 1u)]);
   }
   let range = workgroupUniformLoad(&tile_range);
   let quarter = lid >> 5u;
   let lane = lid & 31u;
   let base = 32u * quarter;
-  let center = blocks[2u * block].xyz;
-  let per_pair = blocks[2u * block].w != 0.0;
-  let atom = work_ro[tc.work.x + 32u * block + lane];
+  let center = blocks[blocks_at(2u * block)].xyz;
+  let per_pair = blocks[blocks_at(2u * block)].w != 0.0;
+  let atom = work_ro[work_at(tc.work.x + 32u * block + lane)];
   let valid = atom != U32MAX;
   var pi = vec3<f32>(0.0);
   var ai = vec4<f32>(0.0);
@@ -722,9 +826,11 @@ fn nb_tiles(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_i
   var virial = 0.0;
   var pair_virial = 0.0;
   var evaluated = 0.0;
-  let rounds = (range.y + 3u) / 4u;
+  let stride = 4u * splits;
+  var rounds = 0u;
+  if (range.y > split) { rounds = (range.y - split + stride - 1u) / stride; }
   for (var round = 0u; round < rounds; round++) {
-    let t = 4u * round + quarter;
+    let t = split + splits * (4u * round + quarter);
     var mask = 0u;
     var jp = vec4<f32>(0.0);
     var jq = vec4<f32>(0.0);
@@ -787,8 +893,12 @@ fn nb_tiles(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_i
   if (quarter == 0u) {
     let total = ((pair_red[lane] + pair_red[lane + 32u]) + pair_red[lane + 64u]) + pair_red[lane + 96u];
     if (valid) {
-      if (!all(abs(total.xyz) < vec3<f32>(1e18))) { atomicStore(&aux[tc.work3.z], STATUS_NONFINITE); }
-      pair_grad[atom] = vec4<f32>(total.xyz, 0.0);
+      if (!all(abs(total.xyz) < vec3<f32>(1e18))) { atomicStore(&aux[status_word()], STATUS_NONFINITE); }
+      if (split == 0u) {
+        pair_grad[grad_at(atom)] = vec4<f32>(total.xyz, 0.0);
+      } else {
+        part_grad[part_at(32u * (splits * block + split) + lane)] = vec4<f32>(total.xyz, 0.0);
+      }
     }
     if (COMPUTE_ENERGY) {
       pair_red[lane] = vec4<f32>(0.0, 0.0, 0.0, total.w);
@@ -838,6 +948,7 @@ var<workgroup> bonded_red2: array<vec4<f32>, 64>;
 
 @compute @workgroup_size(64)
 fn bonded_terms(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+  enter(group.z);
   let index = wide_index(group) * 64u + lid;
   let exceptions = tc.terms.x;
   let bonds = select(tc.dyn_terms.x, tc.terms.y, INCLUDE_CONSTRAINED);
@@ -868,7 +979,7 @@ fn bonded_terms(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocati
     let t = terms[tc.offsets.x + index - exceptions];
     let a = u32(t.x);
     let b = u32(t.y);
-    let d = bcoords[a].xyz - bcoords[b].xyz;
+    let d = bcoords[bc_at(a)].xyz - bcoords[bc_at(b)].xyz;
     let r = max(length(d), 1e-8);
     let f = 2.0 * t.z * (r - t.w) / r;
     add_gradient(a, f * d);
@@ -882,9 +993,9 @@ fn bonded_terms(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocati
     let a = u32(head.x);
     let c = u32(head.y);
     let b = u32(head.z);
-    let pa = bcoords[a].xyz;
-    let pc = bcoords[c].xyz;
-    let pb = bcoords[b].xyz;
+    let pa = bcoords[bc_at(a)].xyz;
+    let pc = bcoords[bc_at(c)].xyz;
+    let pb = bcoords[bc_at(b)].xyz;
     let u = pa - pc;
     let v = pb - pc;
     let theta = atan2(length(cross(u, v)), dot(u, v));
@@ -903,10 +1014,10 @@ fn bonded_terms(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocati
     let a1 = u32(ids.y);
     let a2 = u32(ids.z);
     let a3 = u32(ids.w);
-    let p0 = bcoords[a0].xyz;
-    let p1 = bcoords[a1].xyz;
-    let p2 = bcoords[a2].xyz;
-    let p3 = bcoords[a3].xyz;
+    let p0 = bcoords[bc_at(a0)].xyz;
+    let p1 = bcoords[bc_at(a1)].xyz;
+    let p2 = bcoords[bc_at(a2)].xyz;
+    let p3 = bcoords[bc_at(a3)].xyz;
     let b0 = p1 - p0;
     let b1 = p2 - p1;
     let b2 = p3 - p2;
@@ -934,7 +1045,7 @@ fn bonded_terms(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocati
     let t = terms[tc.ewald_terms.z + index - exceptions - bonds - angles - torsions];
     let a = u32(t.x);
     let b = u32(t.y);
-    let d = bcoords[a].xyz - bcoords[b].xyz;
+    let d = bcoords[bc_at(a)].xyz - bcoords[bc_at(b)].xyz;
     let r2 = dot(d, d);
     let u = min(r2 * tc.ewald.x - 1.0, 1.0);
     let g = t.z * estrin16(tc.ewald_force[0], tc.ewald_force[1], tc.ewald_force[2], tc.ewald_force[3], u);
@@ -974,11 +1085,21 @@ fn bonded_terms(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocati
 
 @compute @workgroup_size(128)
 fn finalize_forces(@builtin(global_invocation_id) id: vec3<u32>) {
+  enter(id.z);
   let i = id.x;
   let n = n_atoms();
   if (i >= n) { return; }
-  let g = pair_grad[i].xyz
+  var g = pair_grad[grad_at(i)].xyz
     + vec3<f32>(acc_read(6u * i), acc_read(6u * i + 2u), acc_read(6u * i + 4u));
+  // The block-atom parts of the other workgroups of the atom's block, in
+  // workgroup order.
+  let splits = max(tc.grid.z, 1u);
+  if (splits > 1u) {
+    let rank = rank_of(i);
+    for (var w = 1u; w < splits; w++) {
+      g += part_grad[part_at(32u * (splits * (rank / 32u) + w) + rank % 32u)].xyz;
+    }
+  }
   acc_clear(6u * i);
   acc_clear(6u * i + 2u);
   acc_clear(6u * i + 4u);
@@ -989,11 +1110,11 @@ fn finalize_forces(@builtin(global_invocation_id) id: vec3<u32>) {
       e[slot] = acc_read(energy_word(slot));
       acc_clear(energy_word(slot));
     }
-    let overflow = atomicLoad(&aux[tc.work3.z]) != 0u;
-    out[4u * n] = vec4<f32>(e[0], e[1], e[2], select(0.0, 1.0, overflow));
-    out[4u * n + 1u] = vec4<f32>(e[4], 0.0, 0.0, 0.0);
-    out[3u * n] = vec4<f32>(e[5], e[6], e[7], e[8]);
+    let overflow = atomicLoad(&aux[status_word()]) != 0u;
+    out[out_at(4u * n)] = vec4<f32>(e[0], e[1], e[2], select(0.0, 1.0, overflow));
+    out[out_at(4u * n + 1u)] = vec4<f32>(e[4], 0.0, 0.0, 0.0);
+    out[out_at(3u * n)] = vec4<f32>(e[5], e[6], e[7], e[8]);
     w = e[3];
   }
-  out[n + i] = vec4<f32>(g, w);
+  out[out_at(n + i)] = vec4<f32>(g, w);
 }

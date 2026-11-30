@@ -5,12 +5,12 @@ use crate::device::ResidentEvaluator;
 /// Entry points with the global bindings each one statically uses (checked
 /// against naga in the unit tests). Pipelines use automatic layouts.
 pub(crate) const KERNELS: [(&str, &[u32]); 7] = [
-    ("born_tiles", &[0, 1, 2, 8]),
+    ("born_tiles", &[0, 1, 2, 4, 8]),
     ("born_finish", &[0, 1, 6, 8]),
-    ("adjoint_tiles", &[0, 1, 2, 6, 8]),
+    ("adjoint_tiles", &[0, 1, 2, 4, 6, 8]),
     ("adjoint_finish", &[0, 1, 6, 8]),
-    ("gb_tiles", &[0, 1, 2, 5, 6, 8]),
-    ("bonded_terms", &[0, 2, 3, 8, 9]),
+    ("gb_tiles", &[0, 1, 2, 4, 5, 6, 8]),
+    ("bonded_terms", &[0, 2, 3, 4, 8, 9]),
     ("finalize_forces", &[0, 1, 6, 7, 8]),
 ];
 
@@ -33,7 +33,14 @@ impl ImplicitTiles {
         4 * (8 * u64::from(atoms) + 18) + 16
     }
 
-    pub fn new(evaluator: &ResidentEvaluator, atoms: u32, terms: u32) -> Self {
+    /// `status` is the batch status word of the dynamics loop: a sum that
+    /// leaves the fixed-point range sets its bit 1.
+    pub fn new(
+        evaluator: &ResidentEvaluator,
+        status: &wgpu::Buffer,
+        atoms: u32,
+        terms: u32,
+    ) -> Self {
         use wgpu::util::DeviceExt;
         let device = &evaluator.device;
         let acc = device.create_buffer(&wgpu::BufferDescriptor {
@@ -57,12 +64,13 @@ impl ImplicitTiles {
                 1 => evaluator.buffers[1].as_entire_binding(),
                 2 => evaluator.buffers[2].as_entire_binding(),
                 3 => evaluator.buffers[3].as_entire_binding(),
+                4 => status.as_entire_binding(),
                 5 => evaluator.buffers[5].as_entire_binding(),
                 6 => evaluator.buffers[6].as_entire_binding(),
                 7 => evaluator.buffers[7].as_entire_binding(),
                 8 => acc.as_entire_binding(),
                 9 => uniform.as_entire_binding(),
-                _ => unreachable!("implicit_tiles.wgsl declares bindings 0-3 and 5-9"),
+                _ => unreachable!("implicit_tiles.wgsl declares bindings 0-9"),
             }
         };
         let kernels = KERNELS

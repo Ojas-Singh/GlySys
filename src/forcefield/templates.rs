@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use crate::amber_data;
 use crate::model::Vec3;
-use crate::{BuildError, Result};
+use crate::{BuildError, ProteinForceField, Result, WaterModel};
 
 #[derive(Debug, Clone)]
 pub(crate) struct TemplateAtom {
@@ -43,16 +43,33 @@ pub(crate) struct TemplateSet {
     glycam_web: std::collections::HashSet<String>,
     ions: HashMap<String, Template>,
     nucleic: HashMap<String, Template>,
-    tip3p_box: Template,
+    /// The protein libraries alone (central, N- and C-terminal), without
+    /// GLYCAM's amino-acid libraries, for a system that loads no GLYCAM
+    /// residue: GLYCAM's HYP, NHYP and CHYP differ from the protein ones.
+    protein_only: [HashMap<String, Template>; 3],
+    /// The equilibrated box of the water model and its edge lengths in Å.
+    water_box: Template,
+    water_cell: [f64; 3],
 }
 
 impl TemplateSet {
+    /// ff14SB residues and the TIP3P box.
     pub(crate) fn load() -> Result<Self> {
-        let mut central = parse_off(amber_data::AMINO)?;
-        central.extend(parse_off(amber_data::GLYCAM_AMINO)?);
+        Self::load_for(ProteinForceField::Ff14sb, WaterModel::Tip3p)
+    }
+
+    pub(crate) fn load_for(protein: ProteinForceField, water: WaterModel) -> Result<Self> {
+        let mut central = parse_off(match protein {
+            ProteinForceField::Ff14sb => amber_data::AMINO,
+            ProteinForceField::Ff19sb => amber_data::AMINO19,
+        })?;
+        // leaprc.GLYCAM_06j-1 is sourced after the protein leaprc, so its
+        // amino-acid libraries replace the protein libraries' HYP and CHYP.
         let mut n_terminal = parse_off(amber_data::AMINO_N)?;
-        n_terminal.extend(parse_off(amber_data::GLYCAM_AMINO_N)?);
         let mut c_terminal = parse_off(amber_data::AMINO_C)?;
+        let protein_only = [central.clone(), n_terminal.clone(), c_terminal.clone()];
+        central.extend(parse_off(amber_data::GLYCAM_AMINO)?);
+        n_terminal.extend(parse_off(amber_data::GLYCAM_AMINO_N)?);
         c_terminal.extend(parse_off(amber_data::GLYCAM_AMINO_C)?);
         let mut glycans = parse_prep(amber_data::GLYCAM_PREP)?;
         let gag_names = parse_prep(amber_data::GLYCAM_GAG_PREP)?;
@@ -81,12 +98,22 @@ impl TemplateSet {
         let ions = parse_off(amber_data::ATOMIC_IONS)?;
         let mut nucleic = parse_off(amber_data::DNA_OL15)?;
         nucleic.extend(parse_off(amber_data::RNA_OL3)?);
-        let box_templates = parse_off(amber_data::TIP3P_BOX)?;
-        let tip3p_box = box_templates
-            .get("TIP3PBOX")
+        let (box_file, box_name) = match water {
+            WaterModel::Tip3p => (amber_data::TIP3P_BOX, "TIP3PBOX"),
+            WaterModel::Opc => (amber_data::OPC_BOX, "OPCBOX"),
+            WaterModel::Opc3 => (amber_data::OPC3_BOX, "OPC3BOX"),
+            WaterModel::Spce => (amber_data::SPCE_BOX, "SPCBOX"),
+            WaterModel::Tip4pew => (amber_data::TIP4PEW_BOX, "TIP4PEWBOX"),
+        };
+        let box_templates = parse_off(box_file)?;
+        let water_box = box_templates
+            .get(box_name)
             .or_else(|| box_templates.values().next())
             .cloned()
-            .ok_or_else(|| BuildError::ForceField("TIP3P box template is empty".into()))?;
+            .ok_or_else(|| {
+                BuildError::ForceField(format!("{} box template is empty", water.label()))
+            })?;
+        let water_cell = parse_off_bound_box(box_file, box_name)?;
         Ok(Self {
             central,
             n_terminal,
@@ -95,8 +122,34 @@ impl TemplateSet {
             glycam_web,
             ions,
             nucleic,
-            tip3p_box,
+            protein_only,
+            water_box,
+            water_cell,
         })
+    }
+
+    /// The residue for a system that loads GLYCAM's residue libraries
+    /// (`glycam`, as `protein` gives it) or only the protein libraries.
+    pub(crate) fn protein_in_stack(
+        &self,
+        name: &str,
+        n_terminal: bool,
+        c_terminal: bool,
+        glycam: bool,
+    ) -> Option<&Template> {
+        if glycam {
+            return self.protein(name, n_terminal, c_terminal);
+        }
+        let [central, n, c] = &self.protein_only;
+        lookup_protein([central, n, c], name, n_terminal, c_terminal)
+    }
+
+    /// Whether only GLYCAM's amino-acid libraries have this residue (an
+    /// N-terminal HYP: tleap maps it to NHYP, which only GLYCAM defines).
+    pub(crate) fn needs_glycam(&self, name: &str, n_terminal: bool, c_terminal: bool) -> bool {
+        self.protein_in_stack(name, n_terminal, c_terminal, false)
+            .is_none()
+            && self.protein(name, n_terminal, c_terminal).is_some()
     }
 
     pub(crate) fn protein(
@@ -105,21 +158,12 @@ impl TemplateSet {
         n_terminal: bool,
         c_terminal: bool,
     ) -> Option<&Template> {
-        let mapped = match name {
-            "HIS" => "HIE",
-            other => other,
-        };
-        if n_terminal {
-            self.n_terminal
-                .get(mapped)
-                .or_else(|| self.n_terminal.get(&format!("N{mapped}")))
-        } else if c_terminal {
-            self.c_terminal
-                .get(mapped)
-                .or_else(|| self.c_terminal.get(&format!("C{mapped}")))
-        } else {
-            self.central.get(mapped)
-        }
+        lookup_protein(
+            [&self.central, &self.n_terminal, &self.c_terminal],
+            name,
+            n_terminal,
+            c_terminal,
+        )
     }
 
     pub(crate) fn glycan(&self, name: &str) -> Option<&Template> {
@@ -173,8 +217,54 @@ impl TemplateSet {
         self.ions.get(name)
     }
 
-    pub(crate) fn tip3p_box(&self) -> &Template {
-        &self.tip3p_box
+    /// The water model's equilibrated box (Amber's TIP3PBOX, OPCBOX, ...)
+    /// and its edge lengths in Å.
+    pub(crate) fn water_box(&self) -> (&Template, [f64; 3]) {
+        (&self.water_box, self.water_cell)
+    }
+}
+
+fn lookup_protein<'a>(
+    [central, n_terminal_set, c_terminal_set]: [&'a HashMap<String, Template>; 3],
+    name: &str,
+    n_terminal: bool,
+    c_terminal: bool,
+) -> Option<&'a Template> {
+    let mapped = match name {
+        "HIS" => "HIE",
+        other => other,
+    };
+    if n_terminal {
+        n_terminal_set
+            .get(mapped)
+            .or_else(|| n_terminal_set.get(&format!("N{mapped}")))
+    } else if c_terminal {
+        c_terminal_set
+            .get(mapped)
+            .or_else(|| c_terminal_set.get(&format!("C{mapped}")))
+    } else {
+        central.get(mapped)
+    }
+}
+
+/// Edge lengths of an OFF unit's periodic box (`boundbox`: a flag, the box
+/// angle, then the three lengths).
+fn parse_off_bound_box(contents: &str, name: &str) -> Result<[f64; 3]> {
+    let header = format!("!entry.{name}.unit.boundbox ");
+    let values = contents
+        .lines()
+        .skip_while(|line| !line.starts_with(&header))
+        .skip(1)
+        .take_while(|line| !line.starts_with('!'))
+        .filter_map(|line| line.trim().parse::<f64>().ok())
+        .collect::<Vec<_>>();
+    match values.as_slice() {
+        [flag, _, x, y, z] if *flag > 0.0 && [x, y, z].iter().all(|v| **v > 0.0) => {
+            Ok([*x, *y, *z])
+        }
+        _ => Err(BuildError::ForceField(format!(
+            "{name} has no periodic box"
+        ))),
     }
 }
 
@@ -548,6 +638,10 @@ fn split_amber_fields(line: &str) -> Vec<String> {
 }
 
 fn element_from_type(atom_type: &str) -> u8 {
+    // C0 is Amber's calcium (GLYCAM's CA2 residue), not a carbon.
+    if atom_type == "C0" {
+        return 20;
+    }
     match atom_type.chars().next().unwrap_or('X').to_ascii_uppercase() {
         'H' => 1,
         'C' => 6,
@@ -582,7 +676,49 @@ mod tests {
         assert!(templates.glycan("QYS").is_some());
         assert!(templates.glycan("VYS").is_some());
         assert!(templates.ion("Na+").is_some());
-        assert!(!templates.tip3p_box().atoms.is_empty());
+        assert_eq!(templates.water_box().0.atoms.len(), 3 * 216);
+        assert_eq!(templates.water_box().1, [18.774_349; 3]);
+    }
+
+    #[test]
+    fn ff19sb_and_water_model_libraries() {
+        let templates = TemplateSet::load_for(ProteinForceField::Ff19sb, WaterModel::Opc).unwrap();
+        let ala = templates.protein("ALA", false, false).unwrap();
+        assert_eq!(ala.atom("CA").unwrap().1.atom_type, "XC");
+        // termini come from the ff14SB libraries in ff19SB as well
+        let nala = templates.protein("ALA", true, false).unwrap();
+        assert_eq!(nala.atom("CA").unwrap().1.atom_type, "CX");
+        // GLYCAM's HYP replaces amino19's only where GLYCAM is loaded
+        let hyp = |glycam| {
+            templates
+                .protein_in_stack("HYP", false, false, glycam)
+                .unwrap()
+                .atom("CA")
+                .unwrap()
+                .1
+                .atom_type
+                .clone()
+        };
+        assert_eq!((hyp(false).as_str(), hyp(true).as_str()), ("XC", "CX"));
+        // C-terminal HYP: aminoct12's without GLYCAM, GLYCAM's with it;
+        // N-terminal HYP only GLYCAM has
+        let chyp = |glycam| {
+            templates
+                .protein_in_stack("HYP", false, true, glycam)
+                .unwrap()
+                .atom("CD")
+                .unwrap()
+                .1
+                .charge
+        };
+        assert_ne!(chyp(false), chyp(true));
+        assert!(templates.needs_glycam("HYP", true, false));
+        assert!(!templates.needs_glycam("HYP", false, true));
+        assert!(!templates.needs_glycam("ALA", true, false));
+        let (water, cell) = templates.water_box();
+        assert_eq!(water.atoms.len(), 4 * 216);
+        assert_eq!(cell, [18.864844, 18.478108, 19.006241]);
+        assert_eq!(water.atoms[3].atom_type, "EP");
     }
 
     /// PREP internal coordinates must rebuild real molecules: every bond,
@@ -614,5 +750,48 @@ mod tests {
             bad.len(),
             &bad[..bad.len().min(8)]
         );
+    }
+
+    /// Every mass a template atom gets (its type's mass in the parameter
+    /// files, else its element's) is its element's standard atomic weight,
+    /// to the rounding of the Amber files: ff14SB, GLYCAM06j-1, OL15/OL3,
+    /// TIP3P and the ion sets.
+    #[test]
+    fn template_masses_are_standard_atomic_weights() {
+        let templates = TemplateSet::load().unwrap();
+        let parameters = crate::forcefield::ParameterSet::load().unwrap();
+        let mut worst = (0.0f64, String::new());
+        let all = templates
+            .central
+            .values()
+            .chain(templates.n_terminal.values())
+            .chain(templates.c_terminal.values())
+            .chain(templates.glycans.values())
+            .chain(templates.ions.values())
+            .chain(templates.nucleic.values())
+            .chain(std::iter::once(&templates.water_box));
+        let mut checked = 0;
+        for template in all {
+            for atom in &template.atoms {
+                let mass = parameters.mass(&atom.atom_type, atom.element);
+                let standard = crate::elements::standard_atomic_weight(atom.element)
+                    .unwrap_or_else(|| {
+                        panic!("{} {} element {}", template.name, atom.name, atom.element)
+                    });
+                let deviation = (mass - standard).abs() / standard;
+                if deviation > worst.0 {
+                    worst = (
+                        deviation,
+                        format!(
+                            "{} {} {} {mass} vs {standard}",
+                            template.name, atom.name, atom.atom_type
+                        ),
+                    );
+                }
+                checked += 1;
+            }
+        }
+        assert!(checked > 10_000, "{checked}");
+        assert!(worst.0 < 1.0e-3, "{worst:?}");
     }
 }

@@ -412,6 +412,7 @@ impl ResidentEvaluator {
                 count * 16,
             );
         }
+        crate::make_copies_host_visible(&mut encoder, &self.staging);
         self.queue.submit([encoder.finish()]);
         if let Some(e) = crate::pop_error_scope(&self.device).await {
             return Err(Error::Execution(e.to_string()));

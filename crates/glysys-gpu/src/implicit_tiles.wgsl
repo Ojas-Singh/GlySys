@@ -25,6 +25,9 @@ struct Special { other: u32, scee: f32, scnb: f32, spare: u32 }
 @group(0) @binding(1) var<storage, read> atoms: array<Atom>;
 @group(0) @binding(2) var<storage, read> coordinates: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read> terms: array<Term>;
+// The batch status word of `dynamics.wgsl` (its `invalid`): bit 1 says a sum
+// left the fixed-point range.
+@group(0) @binding(4) var<storage, read_write> status: atomic<u32>;
 @group(0) @binding(5) var<storage, read> specials: array<Special>;
 @group(0) @binding(6) var<storage, read_write> born: array<vec4<f32>>;
 @group(0) @binding(7) var<storage, read_write> output: array<vec4<f32>>;
@@ -57,13 +60,32 @@ fn f32_from_fixed(lo: u32, hi: u32) -> f32 {
   return f32(bitcast<i32>(hi)) + f32(lo) * 2.3283064365386963e-10;
 }
 
+// The words hold values in (-2^31, 2^31) (kcal/mol, kcal/mol/A, or a Born
+// integral). A term or a running sum beyond that would saturate or wrap
+// around into a wrong value of either sign; it is flagged instead (status
+// bit 1), and the host refuses the batch, as the explicit tile engine does
+// (`pbc_tiles.wgsl`, status 11).
+const STATUS_FIXED_RANGE: u32 = 2u;
+
 fn acc_add(word: u32, v: f32) {
   if (v == 0.0) { return; }
+  if (!(abs(v) < 2147483520.0)) {
+    atomicOr(&status, STATUS_FIXED_RANGE);
+    return;
+  }
   let x = fixed_from_f32(v);
   let old = atomicAdd(&acc[word], x.x);
   let carry = select(0u, 1u, old + x.x < old);
   let hi = x.y + carry;
-  if (hi != 0u) { atomicAdd(&acc[word + 1u], hi); }
+  if (hi != 0u) {
+    // Signed overflow of the high word: both operands of one sign and a
+    // result of the other.
+    let before = atomicAdd(&acc[word + 1u], hi);
+    let after = before + hi;
+    if (((before ^ hi) & 0x80000000u) == 0u && ((before ^ after) & 0x80000000u) != 0u) {
+      atomicOr(&status, STATUS_FIXED_RANGE);
+    }
+  }
 }
 
 fn acc_take(word: u32) -> f32 {

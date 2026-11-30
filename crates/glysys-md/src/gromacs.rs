@@ -18,7 +18,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use glysys_dynamics::{
     ConstraintModel, ElectrostaticsModel, Ensemble, PressureCoupling, SimulationProtocol,
-    SimulationStage, SolventModel, Thermostat, ThermostatGroup,
+    SimulationStage, SolventModel, Thermostat, ThermostatGroup, coupling,
 };
 use serde::Serialize;
 
@@ -51,7 +51,8 @@ pub struct ResolvedMdp {
     pub com_mode: String,
     pub com_groups: Vec<String>,
     /// `nsttcouple`, `nstpcouple` and `nstcomm` when the file sets them
-    /// (GROMACS' own defaults apply otherwise).
+    /// (GROMACS' own defaults apply otherwise; the protocol of a recipe
+    /// carries the coupling intervals grompp would choose).
     pub temperature_coupling_interval_steps: Option<usize>,
     pub pressure_coupling_interval_steps: Option<usize>,
     pub com_removal_interval_steps: Option<usize>,
@@ -60,6 +61,11 @@ pub struct ResolvedMdp {
     pub fourier_spacing_angstrom: Option<f64>,
     pub pme_order: Option<usize>,
     pub ewald_tolerance: Option<f64>,
+    /// `mass-repartition-factor` (GROMACS 2024+) when it is above 1: every
+    /// atom lighter than this multiple of the lightest mass (the 1.008 Da
+    /// hydrogens, water included) is brought up to it, the heavy atom it is
+    /// bonded to giving the difference.
+    pub mass_repartition_factor: Option<f64>,
     /// Every parsed key/value is retained for audit output.  This makes a
     /// resolved run reproducible without depending on the source file later.
     pub raw: BTreeMap<String, String>,
@@ -336,6 +342,13 @@ pub fn parse(path: &Path) -> Result<ResolvedMdp> {
     let fourier_spacing_angstrom = optional_f64(&raw, "fourierspacing")?.map(|nm| nm * 10.0);
     let pme_order = optional_interval(&raw, "pme-order")?;
     let ewald_tolerance = optional_f64(&raw, "ewald-rtol")?;
+    let mass_repartition_factor = match optional_f64(&raw, "mass-repartition-factor")? {
+        Some(factor) if !factor.is_finite() || factor < 1. => {
+            bail!("mass-repartition-factor must be at least 1, as GROMACS requires")
+        }
+        Some(factor) if factor > 1. => Some(factor),
+        _ => None,
+    };
     Ok(ResolvedMdp {
         source: path.display().to_string(),
         integrator,
@@ -368,6 +381,7 @@ pub fn parse(path: &Path) -> Result<ResolvedMdp> {
         fourier_spacing_angstrom,
         pme_order,
         ewald_tolerance,
+        mass_repartition_factor,
         raw,
     })
 }
@@ -395,10 +409,11 @@ pub fn recipe(
                 == last.temperature_coupling_interval_steps
             && stage.fourier_spacing_angstrom == last.fourier_spacing_angstrom
             && stage.pme_order == last.pme_order
-            && stage.ewald_tolerance == last.ewald_tolerance;
+            && stage.ewald_tolerance == last.ewald_tolerance
+            && stage.mass_repartition_factor == last.mass_repartition_factor;
         if !same {
             bail!(
-                "{} and {} differ in time step, cutoff, PME or temperature-coupling settings; one run keeps one model",
+                "{} and {} differ in time step, cutoff, PME, temperature-coupling or mass-repartitioning settings; one run keeps one model",
                 stage.source,
                 last.source
             );
@@ -424,8 +439,24 @@ pub fn recipe(
         }
     }
     let timestep_fs = last.timestep_ps * 1000.0;
-    if !timestep_fs.is_finite() || timestep_fs > 2.0 {
-        bail!("GOTW timestep {timestep_fs:.6} fs exceeds GlySys's validated 2 fs limit");
+    // 2 fs with h-bond constraints; up to 4 fs once the hydrogens carry
+    // three times their mass (GROMACS: "a factor of 3 will usually enable a
+    // time step of 4 fs"), from this file's mass-repartition-factor or from
+    // a box prepared with `--hmr`. The engine checks the masses of the box
+    // (`timestep_limit_fs`) and refuses 4 fs with light hydrogens.
+    let limit_fs = glysys_dynamics::MAX_EXPLICIT_TIMESTEP_FS;
+    if !timestep_fs.is_finite() || timestep_fs > limit_fs * (1. + 1e-9) {
+        bail!("GOTW timestep {timestep_fs:.6} fs exceeds GlySys's validated {limit_fs} fs limit");
+    }
+    if timestep_fs > 2.0 * (1. + 1e-9)
+        && last
+            .mass_repartition_factor
+            .is_some_and(|factor| factor < 3. - 1e-9)
+    {
+        bail!(
+            "a {timestep_fs} fs time step needs mass-repartition-factor = 3 or more, not {}",
+            last.mass_repartition_factor.unwrap_or(1.)
+        );
     }
     let stage_list: Vec<SimulationStage> = stages
         .iter()
@@ -495,15 +526,37 @@ pub fn recipe(
             .unwrap_or_default(),
         com_mode: Some(last.com_mode.clone()),
         com_groups: last.com_groups.clone(),
-        temperature_coupling_interval: last.temperature_coupling_interval_steps,
-        pressure_coupling_interval: coupled
-            .first()
-            .and_then(|stage| stage.pressure_coupling_interval_steps),
+        // GROMACS' intervals: the file's, or for `-1` (its default) the
+        // ones grompp derives from the coupling times and the time step.
+        temperature_coupling_interval: Some(
+            last.temperature_coupling_interval_steps.unwrap_or_else(|| {
+                let shortest_tau = last
+                    .temperature_tau_ps
+                    .iter()
+                    .copied()
+                    .fold(f64::INFINITY, f64::min);
+                coupling::default_temperature_interval(shortest_tau, last.timestep_ps)
+            }),
+        ),
+        pressure_coupling_interval: coupled.first().map(|stage| {
+            stage.pressure_coupling_interval_steps.unwrap_or_else(|| {
+                coupling::default_pressure_interval(
+                    stage
+                        .pressure_tau_ps
+                        .unwrap_or(coupling::DEFAULT_PRESSURE_TAU_PS),
+                    last.timestep_ps,
+                )
+            })
+        }),
         com_removal_interval: last.com_removal_interval_steps,
         ewald_tolerance: last.ewald_tolerance,
         fourier_spacing_angstrom: last.fourier_spacing_angstrom,
         pme_order: last.pme_order,
         stages: Some(stage_list),
+        // GROMACS repartitions every light atom with a bonded partner,
+        // SETTLE waters included.
+        mass_repartition_factor: last.mass_repartition_factor,
+        mass_repartition_water: last.mass_repartition_factor.is_some(),
         ..SimulationProtocol::default()
     };
     protocol
@@ -653,5 +706,123 @@ mod tests {
         assert_eq!(resolved.energy_output_interval_steps, Some(5000));
         assert_eq!(resolved.compressed_coordinate_interval_steps, Some(5000));
         assert_eq!(resolved.to_protocol().unwrap().save_every, 5000);
+    }
+
+    /// Without `nsttcouple`/`nstpcouple` (or with -1) the protocol carries
+    /// the intervals grompp 2025.4 chooses (it used to leave them to the
+    /// engine, which took 12 and 10 steps at 4 fs); a file's own values stay.
+    #[test]
+    fn coupling_intervals_are_the_ones_grompp_chooses() {
+        let directory = tempfile::tempdir().unwrap();
+        let intervals = |name: &str, text: String| {
+            let protocol = parse(&mdp(directory.path(), name, &text))
+                .unwrap()
+                .to_protocol()
+                .unwrap();
+            (
+                protocol.temperature_coupling_interval,
+                protocol.pressure_coupling_interval,
+            )
+        };
+        let npt = format!("{EQUILIBRATION}{COUPLED}");
+        assert_eq!(intervals("2fs.mdp", npt.clone()), (Some(25), Some(10)));
+        let four = npt.replace("dt = 0.002", "dt = 0.004");
+        assert_eq!(intervals("4fs.mdp", four.clone()), (Some(10), Some(5)));
+        assert_eq!(
+            intervals(
+                "unset.mdp",
+                format!("{four}nsttcouple = -1\nnstpcouple = -1\n")
+            ),
+            (Some(10), Some(5))
+        );
+        assert_eq!(
+            intervals(
+                "set.mdp",
+                format!("{four}nsttcouple = 12\nnstpcouple = 10\n")
+            ),
+            (Some(12), Some(10))
+        );
+        assert_eq!(
+            intervals(
+                "tau.mdp",
+                npt.replace("tau_p = 5.0", "tau_p = 2.0")
+                    .replace("tau_t = 1.0 1.0", "tau_t = 0.5 1.0")
+            ),
+            (Some(10), Some(5))
+        );
+        assert_eq!(
+            intervals("nvt.mdp", format!("{EQUILIBRATION}pcoupl = no\n")),
+            (Some(25), None)
+        );
+    }
+
+    #[test]
+    fn a_4_fs_recipe_with_mass_repartitioning_resolves_as_gromacs_writes_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let four = |extra: &str| {
+            format!(
+                "{}{COUPLED}{extra}",
+                EQUILIBRATION.replace("dt = 0.002", "dt = 0.004")
+            )
+        };
+        let resolved = parse(&mdp(
+            directory.path(),
+            "hmr.mdp",
+            &four("mass-repartition-factor = 3\n"),
+        ))
+        .unwrap();
+        assert_eq!(resolved.mass_repartition_factor, Some(3.0));
+        let protocol = resolved.to_protocol().unwrap();
+        assert_eq!(protocol.timestep_fs, 4.0);
+        assert_eq!(protocol.mass_repartition_factor, Some(3.0));
+        // GROMACS repartitions the SETTLE waters too
+        assert!(protocol.mass_repartition_water);
+
+        // the underscore spelling, and factor 1 (GROMACS' default) is off
+        let off = parse(&mdp(
+            directory.path(),
+            "off.mdp",
+            &format!("{EQUILIBRATION}{COUPLED}mass_repartition_factor = 1\n"),
+        ))
+        .unwrap();
+        assert_eq!(off.mass_repartition_factor, None);
+        assert_eq!(off.to_protocol().unwrap().mass_repartition_factor, None);
+
+        // 4 fs without the factor resolves: a box prepared with --hmr takes
+        // it, and the engine refuses it for 1.008 Da hydrogens
+        let prepared = parse(&mdp(directory.path(), "prepared.mdp", &four(""))).unwrap();
+        let protocol = prepared.to_protocol().unwrap();
+        assert_eq!(protocol.timestep_fs, 4.0);
+        assert_eq!(protocol.mass_repartition_factor, None);
+
+        // too small a factor for 4 fs, too long a step, a factor below 1
+        let small = parse(&mdp(
+            directory.path(),
+            "small.mdp",
+            &four("mass-repartition-factor = 2\n"),
+        ))
+        .unwrap();
+        assert!(small.to_protocol().is_err());
+        let long = parse(&mdp(
+            directory.path(),
+            "long.mdp",
+            &format!(
+                "{}{COUPLED}mass-repartition-factor = 3\n",
+                EQUILIBRATION.replace("dt = 0.002", "dt = 0.005")
+            ),
+        ))
+        .unwrap();
+        assert!(long.to_protocol().is_err());
+        assert!(
+            parse(&mdp(
+                directory.path(),
+                "below.mdp",
+                &four("mass-repartition-factor = 0.5\n"),
+            ))
+            .is_err()
+        );
+
+        // one run keeps one set of masses
+        assert!(recipe(&[resolved, prepared], None).is_err());
     }
 }

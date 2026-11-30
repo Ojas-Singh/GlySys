@@ -1,5 +1,16 @@
 //! Resident implicit-solvent dynamics share force-field coordinates/gradients.
 use crate::implicit_tiles::ImplicitTiles;
+
+/// The error of an LF-middle batch whose status word is set: bit 0 by the
+/// constraint projections or a step longer than 1 A, bit 1 by a fixed-point
+/// sum of the tiled force pass beyond its range.
+fn lf_middle_status_error(status: u32) -> Error {
+    Error::Execution(if status & 2 != 0 {
+        "an energy or force beyond the range of the GPU's fixed-point sums (2^31 kcal/mol or kcal/mol/A): atoms overlap; restore checkpoint".into()
+    } else {
+        "LF-middle constraint projection did not converge; restore checkpoint".into()
+    })
+}
 use crate::{
     context::{AllocationReservation, GpuContext},
     device::{Config, Error, ResidentEvaluator},
@@ -500,7 +511,12 @@ impl ResidentDynamics {
             for (kernel, _) in crate::implicit_tiles::KERNELS {
                 context.record_pipeline(format!("implicit_tiles.{kernel}"));
             }
-            ImplicitTiles::new(&energy, n as u32, topology.view().terms.len() as u32)
+            ImplicitTiles::new(
+                &energy,
+                &status,
+                n as u32,
+                topology.view().terms.len() as u32,
+            )
         });
         Ok(Self {
             energy,
@@ -884,6 +900,7 @@ impl ResidentDynamics {
             ) {
                 encoder.resolve_query_set(query_set, 0..timestamp_query_count, resolve, 0);
                 encoder.copy_buffer_to_buffer(resolve, 0, readback, 0, timestamp_bytes);
+                crate::make_copies_host_visible(&mut encoder, readback);
             }
             let submission = queue.submit([encoder.finish()]);
             remaining -= batch;
@@ -979,6 +996,7 @@ impl ResidentDynamics {
             }
             encoder.copy_buffer_to_buffer(&self.observation_output, 0, &self.staging, 0, 16);
             encoder.copy_buffer_to_buffer(&self.status, 0, &self.staging, 16, 4);
+            crate::make_copies_host_visible(&mut encoder, &self.staging);
             queue.submit([encoder.finish()]);
             let result = async {
                 if let Some(error) = crate::pop_error_scope(device).await {
@@ -1002,10 +1020,7 @@ impl ResidentDynamics {
                 self.staging.unmap();
                 let invalid = u32::from_le_bytes(bytes[16..20].try_into().unwrap());
                 if invalid != 0 {
-                    return Err(Error::Execution(
-                        "LF-middle constraint projection did not converge; restore checkpoint"
-                            .into(),
-                    ));
+                    return Err(lf_middle_status_error(invalid));
                 }
                 let values: &[f32] = bytemuck::cast_slice(&bytes[..16]);
                 if values.iter().any(|value| !value.is_finite()) {
@@ -1037,6 +1052,7 @@ impl ResidentDynamics {
         );
         encoder.copy_buffer_to_buffer(&self.status, 0, &self.staging, n as u64 * 48 + 48, 4);
         encoder.copy_buffer_to_buffer(&self.noise, 0, &self.staging, n as u64 * 48 + 52, block);
+        crate::make_copies_host_visible(&mut encoder, &self.staging);
         queue.submit([encoder.finish()]);
         let result = async {
             if let Some(e) = crate::pop_error_scope(device).await {
@@ -1061,9 +1077,7 @@ impl ResidentDynamics {
             self.staging.unmap();
             let invalid = u32::from_le_bytes(bytes[n * 48 + 48..n * 48 + 52].try_into().unwrap());
             if invalid != 0 {
-                return Err(Error::Execution(
-                    "LF-middle constraint projection did not converge; restore checkpoint".into(),
-                ));
+                return Err(lf_middle_status_error(invalid));
             }
             let floats = bytemuck::cast_slice::<u8, f32>(&bytes[..n * 48 + 48]);
             if floats.iter().any(|x| !x.is_finite()) {
@@ -1315,6 +1329,7 @@ impl ResidentDynamics {
         if rng.is_some() {
             encoder.copy_buffer_to_buffer(&self.noise, 0, &self.staging, n as u64 * 48 + 52, block);
         }
+        crate::make_copies_host_visible(&mut encoder, &self.staging);
         queue.submit([encoder.finish()]);
         let host_enqueue_wait_ms = integration_started.elapsed().as_secs_f64() * 1000.0;
         let readback_started = Instant::now();

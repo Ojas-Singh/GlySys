@@ -154,6 +154,55 @@ pub(crate) async fn pop_error_scope(device: &wgpu::Device) -> Option<wgpu::Error
     }
 }
 
+/// Make what the commands recorded so far in `encoder` wrote into `buffer`
+/// visible to the host, for a buffer the host maps for reading once the
+/// submission completes. Call after the copies into the readback buffer,
+/// before `finish()`.
+///
+/// Vulkan makes device writes visible to a host read only through a
+/// dependency whose destination is the host stage (`TRANSFER_WRITE` ->
+/// `HOST_READ`); a fence wait alone does not. wgpu 26 does not record it:
+/// `Buffer::map_async` sets the buffer's tracked state to `MAP_READ` without
+/// a barrier (wgpu-core `resource.rs`, "TODO: we are ignoring the
+/// transition here, I think we need to add a barrier at the end of the
+/// submission"). On the GB10 (NVIDIA Vulkan, unified memory) the host then
+/// read parts of a snapshot from the staging buffer's previous contents:
+/// 696 atoms of a 8,097-atom box came back with the coordinates of the
+/// snapshot before, bitwise, while a second readback of the same, untouched
+/// device state was correct; a run stops on such a snapshot (a water 0.5-2.2
+/// A off its geometry, or every water's velocities off their constraints).
+/// This records the barrier through wgpu's hal interface on the Vulkan
+/// backend. Metal and DX12 make a completed copy visible to the host
+/// without it, and in a browser WebGPU itself orders the copy and the map.
+pub fn make_copies_host_visible(encoder: &mut wgpu::CommandEncoder, buffer: &wgpu::Buffer) {
+    // the targets this crate builds wgpu's Vulkan backend for (Cargo.toml)
+    #[cfg(all(not(target_arch = "wasm32"), not(target_vendor = "apple")))]
+    {
+        use wgpu::hal::CommandEncoder as _;
+        // SAFETY: the hal buffer is only borrowed for recording one barrier
+        // into the encoder that copied into it; nothing is destroyed, and the
+        // barrier only adds a dependency to what wgpu itself records.
+        unsafe {
+            let Some(raw) = buffer.as_hal::<wgpu::hal::api::Vulkan>() else {
+                return;
+            };
+            encoder.as_hal_mut::<wgpu::hal::api::Vulkan, _, _>(|encoder| {
+                if let Some(encoder) = encoder {
+                    encoder.transition_buffers(std::iter::once(wgpu::hal::BufferBarrier {
+                        buffer: &*raw,
+                        usage: wgpu::hal::StateTransition {
+                            from: wgpu::BufferUses::COPY_DST,
+                            to: wgpu::BufferUses::MAP_READ,
+                        },
+                    }));
+                }
+            });
+        }
+    }
+    #[cfg(any(target_arch = "wasm32", target_vendor = "apple"))]
+    let _ = (encoder, buffer);
+}
+
 pub use context::{AllocationReservation, AllocationStats, GpuContext, GpuContextOptions};
 pub use device::{ADAPTIVE_MEMORY_BUDGET, LOW_MEMORY_BUDGET, MemoryProfile};
 /// The reciprocal-space PME mesh, exported for its native validation test

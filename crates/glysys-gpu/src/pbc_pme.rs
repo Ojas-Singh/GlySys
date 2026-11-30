@@ -7,22 +7,31 @@ use crate::device::Error;
 use crate::pbc_tiles::wide_groups;
 
 /// Smallest and largest mesh size per axis. A mesh line is transformed inside
-/// one workgroup, so it has to fit one of the two buffers of its memory.
-const MIN_POINTS: u32 = 16;
+/// one workgroup, so it has to fit one of the two buffers of its memory; the
+/// stencil of an atom (four points) has to fit the mesh.
+const MIN_POINTS: u32 = 8;
 const MAX_POINTS: u32 = 256;
+/// Prime factors a mesh size may have: the radices of the shader's stages.
+const RADICES: [u32; 4] = [2, 3, 5, 7];
 /// Elements of one workgroup buffer, `LINE` in the shader: a workgroup
-/// transforms `GROUP_ELEMENTS / K` neighbouring lines of `K` points.
+/// transforms `GROUP_ELEMENTS / K` (rounded down) neighbouring lines of `K`
+/// points.
 const GROUP_ELEMENTS: u32 = 256;
-/// Bytes of the uniform: grid and atom count, box and alpha, log2 of the grid.
-const UNIFORM_BYTES: u64 = 48;
-/// Entries of the twiddle table, `exp(-2 pi i j / 256)`.
-const TWIDDLES: usize = MAX_POINTS as usize;
+/// Bytes of the uniform header: grid and atom count, alpha, mesh rows.
+const HEADER_BYTES: u64 = 48;
+/// Bytes of the uniform: the header and the box of every replica a batch
+/// may have.
+const UNIFORM_BYTES: u64 = HEADER_BYTES + 16 * crate::pbc::MAX_REPLICAS as u64;
 
-/// Byte offset in [`PmeMesh::uniform`] of the box lengths: three consecutive
-/// `f32` (x, y, z, in angstrom). Every box-dependent quantity of the kernels
-/// is derived from these twelve bytes at each dispatch, so a device kernel may
-/// rewrite them through a storage binding between evaluations.
-pub const BOX_OFFSET_BYTES: u64 = 16;
+/// Byte offset in [`PmeMesh::uniform`] of the box lengths of a single system
+/// (the first replica of a batch; replica r's are 16 r bytes further): three
+/// consecutive `f32` (x, y, z, in angstrom). Every box-dependent quantity of
+/// the kernels is derived from these twelve bytes at each dispatch, so a
+/// device kernel may rewrite them through a storage binding between
+/// evaluations.
+pub const BOX_OFFSET_BYTES: u64 = HEADER_BYTES;
+/// [`BOX_OFFSET_BYTES`] as a vec4 element of the uniform.
+pub(crate) const BOX_ELEMENT: u32 = (HEADER_BYTES / 16) as u32;
 
 /// Entry points with the global bindings each one statically uses. Automatic
 /// pipeline layouts are derived from the shader, so a bind group must supply
@@ -138,8 +147,29 @@ impl PmeKernel {
     }
 }
 
-/// Mesh size for a box: per axis the smallest power of two that is at least
-/// `box / spacing`, no less than 16 and no more than 256.
+/// Whether the transforms take a mesh axis of `points`: 8 to 256 points, with
+/// no prime factor above 7.
+pub fn admissible_points(points: u32) -> bool {
+    if !(MIN_POINTS..=MAX_POINTS).contains(&points) {
+        return false;
+    }
+    let mut rest = points;
+    for factor in RADICES {
+        while rest.is_multiple_of(factor) {
+            rest /= factor;
+        }
+    }
+    rest == 1
+}
+
+/// The smallest size the transforms take that is at least `requested`, as
+/// GROMACS and OpenMM pick a mesh size: `None` above 256 points.
+pub fn device_points(requested: u32) -> Option<u32> {
+    (requested.max(MIN_POINTS)..=MAX_POINTS).find(|points| admissible_points(*points))
+}
+
+/// Mesh size for a box: per axis the smallest admissible size (factors 2, 3,
+/// 5 and 7, from 8 to 256 points) that is at least `box / spacing`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PmeSizing {
     pub n: u32,
@@ -163,23 +193,21 @@ impl PmeSizing {
             if !needed.is_finite() || needed > f64::from(MAX_POINTS) {
                 return Err(Error::Capacity);
             }
-            *points = (needed as u32).max(MIN_POINTS).next_power_of_two();
+            *points = device_points(needed as u32).ok_or(Error::Capacity)?;
         }
         Self::with_grid(n, grid)
     }
 
-    /// Sizing for a given mesh: powers of two from 16 to 256 per axis.
+    /// Sizing for a given mesh: per axis 8 to 256 points with no prime factor
+    /// above 7.
     pub fn with_grid(n: u32, grid: [u32; 3]) -> Result<Self, Error> {
-        if grid
-            .iter()
-            .any(|points| !points.is_power_of_two() || *points < MIN_POINTS)
-        {
-            return Err(Error::Input(
-                "PME mesh sizes must be powers of two, at least 16",
-            ));
-        }
         if grid.iter().any(|points| *points > MAX_POINTS) {
             return Err(Error::Capacity);
+        }
+        if !grid.iter().all(|points| admissible_points(*points)) {
+            return Err(Error::Input(
+                "PME mesh sizes must have no prime factor above 7, from 8 to 256 points",
+            ));
         }
         // The fixed-point accumulators of the tile engine index 6 words per
         // atom with u32.
@@ -203,18 +231,38 @@ impl PmeSizing {
         self.grid.iter().map(|points| u64::from(*points)).sum()
     }
 
+    /// Mesh rows (x lines), and the complex lines the x transforms make of
+    /// them two at a time.
+    fn rows(&self) -> [u32; 2] {
+        let rows = self.grid[1] * self.grid[2];
+        [rows, rows.div_ceil(2)]
+    }
+
     /// Bytes of every buffer [`PmeMesh::new`] creates.
     pub fn allocation_bytes(&self) -> u64 {
+        self.batch_allocation_bytes(1)
+    }
+
+    /// Bytes of every buffer of a mesh for a batch of `replicas` systems.
+    pub fn batch_allocation_bytes(&self, replicas: u32) -> u64 {
         UNIFORM_BYTES
-            + 4 * self.points()
-            + 8 * self.spectrum_points()
-            + 4 * self.points()
-            + 8 * TWIDDLES as u64
+            + self.replica_binding_bytes().iter().sum::<u64>() * u64::from(replicas)
+            + 8 * self.moduli_len()
             + 4 * self.moduli_len()
     }
 
-    /// The largest single buffer, to compare with the device's storage
-    /// binding limit.
+    /// Bytes of one replica in the charge mesh, the half spectrum and the
+    /// potential mesh, which hold one copy per replica.
+    pub fn replica_binding_bytes(&self) -> [u64; 3] {
+        [
+            4 * self.points(),
+            8 * self.spectrum_points(),
+            4 * self.points(),
+        ]
+    }
+
+    /// The largest single buffer of one system, to compare with the
+    /// device's storage binding limit.
     pub fn largest_binding_bytes(&self) -> u64 {
         (8 * self.spectrum_points()).max(4 * self.points())
     }
@@ -224,15 +272,22 @@ impl PmeSizing {
     /// workgroup's memory.
     pub fn groups(&self, kernel: PmeKernel) -> (u32, u32) {
         let [kx, ky, kz] = self.grid;
+        let [_, complex_lines] = self.rows();
         // `lines_per_group` of the shader.
         let lines = |points: u32, available: u32| (GROUP_ELEMENTS / points).min(available);
         match kernel {
             // Four lanes per atom.
             PmeKernel::Spread | PmeKernel::Gather => wide_groups(self.n.div_ceil(16).max(1)),
-            // One complex line is the two real lines z and z + 1.
-            PmeKernel::FftXForward | PmeKernel::FftXInverse => (kz / 2 / lines(kx, kz / 2), ky),
-            PmeKernel::FftYForward | PmeKernel::FftYInverse => (kz / lines(ky, kz), kx / 2 + 1),
-            PmeKernel::Convolve | PmeKernel::ConvolveEnergy => (ky / lines(kz, ky), kx / 2 + 1),
+            // One complex line is two consecutive mesh rows.
+            PmeKernel::FftXForward | PmeKernel::FftXInverse => {
+                wide_groups(complex_lines.div_ceil(lines(kx, complex_lines)))
+            }
+            PmeKernel::FftYForward | PmeKernel::FftYInverse => {
+                (kz.div_ceil(lines(ky, kz)), kx / 2 + 1)
+            }
+            PmeKernel::Convolve | PmeKernel::ConvolveEnergy => {
+                (ky.div_ceil(lines(kz, ky)), kx / 2 + 1)
+            }
         }
     }
 }
@@ -270,13 +325,15 @@ fn inverse_moduli(points: u32) -> Vec<f32> {
         .collect()
 }
 
-/// `exp(-2 pi i j / 256)`. A transform of `K` points reads every `256 / K`th
-/// entry; the inverse conjugates.
-fn twiddles() -> Vec<[f32; 2]> {
-    (0..TWIDDLES)
-        .map(|j| {
-            let angle = -2.0 * std::f64::consts::PI * j as f64 / TWIDDLES as f64;
-            [angle.cos() as f32, angle.sin() as f32]
+/// `exp(-2 pi i j / K)` for `j < K` of the x axis, then of y, then of z,
+/// rounded from f64. The inverse transforms conjugate them.
+fn twiddles(grid: [u32; 3]) -> Vec<[f32; 2]> {
+    grid.iter()
+        .flat_map(|&points| {
+            (0..points).map(move |j| {
+                let angle = -2.0 * std::f64::consts::PI * f64::from(j) / f64::from(points);
+                [angle.cos() as f32, angle.sin() as f32]
+            })
         })
         .collect()
 }
@@ -284,7 +341,8 @@ fn twiddles() -> Vec<[f32; 2]> {
 /// Buffers owned by the caller.
 pub struct PmeShared<'a> {
     /// `array<vec4<f32>>`: `sys[2i] = (charge e, sigma, epsilon, mass)`,
-    /// `sys[2i + 1] = (x, y, z, 0)` in angstrom, not wrapped. Read only.
+    /// `sys[2i + 1] = (x, y, z, 0)` in angstrom minus half the box, not
+    /// wrapped. Read only.
     pub sys: &'a wgpu::Buffer,
     /// `array<vec4<f32>>`, one per atom: `(dE/dx, dE/dy, dE/dz, 0)`. The
     /// reciprocal gradient is added to it.
@@ -303,10 +361,10 @@ pub struct PmeShared<'a> {
 /// evaluation may start: there is one mesh. The gather has to come after the
 /// pair kernel has stored `pair_grad` for the evaluation, since it adds to it.
 ///
-/// Limits: mesh sizes are powers of two from 16 to 256; the charge on one
-/// mesh point has to stay below 32 e in magnitude (32-bit fixed point with
-/// scale 2^26); atoms without charge or with a non-finite position are left
-/// out, silently.
+/// Limits: a mesh axis has 8 to 256 points and no prime factor above 7; the
+/// charge on one mesh point has to stay below 32 e in magnitude (32-bit fixed
+/// point with scale 2^26); atoms without charge or with a non-finite position
+/// are left out, silently.
 pub struct PmeMesh {
     sizing: PmeSizing,
     alpha: f32,
@@ -331,8 +389,25 @@ impl PmeMesh {
         shared: PmeShared<'_>,
         alpha_per_angstrom: f32,
     ) -> Self {
+        Self::new_batched(device, queue, sizing, shared, alpha_per_angstrom, None)
+    }
+
+    /// [`Self::new`] for a batch: one mesh per replica, the shared buffers
+    /// holding one copy per replica at the strides of `batch` (and one
+    /// system's atoms, and accumulator words, per replica of `pair_grad` and
+    /// `acc`).
+    pub(crate) fn new_batched(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        sizing: PmeSizing,
+        shared: PmeShared<'_>,
+        alpha_per_angstrom: f32,
+        batch: Option<(crate::pbc::Replicas, u64)>,
+    ) -> Self {
         use wgpu::util::DeviceExt;
         let storage = wgpu::BufferUsages::STORAGE;
+        let copies = batch.map_or(1, |(replicas, _)| u64::from(replicas.count));
+        let [charge_bytes, spectrum_bytes, potential_bytes] = sizing.replica_binding_bytes();
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("pbc pme config"),
             size: UNIFORM_BYTES,
@@ -343,25 +418,25 @@ impl PmeMesh {
         // evaluation leaves it empty again.
         let charge = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("pbc pme charge mesh"),
-            size: 4 * sizing.points(),
+            size: copies * charge_bytes,
             usage: storage,
             mapped_at_creation: false,
         });
         let spectrum = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("pbc pme half spectrum"),
-            size: 8 * sizing.spectrum_points(),
+            size: copies * spectrum_bytes,
             usage: storage,
             mapped_at_creation: false,
         });
         let potential = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("pbc pme potential mesh"),
-            size: 4 * sizing.points(),
+            size: copies * potential_bytes,
             usage: storage,
             mapped_at_creation: false,
         });
         let twiddle = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("pbc pme twiddles"),
-            contents: bytemuck::cast_slice(&twiddles()),
+            contents: bytemuck::cast_slice(&twiddles(sizing.grid)),
             usage: storage,
         });
         let moduli_data: Vec<f32> = sizing
@@ -395,13 +470,23 @@ impl PmeMesh {
         let mut pipelines = Vec::with_capacity(PmeKernel::ALL.len());
         let mut bind_groups = Vec::with_capacity(PmeKernel::ALL.len());
         for kernel in PmeKernel::ALL {
+            let mut constants = kernel.constants().to_vec();
+            if let Some((replicas, accumulator_words)) = batch.filter(|(r, _)| r.count > 1) {
+                constants.extend(replicas.constants(&["SYS"]));
+                constants.extend([
+                    ("MESH_STRIDE", sizing.points() as f64),
+                    ("SPECTRUM_STRIDE", sizing.spectrum_points() as f64),
+                    ("GRAD_STRIDE", f64::from(sizing.n)),
+                    ("ACC_STRIDE", accumulator_words as f64),
+                ]);
+            }
             let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(kernel.stage_name()),
                 layout: None,
                 module: &shader,
                 entry_point: Some(kernel.entry()),
                 compilation_options: wgpu::PipelineCompilationOptions {
-                    constants: kernel.constants(),
+                    constants: &constants,
                     zero_initialize_workgroup_memory: false,
                 },
                 cache: None,
@@ -438,12 +523,8 @@ impl PmeMesh {
             pipelines,
             bind_groups,
         };
-        // Everything but the box, so the uniform is never left half written.
-        queue.write_buffer(
-            &mesh.uniform,
-            0,
-            bytemuck::cast_slice(&mesh.words([0.0; 3])),
-        );
+        // The header, so the uniform is never left half written.
+        queue.write_buffer(&mesh.uniform, 0, bytemuck::cast_slice(&mesh.words()));
         mesh
     }
 
@@ -451,20 +532,22 @@ impl PmeMesh {
         &self.sizing
     }
 
-    fn words(&self, box_xyz: [f32; 3]) -> [u32; 12] {
+    /// The uniform header; the boxes are per replica, after it.
+    fn words(&self) -> [u32; 12] {
         let [kx, ky, kz] = self.sizing.grid;
+        let [rows, complex_lines] = self.sizing.rows();
         [
             kx,
             ky,
             kz,
             self.sizing.n,
-            box_xyz[0].to_bits(),
-            box_xyz[1].to_bits(),
-            box_xyz[2].to_bits(),
+            0,
+            0,
+            0,
             self.alpha.to_bits(),
-            kx.trailing_zeros(),
-            ky.trailing_zeros(),
-            kz.trailing_zeros(),
+            rows,
+            complex_lines,
+            0,
             0,
         ]
     }
@@ -473,7 +556,17 @@ impl PmeMesh {
     /// start and whenever the host changes the box; the mesh size and alpha
     /// stay fixed, as in GROMACS.
     pub fn upload(&self, queue: &wgpu::Queue, box_xyz: [f32; 3]) {
-        queue.write_buffer(&self.uniform, 0, bytemuck::cast_slice(&self.words(box_xyz)));
+        self.upload_replica(queue, 0, box_xyz);
+    }
+
+    /// [`Self::upload`] for one replica of a batch.
+    pub(crate) fn upload_replica(&self, queue: &wgpu::Queue, replica: u32, box_xyz: [f32; 3]) {
+        queue.write_buffer(&self.uniform, 0, bytemuck::cast_slice(&self.words()));
+        queue.write_buffer(
+            &self.uniform,
+            BOX_OFFSET_BYTES + 16 * u64::from(replica),
+            bytemuck::cast_slice(&[box_xyz[0], box_xyz[1], box_xyz[2], 0.0]),
+        );
     }
 
     /// The uniform buffer (`UNIFORM | COPY_DST | STORAGE`), with the box
@@ -581,32 +674,71 @@ mod tests {
     }
 
     #[test]
-    fn sizing_picks_powers_of_two_within_limits() {
+    fn sizing_picks_the_smallest_admissible_size_within_limits() {
+        // 33.3, 36.7 and 43.3 points at 1.2 A: the sizes of the CPU engine.
         let sizing = PmeSizing::new(9_000, [40.0, 44.0, 52.0], 1.2).unwrap();
-        assert_eq!(sizing.grid, [64, 64, 64]);
+        assert_eq!(sizing.grid, [35, 40, 45]);
         let loose = PmeSizing::new(9_000, [40.0, 44.0, 52.0], 1.5).unwrap();
-        assert_eq!(loose.grid, [32, 32, 64]);
+        assert_eq!(loose.grid, [27, 30, 35]);
         // An exact fit does not round up; a tiny box gets the minimum.
         assert_eq!(
-            PmeSizing::new(10, [32.0, 12.0, 256.0], 1.0).unwrap().grid,
-            [32, 16, 256]
+            PmeSizing::new(10, [32.0, 5.0, 256.0], 1.0).unwrap().grid,
+            [32, 8, 256]
         );
         assert!(matches!(
             PmeSizing::new(10, [300.0, 30.0, 30.0], 1.0),
             Err(Error::Capacity)
         ));
-        assert!(matches!(
-            PmeSizing::with_grid(10, [48, 64, 64]),
-            Err(Error::Input(_))
-        ));
+        // 11 and 13 are not radices; 7 points cannot hold a stencil.
+        for bad in [[44, 64, 64], [64, 26, 64], [64, 64, 7]] {
+            assert!(
+                matches!(PmeSizing::with_grid(10, bad), Err(Error::Input(_))),
+                "{bad:?}"
+            );
+        }
         assert!(matches!(
             PmeSizing::with_grid(10, [512, 64, 64]),
             Err(Error::Capacity)
         ));
+        let uniform = 48 + 16 * crate::pbc::MAX_REPLICAS as u64;
         assert_eq!(
             sizing.allocation_bytes(),
-            48 + 4 * 64 * 64 * 64 + 8 * 33 * 64 * 64 + 4 * 64 * 64 * 64 + 8 * 256 + 4 * 192
+            uniform + 4 * 35 * 40 * 45 + 8 * 18 * 40 * 45 + 4 * 35 * 40 * 45 + 8 * 120 + 4 * 120
         );
+        assert_eq!(
+            sizing.batch_allocation_bytes(3) - sizing.allocation_bytes(),
+            2 * (4 * 35 * 40 * 45 + 8 * 18 * 40 * 45 + 4 * 35 * 40 * 45)
+        );
+        // The sizes GROMACS and OpenMM may pick, and the next one up.
+        let admissible: Vec<u32> = (1..=64).filter(|k| admissible_points(*k)).collect();
+        assert_eq!(
+            admissible,
+            [
+                8, 9, 10, 12, 14, 15, 16, 18, 20, 21, 24, 25, 27, 28, 30, 32, 35, 36, 40, 42, 45,
+                48, 49, 50, 54, 56, 60, 63, 64
+            ]
+        );
+        assert_eq!(
+            [1, 11, 33, 37, 44, 46, 129, 250].map(device_points),
+            [
+                Some(8),
+                Some(12),
+                Some(35),
+                Some(40),
+                Some(45),
+                Some(48),
+                Some(135),
+                Some(250)
+            ]
+        );
+        assert_eq!(device_points(257), None);
+        // The CPU engine's sizes are taken as they are.
+        for points in 8..=256usize {
+            let cpu = glysys_energy::pme::fft_grid_size(points);
+            if cpu <= 256 {
+                assert_eq!(device_points(points as u32), Some(cpu as u32));
+            }
+        }
     }
 
     #[test]
@@ -614,21 +746,38 @@ mod tests {
         let sizing = PmeSizing::with_grid(9_001, [32, 64, 128]).unwrap();
         assert_eq!(sizing.groups(PmeKernel::Spread), (563, 1));
         assert_eq!(sizing.groups(PmeKernel::Gather), (563, 1));
-        // Every transform covers each line of its mesh exactly once.
-        for grid in [[32, 64, 128], [16, 16, 16], [256, 16, 256], [64, 64, 64]] {
+        // Every transform covers each line of its mesh at least once, and no
+        // workgroup is left without a line.
+        for grid in [
+            [32, 64, 128],
+            [16, 16, 16],
+            [256, 16, 256],
+            [64, 64, 64],
+            [35, 45, 35],
+            [27, 9, 49],
+            [8, 25, 21],
+            [256, 256, 256],
+        ] {
             let sizing = PmeSizing::with_grid(100, grid).unwrap();
             let [kx, ky, kz] = grid;
             let per_group = |points: u32, available: u32| (GROUP_ELEMENTS / points).min(available);
+            let complex = (ky * kz).div_ceil(2);
             let (x, y) = sizing.groups(PmeKernel::FftXForward);
             assert_eq!(sizing.groups(PmeKernel::FftXInverse), (x, y));
-            assert_eq!(x * per_group(kx, kz / 2) * 2, kz, "{grid:?}");
-            assert_eq!(y, ky);
+            let groups = x * y.max(1);
+            let lines = per_group(kx, complex);
+            assert!(groups * lines >= complex, "{grid:?}");
+            assert!((groups - 1) * lines < complex, "{grid:?}");
             let (x, y) = sizing.groups(PmeKernel::FftYForward);
             assert_eq!(sizing.groups(PmeKernel::FftYInverse), (x, y));
-            assert_eq!((x * per_group(ky, kz), y), (kz, kx / 2 + 1), "{grid:?}");
+            let lines = per_group(ky, kz);
+            assert!(x * lines >= kz && (x - 1) * lines < kz, "{grid:?}");
+            assert_eq!(y, kx / 2 + 1);
             let (x, y) = sizing.groups(PmeKernel::Convolve);
             assert_eq!(sizing.groups(PmeKernel::ConvolveEnergy), (x, y));
-            assert_eq!((x * per_group(kz, ky), y), (ky, kx / 2 + 1), "{grid:?}");
+            let lines = per_group(kz, ky);
+            assert!(x * lines >= ky && (x - 1) * lines < ky, "{grid:?}");
+            assert_eq!(y, kx / 2 + 1);
         }
         let wide = PmeSizing::with_grid(3_000_000, [64, 64, 64]).unwrap();
         assert_eq!(wide.groups(PmeKernel::Spread), (32_768, 6));
@@ -644,9 +793,15 @@ mod tests {
         assert!((moduli[0] - 1.0).abs() < 1e-6);
         assert!((moduli[32] - 9.0).abs() < 1e-5);
         assert!((moduli[5] - moduli[59]).abs() < 1e-6);
-        let table = twiddles();
+        let table = twiddles([256, 35, 12]);
+        assert_eq!(table.len(), 256 + 35 + 12);
         assert_eq!(table[0], [1.0, 0.0]);
         assert!((table[64][0]).abs() < 1e-7 && (table[64][1] + 1.0).abs() < 1e-7);
         assert!((table[128][0] + 1.0).abs() < 1e-7);
+        // Each axis starts its own table at exp(0); a third turn of 12 points.
+        assert_eq!(table[256], [1.0, 0.0]);
+        assert_eq!(table[256 + 35], [1.0, 0.0]);
+        let third = table[256 + 35 + 4];
+        assert!((third[0] + 0.5).abs() < 1e-7 && (third[1] + 0.75f32.sqrt()).abs() < 1e-7);
     }
 }

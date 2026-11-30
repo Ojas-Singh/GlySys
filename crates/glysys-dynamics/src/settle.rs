@@ -990,10 +990,24 @@ impl SettleWaters {
     }
 
     pub fn max_violation(&self, coords: &[Vec3]) -> f64 {
+        self.max_violation_scaled(coords, [1.; 3])
+    }
+
+    /// [`Self::max_violation`] of coordinates that were scaled by `scale`
+    /// along the axes after their constraints were solved (a barostat
+    /// step): every distance is measured with the scaling undone, so the
+    /// residual is that of the constraint solve, not the box change.
+    pub fn max_violation_scaled(&self, coords: &[Vec3], scale: [f64; 3]) -> f64 {
+        let unscale = scale.map(|s| 1. / s);
         self.constraints
             .par_iter()
             .map(|&(a, b, target, _, _)| {
                 let d = sub(coords[a], coords[b]);
+                let d = Vec3 {
+                    x: d.x * unscale[0],
+                    y: d.y * unscale[1],
+                    z: d.z * unscale[2],
+                };
                 ((dot(d, d)).sqrt() - target).abs()
             })
             .reduce(|| 0., f64::max)

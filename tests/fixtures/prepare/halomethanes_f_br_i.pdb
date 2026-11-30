@@ -1,0 +1,18 @@
+REMARK   1 IODOMETHANE (06C), DIBROMOMETHANE (2BM) AND TRIFLUOROMETHANE (CFT) AT THEIR CCD
+REMARK   1 IDEAL COORDINATES, 8 A APART: SMALL MOLECULES WITH I, BR AND F (TYPED BY SAGE)
+HETATM    1  C1  06C A   1      -1.925   0.000  -0.000  1.00  0.00           C
+HETATM    2  H   06C A   1      -2.289  -1.027   0.021  1.00  0.00           H
+HETATM    3  HA  06C A   1      -2.289   0.495  -0.900  1.00  0.00           H
+HETATM    4  HB  06C A   1      -2.289   0.532   0.879  1.00  0.00           H
+HETATM    5  I1  06C A   1       0.237  -0.000   0.000  1.00  0.00           I
+HETATM    6  C   2BM A   2       6.964   0.000   0.000  1.00  0.00           C
+HETATM    7 BR1  2BM A   2       8.098   0.000  -1.605  1.00  0.00          BR
+HETATM    8 BR2  2BM A   2       8.098   0.000   1.605  1.00  0.00          BR
+HETATM    9  H1  2BM A   2       6.335   0.890   0.000  1.00  0.00           H
+HETATM   10  H2  2BM A   2       6.335  -0.890   0.000  1.00  0.00           H
+HETATM   11  C1  CFT A   3      16.000   0.000   0.364  1.00  0.00           C
+HETATM   12  FB1 CFT A   3      17.156   0.636  -0.102  1.00  0.00           F
+HETATM   13  FB2 CFT A   3      14.872   0.683  -0.102  1.00  0.00           F
+HETATM   14  FB3 CFT A   3      15.973  -1.319  -0.102  1.00  0.00           F
+HETATM   15  H1  CFT A   3      16.000   0.000   1.454  1.00  0.00           H
+END

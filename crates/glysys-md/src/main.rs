@@ -1,5 +1,4 @@
-use std::fs::{self, OpenOptions};
-use std::io::{BufWriter, Write};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -14,9 +13,15 @@ use glysys_runtime::{
 
 mod bundle;
 mod gromacs;
+mod output;
+mod replicas;
 mod trajectory;
 
-use trajectory::{TrajectoryAtoms, TrajectoryFormat, TrajectoryWriter};
+use output::RunOutput;
+#[cfg(test)]
+use output::checkpoint_due_at;
+
+use trajectory::{TrajectoryAtoms, TrajectoryFormat};
 
 const NATIVE_GPU_EXPLICIT_BATCH_STEPS: usize = 2500;
 const NATIVE_GPU_IMPLICIT_BATCH_STEPS: usize = 2500;
@@ -28,6 +33,20 @@ enum Backend {
     Auto,
     Cpu,
     Vulkan,
+}
+
+/// How `--replicas` runs its replicas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+enum ReplicaExecution {
+    /// Batched when the protocol has a batched GPU form, sessions otherwise.
+    Auto,
+    /// One GPU evaluator for all replicas (or as many as the device takes in
+    /// one), every dispatch covering all of them.
+    Batched,
+    /// One session per replica, sharing one device and queue, one thread
+    /// each (their kernels still run one after another).
+    Sessions,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -160,7 +179,8 @@ struct CommonArgs {
     #[arg(long, conflicts_with = "protocol")]
     gromacs_mdp: Vec<PathBuf>,
     /// Execution backend. Auto prefers a compatible native resident GPU and
-    /// falls back to CPU with the reason recorded in run.json.
+    /// falls back to CPU, printing the reason (also recorded in run.json);
+    /// vulkan refuses a protocol or device the GPU engine cannot run.
     #[arg(long, value_enum, default_value_t = Backend::Auto)]
     backend: Backend,
     /// Rayon worker count for this process. Use one disjoint process per
@@ -185,6 +205,12 @@ struct CommonArgs {
     /// rebuild frequency only; it does not change the physical cutoff.
     #[arg(long, default_value_t = 1.5)]
     explicit_gpu_neighbor_skin_angstrom: f64,
+    /// Workgroups sharing one atom block's tiles in the explicit GPU pair
+    /// kernel; 0 chooses from the number of blocks (of all replicas of a
+    /// batch). Changes the order of the f32 pair-force sums only; give the
+    /// same number to compare a batched replica with a single run bitwise.
+    #[arg(long, default_value_t = 0)]
+    explicit_gpu_pair_splits: u32,
     /// Override preparation minimization iterations for a short benchmark or
     /// a deliberately minimized production setup.
     #[arg(long)]
@@ -193,6 +219,23 @@ struct CommonArgs {
     /// always uses the checkpoint's persisted random streams.
     #[arg(long)]
     seed: Option<u64>,
+    /// Hydrogen mass repartitioning for this run: every hydrogen carries
+    /// FACTOR x 1.008 Da, taken from its heavy atom (default 3: 3.024 Da,
+    /// which allows a 4 fs time step), on a box prepared without it. The
+    /// water is repartitioned too for the leap-frog Nose-Hoover integrator
+    /// above 2 fs (GROMACS' rule) and left alone otherwise (ParmEd's rule,
+    /// as `prepare --hmr`); --hmr-water decides it explicitly. A resume keeps
+    /// the checkpoint's masses.
+    #[arg(long, value_name = "FACTOR", num_args = 0..=1, default_missing_value = "3")]
+    hmr: Option<f64>,
+    /// Repartition the water hydrogens too (true), or leave them at 1.008 Da
+    /// (false), whatever the integrator. Without it the integrator and time
+    /// step decide (see --hmr).
+    #[arg(long, requires = "hmr", value_name = "BOOL", num_args = 0..=1, default_missing_value = "true")]
+    hmr_water: Option<bool>,
+    /// Time step in fs, replacing the protocol's (for example 4 with --hmr).
+    #[arg(long)]
+    timestep_fs: Option<f64>,
     /// GPU allocation policy. Adaptive is the default and does not impose a
     /// synthetic 256 MiB cap; device limits and allocation failures still
     /// control the usable size.
@@ -218,6 +261,19 @@ struct RunArgs {
     /// without generating additional coordinate frames.
     #[arg(long)]
     observables_every: Option<usize>,
+    /// Independent replicas of the system in this process. Replica r,
+    /// counted from 1, uses the seed plus r - 1 and writes to
+    /// OUTPUT/replica-NNN (each directory resumable alone). On the GPU they
+    /// run batched in one evaluator when the protocol allows it (see
+    /// --replica-execution).
+    #[arg(long, default_value_t = 1)]
+    replicas: usize,
+    /// How the replicas run: batched in one GPU evaluator, every dispatch
+    /// covering all of them (explicit-solvent GPU protocols), or as
+    /// sessions sharing one device; auto picks batched when it can and
+    /// says which it chose.
+    #[arg(long, value_enum, default_value_t = ReplicaExecution::Auto)]
+    replica_execution: ReplicaExecution,
     #[command(flatten)]
     trajectory: TrajectoryArgs,
 }
@@ -250,6 +306,12 @@ struct ResumeArgs {
     /// Write scalar observables to observables.jsonl at this step interval.
     #[arg(long)]
     observables_every: Option<usize>,
+    /// Resume the replicas of a `run --replicas N`: OUTPUT is the directory
+    /// that holds replica-001 ... replica-NNN, which must be at one step;
+    /// they run batched on the GPU. (A single replica directory resumes as
+    /// any run does.)
+    #[arg(long, default_value_t = 1)]
+    replicas: usize,
     /// The same trajectory options as the run being resumed.
     #[command(flatten)]
     trajectory: TrajectoryArgs,
@@ -282,6 +344,16 @@ struct BenchmarkArgs {
     /// Optional JSON result destination; stdout always receives the result.
     #[arg(long)]
     json_output: Option<PathBuf>,
+    /// Time this many copies of the starting state at once; reports every
+    /// replica and their aggregate. Replica r > 1 has every molecule's
+    /// velocities scaled by its own factor within 1%, so the replicas'
+    /// trajectories (and pair-list rebuilds) decorrelate during the warmup.
+    #[arg(long, default_value_t = 1)]
+    replicas: usize,
+    /// Batched in one GPU evaluator, or sessions sharing one device (see
+    /// `run --replica-execution`).
+    #[arg(long, value_enum, default_value_t = ReplicaExecution::Auto)]
+    replica_execution: ReplicaExecution,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum, serde::Serialize, serde::Deserialize)]
@@ -365,9 +437,13 @@ fn load_system(input: &Path) -> Result<ParameterizedSystem> {
     let path = snapshot_path(input);
     let json = fs::read_to_string(&path)
         .with_context(|| format!("reading prepared snapshot {}", path.display()))?;
-    ParameterizedSystem::from_snapshot_json(&json)
+    let system = ParameterizedSystem::from_snapshot_json(&json)
         .map_err(|e| anyhow::anyhow!(e.to_string()))
-        .with_context(|| format!("validating prepared snapshot {}", path.display()))
+        .with_context(|| format!("validating prepared snapshot {}", path.display()))?;
+    if let Some(reason) = system.export_only_reason() {
+        anyhow::bail!("{}: {reason}", path.display());
+    }
+    Ok(system)
 }
 
 fn default_protocol(system: &ParameterizedSystem) -> SimulationProtocol {
@@ -487,16 +563,59 @@ fn memory_policy(mode: MemoryMode, mib: Option<u64>) -> Result<(MemoryPolicy, Op
 
 fn apply_cli_overrides(
     mut protocol: SimulationProtocol,
-    minimization_iterations: Option<usize>,
-    seed: Option<u64>,
-) -> SimulationProtocol {
-    if let Some(iterations) = minimization_iterations {
+    common: &CommonArgs,
+) -> Result<SimulationProtocol> {
+    if let Some(iterations) = common.minimization_iterations {
         protocol.minimization_iterations = iterations;
     }
-    if let Some(seed) = seed {
+    if let Some(seed) = common.seed {
         protocol.seed = seed;
     }
+    if let Some(timestep_fs) = common.timestep_fs {
+        protocol.timestep_fs = timestep_fs;
+    }
+    // after the time step: the water rule depends on it
+    if let Some(factor) = common.hmr {
+        protocol.set_mass_repartitioning(factor, common.hmr_water);
+    }
     protocol
+        .validate()
+        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    Ok(protocol)
+}
+
+/// The leap-frog Nose-Hoover integrator holds the kinetic energy of the
+/// half-step velocities at the target; at 4 fs that energy overstates the
+/// fast librations of water whose hydrogens keep 1.008 Da, so water
+/// translation runs cold and the box dense (README, hydrogen mass
+/// repartitioning). Repartitioning the water too removes the difference.
+fn note_light_water(system: &ParameterizedSystem, protocol: &SimulationProtocol) {
+    if !protocol.uses_leapfrog() || protocol.timestep_fs <= 2.0 {
+        return;
+    }
+    let light = glysys_energy::pbc::classify_waters(system)
+        .iter()
+        .flat_map(|water| [water[1], water[2]])
+        .any(|hydrogen| {
+            system.atoms()[hydrogen].mass() < glysys_dynamics::explicit::REPARTITIONED_HYDROGEN_AMU
+        });
+    if light {
+        eprintln!(
+            "note: leap-frog Nose-Hoover at {} fs with 1.008 Da water hydrogens runs water translation cold and the box dense; repartition the water too (--hmr does for this integrator unless --hmr-water false; or mass-repartition-factor in the .mdp, as GROMACS does)",
+            protocol.timestep_fs
+        );
+    }
+}
+
+/// A resume continues the checkpoint's model: options that would change it
+/// are refused rather than ignored.
+fn refuse_model_overrides_on_resume(common: &CommonArgs) -> Result<()> {
+    if common.hmr.is_some() || common.timestep_fs.is_some() {
+        bail!(
+            "--hmr and --timestep-fs set up a new run; a resume keeps the checkpoint's masses and time step"
+        );
+    }
+    Ok(())
 }
 
 fn configure_threads(threads: Option<usize>) -> Result<usize> {
@@ -625,17 +744,6 @@ fn scheduled_advance_limit(
         .min(until_stage)
 }
 
-fn checkpoint_due_at(
-    protocol: &SimulationProtocol,
-    completed_step: usize,
-    interval: usize,
-) -> bool {
-    completed_step > 0
-        && (completed_step.is_multiple_of(interval.max(1))
-            || protocol.is_stage_boundary(completed_step)
-            || completed_step == protocol.total_steps())
-}
-
 fn construct(
     system: ParameterizedSystem,
     protocol: SimulationProtocol,
@@ -645,20 +753,35 @@ fn construct(
         .map_err(|e| anyhow::anyhow!(e.to_string()))
 }
 
-fn write_metadata(
-    output: &Path,
-    threads: usize,
-    session: &ExecutionSession,
+/// What `run.json` reports about a run's integration, beside its state and
+/// diagnostics.
+struct RunTimes {
     started: Instant,
     simulation_seconds: f64,
     simulation_ns: f64,
-    observables_every: Option<usize>,
-    checkpoint_write_count: u64,
     setup_and_minimization_seconds: f64,
     file_output_seconds: f64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_metadata(
+    output: &Path,
+    threads: usize,
+    state: &glysys_dynamics::SimulationState,
+    diagnostics: &ExecutionDiagnostics,
+    times: RunTimes,
+    observables_every: Option<usize>,
+    checkpoint_write_count: u64,
+    extra: Option<serde_json::Value>,
 ) -> Result<()> {
-    let state = session.state();
-    let mut diagnostics = session.diagnostics().clone();
+    let RunTimes {
+        started,
+        simulation_seconds,
+        simulation_ns,
+        setup_and_minimization_seconds,
+        file_output_seconds,
+    } = times;
+    let mut diagnostics = diagnostics.clone();
     diagnostics.checkpoint_write_count = checkpoint_write_count;
     diagnostics
         .stage_timings_ms
@@ -667,7 +790,7 @@ fn write_metadata(
         "setupAndMinimization".into(),
         setup_and_minimization_seconds * 1000.0,
     );
-    let metadata = serde_json::json!({
+    let mut metadata = serde_json::json!({
         "schemaVersion": glysys_runtime::RUNTIME_SCHEMA_VERSION,
         "runtimeSchemaVersion": glysys_runtime::RUNTIME_SCHEMA_VERSION,
         "checkpointSchemaVersion": glysys_runtime::CHECKPOINT_SCHEMA_VERSION,
@@ -698,17 +821,15 @@ fn write_metadata(
         "fallbackReason": diagnostics.fallback_reason,
         "diagnostics": diagnostics,
     });
+    if let (Some(object), Some(serde_json::Value::Object(extra))) =
+        (metadata.as_object_mut(), extra)
+    {
+        object.extend(extra);
+    }
     fs::write(
         output.join("run.json"),
         serde_json::to_vec_pretty(&metadata)?,
     )?;
-    Ok(())
-}
-
-fn write_checkpoint(output: &Path, checkpoint: &RuntimeCheckpoint) -> Result<()> {
-    let temporary = output.join("checkpoint.json.tmp");
-    fs::write(&temporary, serde_json::to_vec(checkpoint)?)?;
-    fs::rename(temporary, output.join("checkpoint.json"))?;
     Ok(())
 }
 
@@ -722,68 +843,27 @@ fn run_loop(
     observables_every: Option<usize>,
     trajectory: TrajectoryArgs,
 ) -> Result<()> {
-    if observables_every == Some(0) {
-        bail!("--observables-every must be positive");
+    // `--backend vulkan` refuses what the GPU cannot run; `auto` falls back
+    // and says so once (run.json keeps the reason too).
+    if requested_backend == "auto"
+        && let Some(reason) = &session.diagnostics().fallback_reason
+    {
+        eprintln!(
+            "backend auto -> {}: {reason}",
+            session.diagnostics().actual_backend
+        );
     }
-    fs::create_dir_all(output)?;
-    if trajectory.atoms == TrajectoryAtoms::Solute && !output.join("solute").exists() {
-        // The dry solute with its parameters: what a GROMACS workflow gets
-        // by stripping the solvent from its topology afterwards.
-        system
-            .solute()
-            .write_bundle(output.join("solute"))
-            .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-    }
-    let checkpoint_ps = trajectory.checkpoint_ps;
-    let mut trajectory = TrajectoryWriter::open(
+    let mut out = RunOutput::open(
         output,
         system,
-        trajectory.format,
-        trajectory.atoms,
-        session.state().protocol.save_every,
-        session.state().protocol.timestep_fs * 0.001,
+        &session.state().protocol,
+        trajectory,
+        observables_every,
+        session
+            .checkpoint()
+            .map_err(|e| anyhow::anyhow!(e.to_string()))?,
     )?;
-    let mut observables = observables_every
-        .map(|_| {
-            OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(output.join("observables.jsonl"))
-                .map(BufWriter::new)
-                .with_context(|| "opening observables.jsonl")
-        })
-        .transpose()?;
-    let mut initial_checkpoint = session
-        .checkpoint()
-        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-    let mut checkpoint_write_count = 0u64;
-    let mut file_output_seconds = 0.0;
-    let initial_file_output = Instant::now();
-    if initial_checkpoint.state.step == 0 {
-        // The live checkpoint is replaced periodically for restart. Preserve
-        // the minimized step-zero state separately for reproducible external
-        // references (for example, an independent OpenMM trajectory).
-        checkpoint_write_count += 1;
-        initial_checkpoint.diagnostics.checkpoint_write_count = checkpoint_write_count;
-        fs::write(
-            output.join("step-zero-reference-checkpoint.json"),
-            serde_json::to_vec(&initial_checkpoint)?,
-        )?;
-    }
-    checkpoint_write_count += 1;
-    initial_checkpoint.diagnostics.checkpoint_write_count = checkpoint_write_count;
-    write_checkpoint(output, &initial_checkpoint)?;
-    let initial_file_output_seconds = initial_file_output.elapsed().as_secs_f64();
-    file_output_seconds += initial_file_output_seconds;
-    // Keep restart I/O off the per-100-step submission cadence. Five
-    // simulated picoseconds (the default) bounds recovery loss while avoiding
-    // thousands of multi-megabyte checkpoint rewrites in a nanosecond
-    // qualification run.
-    if !(checkpoint_ps.is_finite() && checkpoint_ps > 0.) {
-        bail!("--checkpoint-ps must be positive");
-    }
-    let checkpoint_interval =
-        ((checkpoint_ps / (session.state().protocol.timestep_fs * 0.001)).round() as usize).max(1);
+    let checkpoint_interval = out.checkpoint_interval;
     let masses: Vec<_> = system.atoms().iter().map(|atom| atom.mass()).collect();
     let starting_step = session.current_step();
     let simulation_started = Instant::now();
@@ -845,80 +925,50 @@ fn run_loop(
             };
             (result.chunk.last_step, result.chunk.frames, None)
         };
-        let has_frames = !frames.is_empty();
-        let frame_output_started = Instant::now();
-        for frame in &frames {
-            trajectory.write(frame)?;
-        }
-        if has_frames {
-            trajectory.flush()?;
-        }
-        file_output_seconds += frame_output_started.elapsed().as_secs_f64();
-        let observable_due = observables_every.is_some_and(|interval| {
-            completed_step > current_step
-                && (completed_step.is_multiple_of(interval)
-                    || completed_step == session.state().protocol.total_steps())
-        });
-        if observable_due {
-            let (potential, kinetic, temperature) = scalar_observation.map_or_else(
-                || {
-                    let kinetic = glysys_dynamics::explicit::kinetic_energy(
-                        &masses,
-                        &session.state().velocities,
-                    );
-                    let dof = if session.state().degrees_of_freedom == 0 {
-                        3 * masses.len()
-                    } else {
-                        session.state().degrees_of_freedom
-                    };
-                    (
-                        session.state().potential_energy,
-                        kinetic,
-                        glysys_dynamics::explicit::kinetic_temperature(kinetic, dof),
-                    )
-                },
-                |observation| {
-                    (
-                        observation.potential_energy_kcal_mol,
-                        observation.kinetic_energy_kcal_mol,
-                        observation.temperature_k,
-                    )
-                },
-            );
-            let sample = serde_json::json!({
-                "step": completed_step,
-                "timePs": completed_step as f64 * session.state().protocol.timestep_fs * 0.001,
-                "segment": session.state().protocol.stage_info(completed_step).1,
-                "potentialEnergyKcalMol": potential,
-                "kineticEnergyKcalMol": kinetic,
-                "temperatureK": temperature,
-                "backend": session.diagnostics().actual_backend,
-                "fallbackReason": session.diagnostics().fallback_reason,
-            });
-            if let Some(writer) = observables.as_mut() {
-                let output_started = Instant::now();
-                serde_json::to_writer(&mut *writer, &sample)?;
-                writer.write_all(b"\n")?;
-                writer.flush()?;
-                file_output_seconds += output_started.elapsed().as_secs_f64();
-            }
-        }
-        let checkpoint_due = completed_step > current_step
-            && checkpoint_due_at(
-                &session.state().protocol,
-                completed_step,
-                checkpoint_interval,
-            );
-        if checkpoint_due {
-            let mut checkpoint = session
-                .checkpoint()
-                .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-            checkpoint_write_count += 1;
-            checkpoint.diagnostics.checkpoint_write_count = checkpoint_write_count;
-            let output_started = Instant::now();
-            write_checkpoint(output, &checkpoint)?;
-            file_output_seconds += output_started.elapsed().as_secs_f64();
-        }
+        out.write_frames(&frames)?;
+        out.observe(
+            &session.state().protocol,
+            current_step,
+            completed_step,
+            || {
+                scalar_observation.map_or_else(
+                    || {
+                        // the kinetic energy the frames report (for BAOAB, of
+                        // the velocities of the middle of the step)
+                        let kinetic = session.reported_kinetic_energy();
+                        let dof = if session.state().degrees_of_freedom == 0 {
+                            3 * masses.len()
+                        } else {
+                            session.state().degrees_of_freedom
+                        };
+                        (
+                            session.state().potential_energy,
+                            kinetic,
+                            glysys_dynamics::explicit::kinetic_temperature(kinetic, dof),
+                        )
+                    },
+                    |observation| {
+                        (
+                            observation.potential_energy_kcal_mol,
+                            observation.kinetic_energy_kcal_mol,
+                            observation.temperature_k,
+                        )
+                    },
+                )
+            },
+            &session.diagnostics().actual_backend,
+            session.diagnostics().fallback_reason.as_ref(),
+        )?;
+        let checkpoint_due = out.checkpoint_if_due(
+            &session.state().protocol,
+            current_step,
+            completed_step,
+            || {
+                session
+                    .checkpoint()
+                    .map_err(|e| anyhow::anyhow!(e.to_string()))
+            },
+        )?;
         if checkpoint_due || last_progress.elapsed() >= std::time::Duration::from_secs(1) {
             eprintln!(
                 "step={}/{} backend={} threads={threads}",
@@ -936,15 +986,22 @@ fn run_loop(
     write_metadata(
         output,
         threads,
-        &session,
-        started,
-        simulation_seconds,
-        simulation_ns,
+        session.state(),
+        session.diagnostics(),
+        RunTimes {
+            started,
+            simulation_seconds,
+            simulation_ns,
+            setup_and_minimization_seconds: (simulation_started
+                .duration_since(started)
+                .as_secs_f64()
+                - out.initial_file_output_seconds)
+                .max(0.0),
+            file_output_seconds: out.file_output_seconds,
+        },
         observables_every,
-        checkpoint_write_count,
-        (simulation_started.duration_since(started).as_secs_f64() - initial_file_output_seconds)
-            .max(0.0),
-        file_output_seconds,
+        out.checkpoint_write_count,
+        None,
     )?;
     Ok(())
 }
@@ -971,9 +1028,8 @@ fn run(args: RunArgs) -> Result<()> {
             &args.common.gromacs_mdp,
             &system,
         )?,
-        args.common.minimization_iterations,
-        args.common.seed,
-    );
+        &args.common,
+    )?;
     if let Some(steps) = args.steps {
         protocol.production_steps = steps;
         protocol.equilibration_steps = 0;
@@ -1005,31 +1061,179 @@ fn run(args: RunArgs) -> Result<()> {
         args.common.explicit_gpu_neighbor_skin_angstrom,
     );
     options.memory_budget_bytes = budget;
+    options.explicit_gpu_pair_splits = args.common.explicit_gpu_pair_splits;
+    let requested_backend = match args.common.backend {
+        Backend::Auto => "auto",
+        Backend::Cpu => "cpu",
+        Backend::Vulkan => "vulkan",
+    };
+    if args.replicas > 1 {
+        if batched_replicas(args.replica_execution, &protocol, &options, args.replicas)? {
+            return replicas::run_batched(
+                &args.output,
+                args.replicas,
+                system,
+                protocol,
+                options,
+                threads,
+                args.observables_every,
+                args.trajectory,
+            );
+        }
+        return run_replicas(&args, system, protocol, options, threads, requested_backend);
+    }
+    if args.replicas == 0 {
+        bail!("--replicas must be positive");
+    }
     let started = Instant::now();
-    let session = construct(system.clone(), protocol, options)?;
+    let session = construct(system, protocol, options)?;
+    // The session's system carries the masses the run integrates (after any
+    // hydrogen mass repartitioning of the protocol).
+    let system = session.system().clone();
+    note_light_water(&system, &session.state().protocol);
     run_loop(
         session,
         &system,
         &args.output,
         threads,
         started,
-        match args.common.backend {
-            Backend::Auto => "auto",
-            Backend::Cpu => "cpu",
-            Backend::Vulkan => "vulkan",
-        },
+        requested_backend,
         args.observables_every,
         args.trajectory,
     )
 }
 
+/// Whether `--replicas` runs batched, with a line saying how the replicas
+/// run and, for sessions under auto, why.
+fn batched_replicas(
+    mode: ReplicaExecution,
+    protocol: &SimulationProtocol,
+    options: &ExecutionOptions,
+    replicas: usize,
+) -> Result<bool> {
+    let reason = glysys_runtime::batch_unsupported_reason(protocol, options);
+    match (mode, reason) {
+        (ReplicaExecution::Sessions, _) => {
+            eprintln!(
+                "replicas: {replicas} sessions sharing one device (--replica-execution sessions)"
+            );
+            Ok(false)
+        }
+        (ReplicaExecution::Auto, Some(reason)) => {
+            eprintln!("replicas: {replicas} sessions sharing one device; not batched: {reason}");
+            Ok(false)
+        }
+        (ReplicaExecution::Batched, Some(reason)) => {
+            bail!("--replica-execution batched: {reason}")
+        }
+        (_, None) => Ok(true),
+    }
+}
+
+/// The GPU context replicas share, or none for a CPU run (each CPU session
+/// works alone) or when no adapter is available (each session then makes
+/// its own choice and records it).
+fn shared_replica_context(options: &ExecutionOptions) -> Option<glysys_gpu::GpuContext> {
+    if options.backend == BackendPreference::Cpu {
+        return None;
+    }
+    pollster::block_on(glysys_gpu::GpuContext::new(
+        options.context_options("GlySys replicas"),
+    ))
+    .ok()
+}
+
+fn replica_directory(output: &Path, replica: usize) -> PathBuf {
+    output.join(format!("replica-{:03}", replica + 1))
+}
+
+/// `run --replicas N`: N sessions of one system with seeds seed, seed + 1,
+/// ..., each in its own thread and output directory, all on one GPU context.
+fn run_replicas(
+    args: &RunArgs,
+    system: ParameterizedSystem,
+    protocol: SimulationProtocol,
+    options: ExecutionOptions,
+    threads: usize,
+    requested_backend: &'static str,
+) -> Result<()> {
+    for replica in 0..args.replicas {
+        let output = replica_directory(&args.output, replica);
+        if output.join("checkpoint.json").exists() {
+            bail!(
+                "replica directory {} already contains a run; use 'resume' on it or choose a new output",
+                output.display()
+            );
+        }
+    }
+    let context = shared_replica_context(&options);
+    let started = Instant::now();
+    let results: Vec<Result<()>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..args.replicas)
+            .map(|replica| {
+                let system = system.clone();
+                let mut protocol = protocol.clone();
+                protocol.seed = protocol.seed.wrapping_add(replica as u64);
+                let options = options.clone();
+                let context = context.clone();
+                let output = replica_directory(&args.output, replica);
+                let observables_every = args.observables_every;
+                let trajectory = args.trajectory;
+                scope.spawn(move || -> Result<()> {
+                    let session =
+                        pollster::block_on(ExecutionSession::new_simulation_with_context(
+                            system, protocol, options, context,
+                        ))
+                        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+                    // The masses the replica integrates (after any hydrogen
+                    // mass repartitioning of the protocol), as for one run.
+                    let system = session.system().clone();
+                    if replica == 0 {
+                        note_light_water(&system, &session.state().protocol);
+                    }
+                    run_loop(
+                        session,
+                        &system,
+                        &output,
+                        threads,
+                        started,
+                        requested_backend,
+                        observables_every,
+                        trajectory,
+                    )
+                    .with_context(|| format!("replica {}", replica + 1))
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("replica thread panicked")))
+            })
+            .collect()
+    });
+    for result in results {
+        result?;
+    }
+    Ok(())
+}
+
 fn resume(args: ResumeArgs) -> Result<()> {
+    if args.replicas == 0 {
+        bail!("--replicas must be positive");
+    }
+    if args.replicas > 1 {
+        return resume_replicas(args);
+    }
     if !args.output.join("checkpoint.json").is_file() {
         bail!(
             "resume output directory has no checkpoint.json: {}",
             args.output.display()
         );
     }
+    refuse_model_overrides_on_resume(&args.common)?;
     let system = load_system(&args.common.input)?;
     let checkpoint = fs::read_to_string(args.output.join("checkpoint.json"))
         .with_context(|| format!("reading checkpoint in {}", args.output.display()))?;
@@ -1049,13 +1253,15 @@ fn resume(args: ResumeArgs) -> Result<()> {
         args.common.explicit_gpu_neighbor_skin_angstrom,
     );
     options.memory_budget_bytes = budget;
+    options.explicit_gpu_pair_splits = args.common.explicit_gpu_pair_splits;
     let started = Instant::now();
     let session = pollster::block_on(ExecutionSession::from_checkpoint(
-        system.clone(),
+        system,
         runtime_checkpoint,
         options,
     ))
     .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    let system = session.system().clone();
     run_loop(
         session,
         &system,
@@ -1067,6 +1273,44 @@ fn resume(args: ResumeArgs) -> Result<()> {
             Backend::Cpu => "cpu",
             Backend::Vulkan => "vulkan",
         },
+        args.observables_every,
+        args.trajectory,
+    )
+}
+
+/// `resume --replicas N`: the replica directories of a batched run, batched
+/// again.
+fn resume_replicas(args: ResumeArgs) -> Result<()> {
+    refuse_model_overrides_on_resume(&args.common)?;
+    let system = load_system(&args.common.input)?;
+    let checkpoints = replicas::replica_checkpoints(&args.output, args.replicas)?;
+    let protocol = &checkpoints[0].state.protocol;
+    let _selection = choose_backend(args.common.backend, protocol)?;
+    let threads = configure_threads(args.common.threads)?;
+    let (memory, budget) = memory_policy(args.common.gpu_memory, args.common.gpu_memory_mib)?;
+    let mut options = execution_options(
+        args.common.backend,
+        memory,
+        threads,
+        args.common.implicit_gpu_lanes_per_target.count(),
+        args.common.implicit_gpu_packet_steps.count(),
+        args.common.explicit_gpu_tiled_nonbonded,
+        args.common.explicit_gpu_neighbor_skin_angstrom,
+    );
+    options.memory_budget_bytes = budget;
+    options.explicit_gpu_pair_splits = args.common.explicit_gpu_pair_splits;
+    if let Some(reason) = glysys_runtime::batch_unsupported_reason(protocol, &options) {
+        bail!(
+            "--replicas {}: the replicas cannot run batched ({reason}); resume each replica directory alone",
+            args.replicas
+        );
+    }
+    replicas::resume_batched(
+        &args.output,
+        checkpoints,
+        system,
+        options,
+        threads,
         args.observables_every,
         args.trajectory,
     )
@@ -1202,6 +1446,7 @@ fn benchmark(args: BenchmarkArgs) -> Result<()> {
         })
         .transpose()?;
     let mut protocol = if let Some(checkpoint) = &checkpoint {
+        refuse_model_overrides_on_resume(&args.common)?;
         checkpoint.state.protocol.clone()
     } else {
         apply_cli_overrides(
@@ -1210,16 +1455,25 @@ fn benchmark(args: BenchmarkArgs) -> Result<()> {
                 &args.common.gromacs_mdp,
                 &system,
             )?,
-            args.common.minimization_iterations,
-            args.common.seed,
-        )
+            &args.common,
+        )?
     };
     extend_benchmark_schedule(&mut protocol)?;
     if let Some(checkpoint) = &mut checkpoint {
         // Keep the caller's canonical coordinates, velocities, RNG and
         // model identity, but extend only this in-memory schedule so warmup
         // and timed windows cannot be truncated by a short source protocol.
-        checkpoint.state.protocol = protocol.clone();
+        // The explicit models that hash their stage list (leap-frog, staged
+        // NPT) check the checkpoint against its own schedule and re-sign it.
+        if protocol.solvent == SolventModel::Explicit {
+            let mut integrated = system.clone();
+            glysys_dynamics::apply_mass_repartitioning(&mut integrated, &protocol)
+                .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+            glysys_dynamics::explicit::reschedule(&integrated, &mut checkpoint.state, &protocol)
+                .map_err(|e| anyhow::anyhow!("starting checkpoint: {e}"))?;
+        } else {
+            checkpoint.state.protocol = protocol.clone();
+        }
     }
     let _selection = choose_backend(args.common.backend, &protocol)?;
     let threads = configure_threads(args.common.threads)?;
@@ -1234,6 +1488,7 @@ fn benchmark(args: BenchmarkArgs) -> Result<()> {
         args.common.explicit_gpu_neighbor_skin_angstrom,
     );
     options.memory_budget_bytes = budget;
+    options.explicit_gpu_pair_splits = args.common.explicit_gpu_pair_splits;
     options.profile_gpu_timing = matches!(args.profile_timing, BenchmarkTiming::Gpu);
 
     let initial_setup = Instant::now();
@@ -1246,6 +1501,57 @@ fn benchmark(args: BenchmarkArgs) -> Result<()> {
             .map_err(|e| anyhow::anyhow!(e.to_string()))?
     };
     let initial_setup_seconds = initial_setup.elapsed().as_secs_f64();
+    if args.replicas == 0 {
+        bail!("--replicas must be positive");
+    }
+    if args.replicas > 1 {
+        if args.repeats != 1 || args.ending_checkpoint.is_some() {
+            bail!("--replicas takes one repeat and no ending checkpoint");
+        }
+        let protocol = canonical.state.protocol.clone();
+        if batched_replicas(args.replica_execution, &protocol, &options, args.replicas)? {
+            let copies = replicas::benchmark_copies(&system, &canonical, args.replicas);
+            let mut result = replicas::benchmark_batched(
+                &system,
+                copies,
+                options,
+                args.warmup_steps,
+                args.seconds.map(std::time::Duration::from_secs_f64),
+                args.steps.unwrap_or(100),
+            )?;
+            if let Some(object) = result.as_object_mut() {
+                object.extend([
+                    ("schemaVersion".into(), serde_json::json!(1)),
+                    ("atoms".into(), serde_json::json!(system.atom_count())),
+                    ("threads".into(), serde_json::json!(threads)),
+                    ("requestedBackend".into(), serde_json::json!(args.common.backend)),
+                    ("durationSeconds".into(), serde_json::json!(args.seconds)),
+                    ("initialSetupSeconds".into(), serde_json::json!(initial_setup_seconds)),
+                    ("protocol".into(), serde_json::json!(protocol)),
+                    ("modelVersion".into(), serde_json::json!(canonical.state.model_version)),
+                    (
+                        "outputPolicy".into(),
+                        serde_json::json!("coordinate frames suppressed; full-state synchronization of every replica at each native advance boundary"),
+                    ),
+                ]);
+            }
+            let json = serde_json::to_vec_pretty(&result)?;
+            if let Some(path) = &args.json_output {
+                fs::write(path, &json)
+                    .with_context(|| format!("writing benchmark JSON {}", path.display()))?;
+            }
+            println!("{}", String::from_utf8(json).expect("JSON is UTF-8"));
+            return Ok(());
+        }
+        return benchmark_replicas(
+            &args,
+            &system,
+            canonical,
+            options,
+            threads,
+            initial_setup_seconds,
+        );
+    }
     let fixed_steps = args.steps.unwrap_or(100);
     let mut records = Vec::with_capacity(args.repeats);
     let mut total_restore_seconds = 0.0;
@@ -1369,6 +1675,299 @@ fn benchmark(args: BenchmarkArgs) -> Result<()> {
     }
     println!("{}", String::from_utf8(json).expect("JSON is UTF-8"));
     Ok(())
+}
+
+/// `benchmark --replicas N`: N sessions restored from the same starting
+/// state on one GPU context, one thread each. After its warmup every thread
+/// waits for the others, then all advance through the same wall-clock window
+/// (or the same number of steps); the aggregate is the simulated time of all
+/// replicas over the time from the common start to the last finish.
+fn benchmark_replicas(
+    args: &BenchmarkArgs,
+    system: &ParameterizedSystem,
+    canonical: RuntimeCheckpoint,
+    options: ExecutionOptions,
+    threads: usize,
+    initial_setup_seconds: f64,
+) -> Result<()> {
+    if args.repeats != 1 || args.ending_checkpoint.is_some() {
+        bail!("--replicas takes one repeat and no ending checkpoint");
+    }
+    let replicas = args.replicas;
+    let context = shared_replica_context(&options);
+    let restore_started = Instant::now();
+    let mut sessions = Vec::with_capacity(replicas);
+    for copy in replicas::benchmark_copies(system, &canonical, replicas) {
+        sessions.push(
+            pollster::block_on(ExecutionSession::from_checkpoint_with_context(
+                system.clone(),
+                copy,
+                options.clone(),
+                context.clone(),
+            ))
+            .map_err(|e| anyhow::anyhow!(e.to_string()))?,
+        );
+    }
+    let restore_seconds = restore_started.elapsed().as_secs_f64();
+    let barrier = std::sync::Barrier::new(replicas);
+    let window = args.seconds.map(std::time::Duration::from_secs_f64);
+    let fixed_steps = args.steps.unwrap_or(100);
+    let common_start = std::sync::OnceLock::<Instant>::new();
+    let records: Vec<Result<serde_json::Value>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = sessions
+            .into_iter()
+            .enumerate()
+            .map(|(replica, mut session)| {
+                let barrier = &barrier;
+                let common_start = &common_start;
+                scope.spawn(move || -> Result<serde_json::Value> {
+                    let warmup = advance_exact_steps(&mut session, args.warmup_steps);
+                    // Every thread reaches the barrier, also after a failed
+                    // warmup, so that no other thread waits forever.
+                    barrier.wait();
+                    let warmup = warmup?;
+                    let start = *common_start.get_or_init(Instant::now);
+                    let initial_step = session.state().step;
+                    let steps = if let Some(window) = window {
+                        // Batches sized to end near the window, as for one
+                        // replica.
+                        let mut completed = 0usize;
+                        let mut rate = None;
+                        while start.elapsed() < window {
+                            let elapsed = start.elapsed().as_secs_f64();
+                            let batch = timed_benchmark_batch_steps(
+                                preferred_batch_steps(&session),
+                                elapsed,
+                                window.as_secs_f64(),
+                                rate,
+                            );
+                            let packet = Instant::now();
+                            let advanced = advance_exact_steps(&mut session, batch)?;
+                            completed += advanced;
+                            let observed =
+                                advanced as f64 / packet.elapsed().as_secs_f64().max(1e-9);
+                            rate = Some(rate.map_or(observed, |r: f64| 0.5 * r + 0.5 * observed));
+                        }
+                        completed
+                    } else {
+                        advance_exact_steps(&mut session, fixed_steps)?
+                    };
+                    let seconds = start.elapsed().as_secs_f64();
+                    let simulated_ps =
+                        steps as f64 * session.state().protocol.timestep_fs * 0.001;
+                    Ok(serde_json::json!({
+                        "replica": replica + 1,
+                        "backend": session.diagnostics().actual_backend,
+                        "fallbackReason": session.diagnostics().fallback_reason,
+                        "startStep": initial_step,
+                        "warmupSteps": warmup,
+                        "steps": steps,
+                        "simulatedPs": simulated_ps,
+                        "secondsFromCommonStart": seconds,
+                        "nsPerDay": simulated_ps / 1000.0 / seconds.max(f64::MIN_POSITIVE) * 86400.0,
+                    }))
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("replica thread panicked")))
+            })
+            .collect()
+    });
+    let records: Vec<serde_json::Value> = records.into_iter().collect::<Result<_>>()?;
+    let total_ps: f64 = records
+        .iter()
+        .filter_map(|record| record["simulatedPs"].as_f64())
+        .sum();
+    let wall = records
+        .iter()
+        .filter_map(|record| record["secondsFromCommonStart"].as_f64())
+        .fold(0.0, f64::max);
+    let mut rates: Vec<f64> = records
+        .iter()
+        .filter_map(|record| record["nsPerDay"].as_f64())
+        .collect();
+    let result = serde_json::json!({
+        "schemaVersion": 1,
+        "atoms": system.atom_count(),
+        "threads": threads,
+        "replicas": replicas,
+        "replicaExecution": "one GPU context (device and queue) shared by all replicas; one host thread per replica, each submitting its own command buffers",
+        "requestedBackend": args.common.backend,
+        "warmupSteps": args.warmup_steps,
+        "fixedSteps": args.steps,
+        "durationSeconds": args.seconds,
+        "replicaRecords": records,
+        "aggregateNsPerDay": total_ps / 1000.0 / wall.max(f64::MIN_POSITIVE) * 86400.0,
+        "medianReplicaNsPerDay": median(&mut rates),
+        "initialSetupSeconds": initial_setup_seconds,
+        "restoreSeconds": restore_seconds,
+        "protocol": canonical.state.protocol,
+        "modelVersion": canonical.state.model_version,
+        "outputPolicy": "coordinate frames suppressed; full-state synchronization occurs at each native advance boundary",
+    });
+    let json = serde_json::to_vec_pretty(&result)?;
+    if let Some(path) = &args.json_output {
+        fs::write(path, &json)
+            .with_context(|| format!("writing benchmark JSON {}", path.display()))?;
+    }
+    println!("{}", String::from_utf8(json).expect("JSON is UTF-8"));
+    Ok(())
+}
+
+#[cfg(test)]
+mod hmr_cli_tests {
+    use super::*;
+    use glysys_dynamics::{
+        ConstraintModel, ElectrostaticsModel, Ensemble, PressureCoupling, Thermostat,
+        ThermostatGroup,
+    };
+
+    fn common(extra: &[&str]) -> CommonArgs {
+        let mut args = vec!["glysys-md", "run", "--input", "in", "--output", "out"];
+        args.extend_from_slice(extra);
+        let Command::Run(run) = Cli::try_parse_from(args).unwrap().command else {
+            panic!("parsed as another command");
+        };
+        run.common
+    }
+
+    fn langevin() -> SimulationProtocol {
+        SimulationProtocol {
+            solvent: glysys_dynamics::SolventModel::Explicit,
+            constraints: ConstraintModel::Settle,
+            thermostat: Thermostat::Langevin,
+            cutoff_angstrom: Some(9.0),
+            rf_dielectric: Some(78.5),
+            ..Default::default()
+        }
+    }
+
+    /// The GOTW recipe's integrator: leap-frog with Nose-Hoover and
+    /// Parrinello-Rahman.
+    fn leapfrog() -> SimulationProtocol {
+        let group = |name: &str| ThermostatGroup {
+            name: name.into(),
+            tau_ps: 1.0,
+            reference_temperature_k: 300.0,
+        };
+        SimulationProtocol {
+            thermostat: Thermostat::NoseHoover,
+            electrostatics: ElectrostaticsModel::Pme,
+            equilibration_ensemble: Ensemble::Nvt,
+            production_ensemble: Ensemble::Npt,
+            pressure_coupling: PressureCoupling::ParrinelloRahman,
+            pressure_tau_ps: Some(5.0),
+            pressure_compressibility_bar_inverse: vec![4.5e-5],
+            thermostat_groups: vec![group("WAT"), group("System_&_!WAT")],
+            com_mode: Some("linear".into()),
+            com_groups: vec!["WAT".into(), "System_&_!WAT".into()],
+            dispersion_correction: true,
+            rf_dielectric: None,
+            ..langevin()
+        }
+    }
+
+    /// `--hmr` follows GROMACS' rule (water too) for the leap-frog
+    /// integrator above 2 fs and ParmEd's otherwise; `--hmr-water` decides
+    /// it either way.
+    #[test]
+    fn run_time_repartitioning_takes_the_water_for_leapfrog_above_2_fs() {
+        let resolved = |protocol: SimulationProtocol, extra: &[&str]| {
+            let protocol = apply_cli_overrides(protocol, &common(extra)).unwrap();
+            (
+                protocol.mass_repartition_factor,
+                protocol.mass_repartition_water,
+            )
+        };
+        let four = ["--hmr", "--timestep-fs", "4"];
+        assert_eq!(resolved(leapfrog(), &four), (Some(3.0), true));
+        assert_eq!(resolved(leapfrog(), &["--hmr"]), (Some(3.0), false));
+        assert_eq!(resolved(langevin(), &four), (Some(3.0), false));
+        let mut lf_middle = langevin();
+        lf_middle.langevin_discretization = glysys_dynamics::LangevinDiscretization::LfMiddle;
+        assert_eq!(resolved(lf_middle, &four), (Some(3.0), false));
+        // the explicit choice wins, in both directions
+        let mut off = four.to_vec();
+        off.extend(["--hmr-water", "false"]);
+        assert_eq!(resolved(leapfrog(), &off), (Some(3.0), false));
+        assert_eq!(
+            resolved(langevin(), &["--hmr", "--timestep-fs", "4", "--hmr-water"]),
+            (Some(3.0), true)
+        );
+        assert_eq!(
+            resolved(leapfrog(), &["--hmr", "2.5", "--timestep-fs", "4"]),
+            (Some(2.5), true)
+        );
+        // without --hmr nothing is repartitioned, and --hmr-water needs it
+        assert_eq!(resolved(leapfrog(), &["--timestep-fs", "2"]), (None, false));
+        let mut args = vec!["glysys-md", "run", "--input", "in", "--output", "out"];
+        args.extend(["--hmr-water"]);
+        assert!(Cli::try_parse_from(args).is_err());
+    }
+}
+
+#[cfg(test)]
+mod replica_tests {
+    use super::*;
+
+    /// `run --replicas 2` on the CPU: one directory per replica, seeds
+    /// counted up from the protocol's, independent trajectories.
+    #[test]
+    fn replicas_run_in_their_own_directories_with_consecutive_seeds() {
+        let system = glysys::SystemBuilder::new(glysys::BuildOptions {
+            add_water: false,
+            add_ions: false,
+            ..Default::default()
+        })
+        .unwrap()
+        .prepare_pdb_str(include_str!("../../../tests/fixtures/dipeptide.pdb"))
+        .unwrap();
+        let input = tempfile::tempdir().unwrap();
+        system.write_bundle(input.path()).unwrap();
+        let output = tempfile::tempdir().unwrap();
+        let out = output.path().join("replicas");
+        let cli = Cli::try_parse_from([
+            "glysys-md",
+            "run",
+            "--input",
+            input.path().to_str().unwrap(),
+            "--output",
+            out.to_str().unwrap(),
+            "--backend",
+            "cpu",
+            "--threads",
+            "1",
+            "--minimization-iterations",
+            "0",
+            "--steps",
+            "20",
+            "--seed",
+            "41",
+            "--replicas",
+            "2",
+        ])
+        .unwrap();
+        let Command::Run(args) = cli.command else {
+            panic!("parsed as another command");
+        };
+        run(args).unwrap();
+        let read = |replica: &str| -> RuntimeCheckpoint {
+            let json = fs::read_to_string(out.join(replica).join("checkpoint.json")).unwrap();
+            RuntimeCheckpoint::decode(&json).unwrap()
+        };
+        let (first, second) = (read("replica-001"), read("replica-002"));
+        assert_eq!(first.state.step, 20);
+        assert_eq!(second.state.step, 20);
+        assert_eq!(first.state.protocol.seed, 41);
+        assert_eq!(second.state.protocol.seed, 42);
+        assert_ne!(first.state.velocities, second.state.velocities);
+        assert_eq!(replica_directory(&out, 9), out.join("replica-010"));
+    }
 }
 
 #[cfg(test)]

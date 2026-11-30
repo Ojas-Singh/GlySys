@@ -194,6 +194,16 @@ pub struct LbfgsConfig {
     /// aware of a deadline.
     #[serde(default)]
     pub time_limit_seconds: Option<f64>,
+    /// Optional largest change of any coordinate in a steepest-descent trial
+    /// (the first iteration, and any whose quasi-Newton direction is not a
+    /// descent direction): its line search starts from the step that moves
+    /// no coordinate further, rather than from `initial_step` times the
+    /// gradient. Quasi-Newton directions carry their own curvature scale and
+    /// are not limited. OpenMM's L-BFGS normalises its first step in the same
+    /// spirit; for atomic coordinates it keeps the first step out of a
+    /// strained structure from pushing atoms into each other.
+    #[serde(default)]
+    pub max_coordinate_step: Option<f64>,
 }
 
 impl Default for LbfgsConfig {
@@ -205,6 +215,7 @@ impl Default for LbfgsConfig {
             initial_step: 0.1,
             armijo: 1.0e-4,
             time_limit_seconds: None,
+            max_coordinate_step: None,
         }
     }
 }

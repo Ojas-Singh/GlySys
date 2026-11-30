@@ -1,0 +1,51 @@
+REMARK   1 CUT FROM PDB 6Q85: THE D-PEPTIDE E/DLE/9-DTY/13 AND ITS C-TERMINAL AMIDE NH2 E 202,
+REMARK   1 DEPOSITED AFTER A TER (AND, IN THE ENTRY, AFTER THE CHAIN'S LIGANDS) WITH
+REMARK   1 LINK C DTY E 13 - N NH2 E 202; HEAVY ATOMS
+LINK         C   DLE E   9                 N   DAL E  10     1555   1555  1.33  
+LINK         C   DAL E  10                 N   DLY E  11     1555   1555  1.33  
+LINK         C   DLY E  11                 N   DLY E  12     1555   1555  1.33  
+LINK         C   DLY E  12                 N   DTY E  13     1555   1555  1.33  
+LINK         C   DTY E  13                 N   NH2 E 202     1555   1555  1.33  
+HETATM  874  N   DLE E   9      -5.306 -50.948 -30.461  1.00 47.17           N  
+HETATM  875  CA  DLE E   9      -3.985 -51.557 -30.620  1.00 47.50           C  
+HETATM  876  CB  DLE E   9      -3.331 -51.847 -29.267  1.00 45.97           C  
+HETATM  877  CG  DLE E   9      -3.864 -53.035 -28.454  1.00 48.31           C  
+HETATM  878  CD1 DLE E   9      -3.654 -54.355 -29.189  1.00 43.72           C  
+HETATM  879  CD2 DLE E   9      -3.241 -53.085 -27.048  1.00 47.81           C  
+HETATM  880  C   DLE E   9      -3.069 -50.675 -31.470  1.00 48.01           C  
+HETATM  881  O   DLE E   9      -2.304 -51.177 -32.300  1.00 47.90           O  
+HETATM  882  N   DAL E  10      -3.157 -49.364 -31.272  1.00 47.69           N  
+HETATM  883  CA  DAL E  10      -2.369 -48.436 -32.071  1.00 47.11           C  
+HETATM  884  CB  DAL E  10      -2.550 -47.014 -31.580  1.00 43.30           C  
+HETATM  885  C   DAL E  10      -2.750 -48.559 -33.547  1.00 48.72           C  
+HETATM  886  O   DAL E  10      -1.882 -48.631 -34.409  1.00 51.07           O  
+HETATM  887  N   DLY E  11      -4.049 -48.603 -33.831  1.00 51.39           N  
+HETATM  888  CA  DLY E  11      -4.520 -48.787 -35.201  1.00 54.79           C  
+HETATM  889  C   DLY E  11      -4.129 -50.161 -35.728  1.00 54.98           C  
+HETATM  890  O   DLY E  11      -3.688 -50.289 -36.866  1.00 57.05           O  
+HETATM  891  CB  DLY E  11      -6.041 -48.619 -35.297  1.00 55.46           C  
+HETATM  892  CG  DLY E  11      -6.540 -47.208 -35.033  1.00 56.36           C  
+HETATM  893  N   DLY E  12      -4.296 -51.184 -34.897  1.00 53.20           N  
+HETATM  894  CA  DLY E  12      -4.061 -52.558 -35.329  1.00 54.69           C  
+HETATM  895  C   DLY E  12      -2.600 -52.804 -35.693  1.00 56.96           C  
+HETATM  896  O   DLY E  12      -2.302 -53.474 -36.678  1.00 59.21           O  
+HETATM  897  CB  DLY E  12      -4.501 -53.555 -34.253  1.00 53.42           C  
+HETATM  898  CG  DLY E  12      -4.634 -54.990 -34.752  1.00 59.29           C  
+HETATM  899  CD  DLY E  12      -4.806 -55.962 -33.596  1.00 65.93           C  
+HETATM  900  CE  DLY E  12      -5.385 -57.292 -34.046  1.00 73.56           C  
+HETATM  901  NZ  DLY E  12      -6.842 -57.186 -34.387  1.00 78.60           N  
+HETATM  902  N   DTY E  13      -1.684 -52.256 -34.905  1.00 53.64           N  
+HETATM  903  CA  DTY E  13      -0.275 -52.577 -35.102  1.00 54.12           C  
+HETATM  904  C   DTY E  13       0.541 -51.440 -35.709  1.00 55.45           C  
+HETATM  905  O   DTY E  13       1.720 -51.611 -36.021  1.00 56.32           O  
+HETATM  906  CB  DTY E  13       0.339 -53.078 -33.795  1.00 49.69           C  
+HETATM  907  CG  DTY E  13      -0.239 -54.408 -33.384  1.00 48.13           C  
+HETATM  908  CD1 DTY E  13      -1.220 -54.491 -32.401  1.00 43.39           C  
+HETATM  909  CD2 DTY E  13       0.164 -55.581 -34.011  1.00 49.58           C  
+HETATM  910  CE1 DTY E  13      -1.762 -55.706 -32.039  1.00 44.97           C  
+HETATM  911  CE2 DTY E  13      -0.372 -56.800 -33.656  1.00 49.24           C  
+HETATM  912  CZ  DTY E  13      -1.340 -56.854 -32.672  1.00 49.09           C  
+HETATM  913  OH  DTY E  13      -1.869 -58.067 -32.321  1.00 53.05           O  
+TER
+HETATM 3662  N   NH2 E 202      -0.098 -50.289 -35.889  1.00 53.20           N  
+END

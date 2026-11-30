@@ -164,12 +164,14 @@ fn reference(
     let parameters = PmeParameters::new(ALPHA, grid.map(|points| points as usize), 4).unwrap();
     let q: Vec<f64> = charges.iter().map(|q| f64::from(*q)).collect();
     let mut engine = PmeEngine::from_charges(&q, &[], parameters).unwrap();
+    // `sys` holds positions minus half the box; the CPU engine takes them in
+    // the frame of the box.
     let coords: Vec<Vec3> = positions
         .iter()
         .map(|p| Vec3 {
-            x: f64::from(p[0]),
-            y: f64::from(p[1]),
-            z: f64::from(p[2]),
+            x: f64::from(p[0]) + 0.5 * f64::from(box_xyz[0]),
+            y: f64::from(p[1]) + 0.5 * f64::from(box_xyz[1]),
+            z: f64::from(p[2]) + 0.5 * f64::from(box_xyz[2]),
         })
         .collect();
     let box_vec = BoxVectors::new(
@@ -190,9 +192,10 @@ fn reference(
         .evaluate_into(&coords, &box_vec, &mut gradients, true)
         .unwrap();
     let terms = engine.last_terms();
-    // No excluded pairs and no net charge: the virial is the reciprocal one.
+    // No excluded pairs and no net charge (to rounding, for the charges of a
+    // prepared system): the virial is the reciprocal one.
     assert_eq!(terms.excluded_pairs, 0.0);
-    assert_eq!(terms.background, 0.0);
+    assert!(terms.background.abs() < 1e-6, "{}", terms.background);
     Reference {
         gradients: gradients.iter().map(|g| [g.x, g.y, g.z]).collect(),
         energy: terms.reciprocal,
@@ -501,29 +504,38 @@ fn reciprocal_pme_matches_the_cpu_engine() {
     eprintln!("adapter: {}", context.adapter_info().name);
     let box_xyz = [40.0f32, 44.0, 52.0];
     let lengths = box_xyz.map(f64::from);
-    // A loose spacing gives two different sizes; the default one a cube.
+    // Three different sizes at either spacing, with odd radices on every
+    // axis; and the power-of-two cube of the radix-2 engine.
     let loose = PmeSizing::new(3_000, lengths, 1.5).unwrap().grid;
-    assert_eq!(loose, [32, 32, 64]);
+    assert_eq!(loose, [27, 30, 35]);
     validate(
         &context,
-        "40x44x52 A, mesh 32x32x64",
+        "40x44x52 A, mesh 27x30x35",
         box_xyz,
         loose,
         0x9E37_79B9_7F4A_7C15,
     );
     let fine = PmeSizing::new(3_000, lengths, 1.2).unwrap().grid;
-    assert_eq!(fine, [64, 64, 64]);
+    assert_eq!(fine, [35, 40, 45]);
     validate(
         &context,
-        "40x44x52 A, mesh 64x64x64",
+        "40x44x52 A, mesh 35x40x45",
         box_xyz,
         fine,
         0x2545_F491_4F6C_DD1D,
     );
+    validate(
+        &context,
+        "40x44x52 A, mesh 64x64x64",
+        box_xyz,
+        [64, 64, 64],
+        0x2545_F491_4F6C_DD1D,
+    );
 }
 
-/// Every line length from 16 to 256 points on every axis: sixteen lines to a
-/// workgroup down to one, with and without the leading radix-2 stage.
+/// Line lengths from 8 to 256 points on every axis: 32 lines to a workgroup
+/// down to one, every radix (4, 2, 3, 5, 7) as first and last stage, odd and
+/// even numbers of mesh rows, and workgroups whose last lines are left over.
 #[test]
 fn reciprocal_pme_handles_every_line_length_on_every_axis() {
     let _guard = gpu_test_guard();
@@ -531,12 +543,16 @@ fn reciprocal_pme_handles_every_line_length_on_every_axis() {
         return;
     };
     for (box_xyz, grid) in [
-        ([14.0f32, 120.0, 250.0], [16u32, 128, 256]),
-        ([250.0, 14.0, 120.0], [256, 16, 128]),
-        ([120.0, 250.0, 14.0], [128, 256, 16]),
-        ([60.0, 28.0, 14.0], [64, 32, 16]),
-        ([28.0, 60.0, 28.0], [32, 64, 32]),
-        ([14.0, 14.0, 14.0], [16, 16, 16]),
+        ([14.0f32, 120.0, 250.0], [14u32, 120, 250]),
+        ([250.0, 14.0, 120.0], [250, 14, 120]),
+        ([120.0, 250.0, 14.0], [120, 250, 14]),
+        ([256.0, 8.0, 16.0], [256, 8, 16]),
+        ([60.0, 28.0, 14.0], [60, 28, 14]),
+        ([28.0, 63.0, 27.0], [28, 63, 27]),
+        ([35.0, 45.0, 35.0], [35, 45, 35]),
+        ([49.0, 25.0, 9.0], [49, 25, 9]),
+        ([8.0, 21.0, 15.0], [8, 21, 15]),
+        ([14.0, 14.0, 14.0], [14, 14, 14]),
     ] {
         assert_eq!(
             PmeSizing::new(3_000, box_xyz.map(f64::from), 1.0)
@@ -620,7 +636,11 @@ fn reciprocal_pme_timing() {
         // Next to nothing to compute: what seven dispatches and the chains of
         // memory reads inside them cost by themselves.
         (64usize, [14.0f32, 14.0, 14.0], [16u32, 16, 16]),
+        // A glycan box: its own mesh, and the power-of-two one above it.
+        (8_000, [41.9, 50.5, 39.6], [35, 45, 35]),
+        (8_000, [41.9, 50.5, 39.6], [64, 64, 64]),
         (9_000, [45.0, 45.0, 45.0], [64, 64, 64]),
+        (100_000, [100.0, 100.0, 100.0], [84, 84, 84]),
         (100_000, [100.0, 100.0, 100.0], [128, 128, 128]),
     ] {
         time_chain(&context, atoms, box_xyz, grid, false);
@@ -778,5 +798,48 @@ fn time_chain(context: &GpuContext, atoms: usize, box_xyz: [f32; 3], grid: [u32;
             report.join(", "),
             per_kernel.iter().sum::<f64>() / PROFILED as f64,
         );
+    }
+}
+
+/// The charges and positions of a prepared system, on the mesh the CPU
+/// engine picks for its box and on the power-of-two one above it. Set
+/// `GLYSYS_PME_SNAPSHOT` to a prepared directory (with
+/// `system.snapshot.json`) to run it.
+#[test]
+#[ignore = "requires GLYSYS_PME_SNAPSHOT"]
+fn reciprocal_pme_matches_the_cpu_engine_on_a_prepared_system() {
+    let Ok(directory) = std::env::var("GLYSYS_PME_SNAPSHOT") else {
+        return;
+    };
+    let _guard = gpu_test_guard();
+    let Some(context) = context(false) else {
+        return;
+    };
+    let json = std::fs::read_to_string(format!("{directory}/system.snapshot.json")).unwrap();
+    let system = glysys::ParameterizedSystem::from_snapshot_json(&json).unwrap();
+    let box_xyz = system.box_angstrom().map(|length| length as f32);
+    let q: Vec<f32> = system.atoms().iter().map(|a| a.charge() as f32).collect();
+    let positions: Vec<[f32; 3]> = system
+        .coordinates()
+        .iter()
+        .map(|p| {
+            [
+                (p.x - 0.5 * f64::from(box_xyz[0])) as f32,
+                (p.y - 0.5 * f64::from(box_xyz[1])) as f32,
+                (p.z - 0.5 * f64::from(box_xyz[2])) as f32,
+            ]
+        })
+        .collect();
+    let lengths = box_xyz.map(f64::from);
+    let grid = PmeSizing::new(q.len() as u32, lengths, 1.2).unwrap().grid;
+    for grid in [grid, grid.map(u32::next_power_of_two)] {
+        let harness = Harness::new(&context, q.len(), grid);
+        harness.set_system(&q, &positions);
+        harness.mesh.upload(context.queue(), box_xyz);
+        harness.clear_acc();
+        let output = harness.run(true, [0.0; 3]);
+        let expected = reference(&q, &positions, box_xyz, grid);
+        let tag = format!("{directory}, mesh {}x{}x{}", grid[0], grid[1], grid[2]);
+        assert_within(&tag, &compare(&tag, q.len(), &output, &expected));
     }
 }

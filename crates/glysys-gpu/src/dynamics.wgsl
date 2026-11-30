@@ -24,7 +24,7 @@ fn before_force(@builtin(global_invocation_id) id:vec3<u32>){
  }
  v=decay*v+sqrt(step.values.z*invmass)*random;
  movement+=0.5*dt*v;
- if(dot(movement,movement)>1.){atomicStore(&invalid,1u);}
+ if(dot(movement,movement)>1.){atomicOr(&invalid,1u);}
  coordinates[i]=vec4<f32>(coordinates[i].xyz+movement,1.);
  velocities[i]=vec4<f32>(v,invmass);
 }
@@ -78,7 +78,7 @@ fn lf_drift_thermostat_snapshot(@builtin(global_invocation_id) id:vec3<u32>){
  let random=rng_normal3(bitcast<u32>(noise[i].w));noise[i]=random;
  let new_velocity=step.values.y*old_velocity+sqrt(step.values.z*invmass)*random.xyz;
  let trial_position=half_position+0.5*dt*new_velocity;
- if(dot(trial_position-old_position,trial_position-old_position)>1.0){atomicStore(&invalid,1u);}
+ if(dot(trial_position-old_position,trial_position-old_position)>1.0){atomicOr(&invalid,1u);}
  velocities[i]=vec4<f32>(new_velocity,invmass);coordinates[i]=vec4<f32>(trial_position,1.0);trial_coordinates[i]=vec4<f32>(trial_position,1.0);
 }
 @compute @workgroup_size(64)

@@ -24,6 +24,47 @@ impl ExplicitTerms {
     pub(crate) fn contains(&self, atom: usize) -> bool {
         self.atoms.contains(&atom)
     }
+
+    /// Follow the atoms to their new indices (`remap[old] = new`) when the
+    /// system's atoms are reordered, e.g. grouped by covalent molecule.
+    pub(crate) fn remap(&mut self, remap: &[usize]) {
+        let map = |atoms: &mut [usize]| {
+            for atom in atoms {
+                *atom = remap[*atom];
+            }
+        };
+        self.atoms = self.atoms.iter().map(|&atom| remap[atom]).collect();
+        self.bonds = std::mem::take(&mut self.bonds)
+            .into_values()
+            .map(|mut bond| {
+                map(&mut bond.atoms);
+                bond.atoms = canonical(bond.atoms);
+                (bond.atoms, bond)
+            })
+            .collect();
+        self.angles = std::mem::take(&mut self.angles)
+            .into_values()
+            .map(|mut angle| {
+                map(&mut angle.atoms);
+                angle.atoms = canonical(angle.atoms);
+                (angle.atoms, angle)
+            })
+            .collect();
+        self.propers = std::mem::take(&mut self.propers)
+            .into_iter()
+            .map(|(mut key, mut terms)| {
+                map(&mut key);
+                let key = canonical(key);
+                for term in &mut terms {
+                    term.atoms = key;
+                }
+                (key, terms)
+            })
+            .collect();
+        for improper in &mut self.impropers {
+            map(&mut improper.atoms);
+        }
+    }
 }
 
 pub(crate) fn canonical<const N: usize>(atoms: [usize; N]) -> [usize; N] {
@@ -75,11 +116,27 @@ pub(crate) fn parameterize(
         })?;
         present[definition] = Some(residue_atom);
     }
+    // A hydrogen whose heavy atom is an absent leaving atom leaves with it,
+    // whatever the definition flags it (PLM's H on its leaving O1, DAF's HO1).
+    let absent_leaving = component
+        .atoms
+        .iter()
+        .zip(&present)
+        .filter(|(atom, slot)| slot.is_none() && atom.leaving && atom.element != "H")
+        .map(|(atom, _)| atom.name.as_str())
+        .collect::<std::collections::HashSet<_>>();
+    let leaves_with_parent = |atom: &crate::fix::ComponentAtom| {
+        atom.element == "H"
+            && component.bonds.iter().any(|bond| {
+                (bond.first == atom.name && absent_leaving.contains(bond.second.as_str()))
+                    || (bond.second == atom.name && absent_leaving.contains(bond.first.as_str()))
+            })
+    };
     let missing = component
         .atoms
         .iter()
         .zip(&present)
-        .filter(|(atom, slot)| slot.is_none() && !atom.leaving)
+        .filter(|(atom, slot)| slot.is_none() && !atom.leaving && !leaves_with_parent(atom))
         .map(|(atom, _)| atom.name.clone())
         .collect::<Vec<_>>();
     if !missing.is_empty() {

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use crate::amber_data;
-use crate::{BuildError, Result};
+use crate::{BuildError, ProteinForceField, Result, WaterModel};
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct BondParameter {
@@ -24,6 +24,17 @@ pub(crate) struct TorsionParameter {
     pub scnb: f64,
 }
 
+/// A residue-specific CMAP grid (`frcmod.ff19SB`): the energy, in kcal/mol,
+/// on a `resolution` x `resolution` grid of (phi, psi) from -180 degrees in
+/// steps of 360 / `resolution`, in the order of the parameter file.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct CmapParameter {
+    pub title: String,
+    pub residues: Vec<String>,
+    pub resolution: usize,
+    pub values: Vec<f64>,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct ParameterSet {
     masses: HashMap<String, f64>,
@@ -31,9 +42,18 @@ pub(crate) struct ParameterSet {
     angles: HashMap<[String; 3], AngleParameter>,
     dihedrals: Vec<([String; 4], TorsionParameter)>,
     pending_dihedral: Option<([String; 4], f64, f64)>,
-    impropers: Vec<([String; 4], TorsionParameter)>,
+    /// Improper lines in reading order, each with the number of the file it
+    /// was read from (a line read again replaces the earlier copy in place).
+    impropers: Vec<([String; 4], TorsionParameter, usize)>,
+    /// Files read so far.
+    files: usize,
     nonbonded: HashMap<String, (f64, f64)>,
     nonbonded_aliases: HashMap<String, String>,
+    /// CMAP grids in the order the parameter files define them.
+    cmaps: Vec<CmapParameter>,
+    /// Torsion lookups already answered, by the four types joined: a lookup scans every pattern,
+    /// and a system or the template check asks the same few hundred type quadruples thousands of times.
+    torsion_cache: std::sync::Mutex<HashMap<String, Option<Vec<TorsionParameter>>>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -45,21 +65,88 @@ enum Section {
     Dihedral,
     Improper,
     Nonbond,
+    Cmap,
+}
+
+/// The parameter files of one system, in the order tleap loads them: the
+/// protein leaprc, `leaprc.DNA.OL15` and `leaprc.RNA.OL3`, `leaprc.GLYCAM_06j-1`
+/// and the water leaprc. With ff19SB the nucleic-acid and GLYCAM files are
+/// loaded only for a system that holds such residues, as a tleap user sources
+/// them only then: loaded after ff19SB they redefine parameters ff19SB changed
+/// (`parm10.dat` and `GLYCAM_06j.dat` give the S, SH and HS Lennard-Jones
+/// parameters of parm10). With ff14SB every file is always loaded; none of
+/// them changes a parameter ff14SB uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct Stack {
+    pub protein: ProteinForceField,
+    pub water: WaterModel,
+    pub nucleic: bool,
+    pub glycam: bool,
 }
 
 impl ParameterSet {
+    /// ff14SB, OL15/OL3, GLYCAM06j-1, TIP3P and its ions.
     pub(crate) fn load() -> Result<Self> {
+        Self::load_stack(Stack {
+            protein: ProteinForceField::Ff14sb,
+            water: WaterModel::Tip3p,
+            nucleic: true,
+            glycam: true,
+        })
+    }
+
+    pub(crate) fn load_stack(stack: Stack) -> Result<Self> {
         let mut parameters = Self::default();
-        parameters.parse_legacy(amber_data::PARM10)?;
-        // OL15 only defines DNA-specific atom types (C1, C2, C7, CJ); RNA
-        // OL3 is parm10 itself.  ff14SB is applied afterwards as in tleap.
-        parameters.parse_frcmod(amber_data::DNA_OL15_FRCMOD)?;
-        parameters.parse_frcmod(amber_data::FF14SB)?;
-        parameters.parse_legacy(amber_data::GLYCAM)?;
-        parameters.parse_frcmod(amber_data::TIP3P)?;
-        parameters.parse_frcmod(amber_data::IONS_JC)?;
-        // Li/Merz 12-6 compromise (CM) set for divalent ions in TIP3P.
-        parameters.parse_frcmod(amber_data::IONS_LM)?;
+        match stack.protein {
+            ProteinForceField::Ff14sb => {
+                parameters.parse_legacy(amber_data::PARM10)?;
+                // OL15 only defines DNA-specific atom types (C1, C2, C7, CJ); RNA
+                // OL3 is parm10 itself.  ff14SB is applied afterwards as in tleap.
+                parameters.parse_frcmod(amber_data::DNA_OL15_FRCMOD)?;
+                parameters.parse_frcmod(amber_data::FF14SB)?;
+                parameters.parse_legacy(amber_data::GLYCAM)?;
+            }
+            ProteinForceField::Ff19sb => {
+                parameters.parse_legacy(amber_data::PARM19)?;
+                parameters.parse_frcmod(amber_data::FF19SB)?;
+                if stack.nucleic {
+                    // leaprc.DNA.OL15 and leaprc.RNA.OL3 both load parm10.dat.
+                    parameters.parse_legacy(amber_data::PARM10)?;
+                    parameters.parse_frcmod(amber_data::DNA_OL15_FRCMOD)?;
+                }
+                if stack.glycam {
+                    parameters.parse_legacy(amber_data::GLYCAM)?;
+                }
+            }
+        }
+        match stack.water {
+            WaterModel::Tip3p => {
+                parameters.parse_frcmod(amber_data::TIP3P)?;
+                parameters.parse_frcmod(amber_data::IONS_JC)?;
+                // Li/Merz 12-6 compromise (CM) set for divalent ions in TIP3P.
+                parameters.parse_frcmod(amber_data::IONS_LM)?;
+            }
+            WaterModel::Opc => {
+                parameters.parse_frcmod(amber_data::OPC)?;
+                // Li/Merz 12-6 for OPC: HFE set for monovalent, CM set for
+                // multivalent ions.
+                parameters.parse_frcmod(amber_data::IONS_LM_OPC)?;
+            }
+            WaterModel::Opc3 => {
+                parameters.parse_frcmod(amber_data::OPC3)?;
+                parameters.parse_frcmod(amber_data::IONS_LM_OPC3)?;
+            }
+            WaterModel::Spce => {
+                parameters.parse_frcmod(amber_data::SPCE)?;
+                parameters.parse_frcmod(amber_data::IONS_JC_SPCE)?;
+                parameters.parse_frcmod(amber_data::IONS_LM_SPCE)?;
+            }
+            WaterModel::Tip4pew => {
+                parameters.parse_frcmod(amber_data::TIP4PEW)?;
+                parameters.parse_frcmod(amber_data::IONS_JC_TIP4PEW)?;
+                parameters.parse_frcmod(amber_data::IONS_LM_TIP4PEW)?;
+            }
+        }
         for _ in 0..4 {
             let aliases = parameters.nonbonded_aliases.clone();
             for (alias, source) in aliases {
@@ -137,6 +224,7 @@ impl ParameterSet {
             .ok_or_else(|| BuildError::MissingParameter {
                 kind: "nonbonded",
                 types: atom_type.to_string(),
+                at: String::new(),
             })
     }
 
@@ -147,6 +235,7 @@ impl ParameterSet {
             .ok_or_else(|| BuildError::MissingParameter {
                 kind: "bond",
                 types: format!("{first}-{second}"),
+                at: String::new(),
             })
     }
 
@@ -160,21 +249,137 @@ impl ParameterSet {
             .ok_or_else(|| BuildError::MissingParameter {
                 kind: "angle",
                 types: format!("{first}-{second}-{third}"),
+                at: String::new(),
             })
     }
 
     pub(crate) fn dihedrals(&self, types: [&str; 4]) -> Result<Vec<TorsionParameter>> {
-        best_torsions(&self.dihedrals, types, false).ok_or_else(|| BuildError::MissingParameter {
-            kind: "dihedral",
-            types: types.join("-"),
-        })
+        self.cached_dihedral(types)
+            .ok_or_else(|| BuildError::MissingParameter {
+                kind: "dihedral",
+                types: types.join("-"),
+                at: String::new(),
+            })
     }
 
-    pub(crate) fn improper(&self, types: [&str; 4]) -> Option<Vec<TorsionParameter>> {
-        best_torsions(&self.impropers, types, true)
+    /// `best_torsions` over the proper patterns, remembered per query (the patterns do not change once
+    /// loaded, so the answer is the same every time).
+    fn cached_dihedral(&self, types: [&str; 4]) -> Option<Vec<TorsionParameter>> {
+        // atom types never contain a NUL, so it separates them unambiguously
+        let key = types.join("\0");
+        let mut cache = self
+            .torsion_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(found) = cache.get(&key) {
+            return found.clone();
+        }
+        let found = best_torsions(&self.dihedrals, types, false);
+        cache.insert(key, found.clone());
+        found
+    }
+
+    /// The improper torsion of a centre of type `center` bonded to atoms of
+    /// types `outer` (in ascending atom index), as tleap assigns it (LEaP
+    /// parmSet.c `zbParmSetBuildImproperTorsion`, `zbParmSetAddToImproper`):
+    /// one parameter line, the one with the fewest wildcards; among equally
+    /// specific lines the first found, searching the files from the last read
+    /// and each file in order.  Returns the line and which of `outer` go to
+    /// its positions 1, 2 and 4; the atom order is then settled by
+    /// [`amber_improper_order`].
+    pub(crate) fn amber_improper(&self, center: &str, outer: [&str; 3]) -> Option<AmberImproper> {
+        const PERMUTATIONS: [[usize; 3]; 6] = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        let fits = |expected: &str, actual: &str| expected == "X" || expected == actual;
+        let mut best: Option<((usize, std::cmp::Reverse<usize>, usize), AmberImproper)> = None;
+        for (position, (pattern, parameter, file)) in self.impropers.iter().enumerate() {
+            if !fits(&pattern[2], center) || pattern[2] == "X" {
+                continue;
+            }
+            let Some(order) = PERMUTATIONS.iter().find(|order| {
+                fits(&pattern[0], outer[order[0]])
+                    && fits(&pattern[1], outer[order[1]])
+                    && fits(&pattern[3], outer[order[2]])
+            }) else {
+                continue;
+            };
+            let generality = pattern.iter().filter(|value| *value == "X").count();
+            let rank = (generality, std::cmp::Reverse(*file), position);
+            if best.as_ref().is_none_or(|(known, _)| rank < *known) {
+                best = Some((
+                    rank,
+                    AmberImproper {
+                        parameter: *parameter,
+                        order: *order,
+                        line: pattern.clone(),
+                    },
+                ));
+            }
+        }
+        best.map(|(_, found)| found)
+    }
+
+    /// The same improper as tleap writes it for a parameter line already
+    /// used in this system: tleap keeps each line it uses in the unit's own
+    /// parameter set in its sorted form (outer types in ASCII order,
+    /// wildcards first) and finds later centres there, so they take that
+    /// order (wildcard and same-type atoms by index).
+    pub(crate) fn amber_improper_again(
+        &self,
+        found: &AmberImproper,
+        outer: [&str; 3],
+    ) -> ([usize; 3], [String; 3]) {
+        let key = |value: &String| {
+            if value == "X" {
+                " ".to_string()
+            } else {
+                value.clone()
+            }
+        };
+        let mut sorted = [&found.line[0], &found.line[1], &found.line[3]];
+        sorted.sort_by_key(|value| key(value));
+        let fits = |expected: &str, actual: &str| expected == "X" || expected == actual;
+        const PERMUTATIONS: [[usize; 3]; 6] = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        let order = PERMUTATIONS
+            .iter()
+            .find(|order| {
+                fits(sorted[0], outer[order[0]])
+                    && fits(sorted[1], outer[order[1]])
+                    && fits(sorted[2], outer[order[2]])
+            })
+            .copied()
+            .unwrap_or(found.order);
+        (order, sorted.map(|value| value.clone()))
+    }
+
+    /// Every CMAP grid, in the order the parameter files define them.
+    pub(crate) fn cmaps(&self) -> &[CmapParameter] {
+        &self.cmaps
+    }
+
+    /// The CMAP grid tleap gives a residue of this name (the last one whose
+    /// residue list holds it), as an index into [`Self::cmaps`].
+    pub(crate) fn cmap_for_residue(&self, residue: &str) -> Option<usize> {
+        self.cmaps
+            .iter()
+            .rposition(|cmap| cmap.residues.iter().any(|name| name == residue))
     }
 
     fn parse_legacy(&mut self, contents: &str) -> Result<()> {
+        self.files += 1;
         let blocks = split_blocks(contents);
         if blocks.len() < 5 {
             return Err(BuildError::ForceField(
@@ -210,8 +415,14 @@ impl ParameterSet {
     }
 
     fn parse_frcmod(&mut self, contents: &str) -> Result<()> {
+        self.files += 1;
         let mut section = Section::None;
-        for line in contents.lines().skip(1) {
+        let mut lines = contents.lines().skip(1);
+        while let Some(line) = lines.next() {
+            if section == Section::Cmap {
+                self.parse_cmap_line(line, &mut lines)?;
+                continue;
+            }
             // tleap recognizes frcmod sections by their first four letters
             // (NONBOND, IMPROPER, DIHEDRAL, ...).
             let trimmed = line.trim();
@@ -228,6 +439,8 @@ impl ParameterSet {
                 "DIHE" => Section::Dihedral,
                 "IMPR" => Section::Improper,
                 "NONB" => Section::Nonbond,
+                // CMAP is the last section of an frcmod file (frcmod.ff19SB).
+                "CMAP" => Section::Cmap,
                 _ => {
                     if !line.trim().is_empty() {
                         self.parse_lines(section, std::iter::once(line))?;
@@ -239,11 +452,99 @@ impl ParameterSet {
         Ok(())
     }
 
+    /// One line of an frcmod CMAP section: `%FLAG CMAP_COUNT`, `CMAP_TITLE`
+    /// (title on the next line), `CMAP_RESLIST n` (residue names on the
+    /// following lines), `CMAP_RESOLUTION r` and `CMAP_PARAMETER` (r x r
+    /// values on the following lines).
+    fn parse_cmap_line<'a>(
+        &mut self,
+        line: &'a str,
+        lines: &mut impl Iterator<Item = &'a str>,
+    ) -> Result<()> {
+        let invalid = |what: &str| BuildError::ForceField(format!("invalid CMAP section: {what}"));
+        let fields = line.split_whitespace().collect::<Vec<_>>();
+        if fields.first() != Some(&"%FLAG") {
+            return if fields.is_empty() {
+                Ok(())
+            } else {
+                Err(invalid(line))
+            };
+        }
+        match fields.get(1).copied() {
+            Some("CMAP_COUNT") => self.cmaps.push(CmapParameter {
+                title: String::new(),
+                residues: Vec::new(),
+                resolution: 0,
+                values: Vec::new(),
+            }),
+            Some("CMAP_TITLE") => {
+                let title = lines.next().ok_or_else(|| invalid("no title"))?;
+                self.cmaps
+                    .last_mut()
+                    .ok_or_else(|| invalid("title before count"))?
+                    .title = title.trim().to_string();
+            }
+            Some("CMAP_RESLIST") => {
+                let count = fields
+                    .get(2)
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .ok_or_else(|| invalid(line))?;
+                let cmap = self
+                    .cmaps
+                    .last_mut()
+                    .ok_or_else(|| invalid("residues before count"))?;
+                while cmap.residues.len() < count {
+                    let names = lines.next().ok_or_else(|| invalid("short residue list"))?;
+                    cmap.residues
+                        .extend(names.split_whitespace().map(str::to_string));
+                }
+            }
+            Some("CMAP_RESOLUTION") => {
+                let resolution = fields
+                    .get(2)
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .filter(|value| *value > 0)
+                    .ok_or_else(|| invalid(line))?;
+                self.cmaps
+                    .last_mut()
+                    .ok_or_else(|| invalid("resolution before count"))?
+                    .resolution = resolution;
+            }
+            Some("CMAP_PARAMETER") => {
+                let cmap = self
+                    .cmaps
+                    .last_mut()
+                    .ok_or_else(|| invalid("grid before count"))?;
+                let size = cmap.resolution * cmap.resolution;
+                if size == 0 {
+                    return Err(invalid("grid before resolution"));
+                }
+                while cmap.values.len() < size {
+                    let values = lines.next().ok_or_else(|| invalid("short grid"))?;
+                    for value in values.split_whitespace() {
+                        cmap.values
+                            .push(value.parse().map_err(|_| invalid(values))?);
+                    }
+                }
+                if cmap.values.len() != size {
+                    return Err(invalid("grid size"));
+                }
+            }
+            _ => return Err(invalid(line)),
+        }
+        Ok(())
+    }
+
     fn parse_lines<'a>(
         &mut self,
         section: Section,
         lines: impl Iterator<Item = &'a str>,
     ) -> Result<()> {
+        // the patterns may change: forget the answers given so far
+        self.torsion_cache
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
         for raw in lines {
             let line = raw.split('!').next().unwrap_or("").trim_end();
             if line.trim().is_empty()
@@ -332,7 +633,7 @@ impl ParameterSet {
                     if let Some((types, values)) = parse_typed_values(line, 4)
                         && values.len() >= 3
                     {
-                        self.impropers.push((
+                        let entry = (
                             [
                                 types[0].clone(),
                                 types[1].clone(),
@@ -346,7 +647,27 @@ impl ParameterSet {
                                 phase_degrees: values[1],
                                 periodicity: values[2].abs().round() as i32,
                             },
-                        ));
+                            self.files,
+                        );
+                        // A line read again replaces the earlier copy: in
+                        // place within one file; from a later file (parm10.dat
+                        // after parm19.dat for nucleic acids repeats every
+                        // improper) it takes the later file's place, since
+                        // tleap searches each file in its own order.
+                        match self
+                            .impropers
+                            .iter()
+                            .position(|(pattern, _, _)| pattern[..] == types[..4])
+                        {
+                            Some(index) if self.impropers[index].2 == self.files => {
+                                self.impropers[index] = entry
+                            }
+                            Some(index) => {
+                                self.impropers.remove(index);
+                                self.impropers.push(entry);
+                            }
+                            None => self.impropers.push(entry),
+                        }
                     }
                 }
                 Section::Nonbond => {
@@ -354,7 +675,7 @@ impl ParameterSet {
                         self.nonbonded.insert(atom_type, (radius, epsilon));
                     }
                 }
-                Section::None => {}
+                Section::None | Section::Cmap => {}
             }
         }
         Ok(())
@@ -437,6 +758,46 @@ fn canonical_pair(first: &str, second: &str) -> [String; 2] {
     }
 }
 
+/// An improper parameter line matched to a centre (see
+/// [`ParameterSet::amber_improper`]).
+pub(crate) struct AmberImproper {
+    pub parameter: TorsionParameter,
+    /// Which outer atom goes to positions 1, 2 and 4 of the line.
+    pub order: [usize; 3],
+    pub line: [String; 4],
+}
+
+/// tleap's atom order for an improper whose parameter line (outer types
+/// `line`, positions 1, 2 and 4) holds `atoms` (index, atom type) in those
+/// positions: as LEaP's `ParmSetImproperOrderAtoms` finishes, the atoms in
+/// wildcard positions are sorted by index, then atoms of equal type.  Returns
+/// the atoms for positions 1, 2 and 4.
+pub(crate) fn amber_improper_order(atoms: [(usize, &str); 3], line: [&str; 3]) -> [usize; 3] {
+    let mut atoms = atoms;
+    for i in 0..3 {
+        if line[i] != "X" {
+            continue;
+        }
+        let best = (i + 1..3)
+            .filter(|&j| line[j] == "X")
+            .min_by_key(|&j| atoms[j].0)
+            .filter(|&j| atoms[j].0 < atoms[i].0);
+        if let Some(j) = best {
+            atoms.swap(i, j);
+        }
+    }
+    for i in 0..3 {
+        let best = (i + 1..3)
+            .filter(|&j| atoms[j].1 == atoms[i].1)
+            .min_by_key(|&j| atoms[j].0)
+            .filter(|&j| atoms[j].0 < atoms[i].0);
+        if let Some(j) = best {
+            atoms.swap(i, j);
+        }
+    }
+    atoms.map(|(index, _)| index)
+}
+
 fn best_torsions(
     parameters: &[([String; 4], TorsionParameter)],
     query: [&str; 4],
@@ -483,18 +844,11 @@ fn best_torsions(
     (!found.is_empty()).then_some(found)
 }
 
+/// The mass of an atom of `element` that no parameter file gives a mass:
+/// its standard atomic weight ([`crate::elements`]; 0 only for an element
+/// beyond the table, which the prepared-system check refuses).
 pub(crate) fn element_mass(element: u8) -> f64 {
-    match element {
-        1 => 1.008,
-        6 => 12.01,
-        7 => 14.01,
-        8 => 16.00,
-        11 => 22.989_77,
-        15 => 30.97,
-        16 => 32.06,
-        17 => 35.45,
-        _ => 0.0,
-    }
+    crate::elements::standard_atomic_weight(element).unwrap_or(0.0)
 }
 
 #[cfg(test)]
@@ -526,6 +880,100 @@ mod tests {
         assert_eq!(t.len(), 1);
         assert_eq!(t[0].force, 0.7);
         assert_eq!(t[0].scee, 1.2);
+    }
+
+    #[test]
+    fn ff19sb_cmap_grids_are_read_in_file_order() {
+        let stack = |nucleic, glycam| Stack {
+            protein: ProteinForceField::Ff19sb,
+            water: WaterModel::Opc,
+            nucleic,
+            glycam,
+        };
+        let parameters = ParameterSet::load_stack(stack(false, false)).unwrap();
+        let titles = parameters
+            .cmaps()
+            .iter()
+            .map(|cmap| cmap.title.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(titles.len(), 16);
+        assert_eq!((titles[0], titles[15]), ("Gly CMAP", "ASH CMAP"));
+        assert!(
+            parameters
+                .cmaps()
+                .iter()
+                .all(|cmap| cmap.values.len() == 576)
+        );
+        assert_eq!(parameters.cmaps()[0].values[0], 0.82366);
+        let leu = parameters.cmap_for_residue("TRP").unwrap();
+        assert_eq!(parameters.cmaps()[leu].title, "Leu CMAP");
+        assert_eq!(parameters.cmap_for_residue("NLN"), None);
+        // ff19SB's sulfur, unless GLYCAM06j-1 or parm10 (OL15/OL3) follow it.
+        assert_eq!(parameters.nonbonded("S").unwrap(), (1.9825, 0.2824));
+        let glycam = ParameterSet::load_stack(stack(false, true)).unwrap();
+        assert_eq!(glycam.nonbonded("S").unwrap(), (2.0, 0.25));
+        assert_eq!(glycam.nonbonded("SH").unwrap(), (1.9825, 0.2824));
+        let nucleic = ParameterSet::load_stack(stack(true, false)).unwrap();
+        assert_eq!(nucleic.nonbonded("SH").unwrap(), (2.0, 0.25));
+        // parm10.dat after parm19.dat repeats every improper: one copy of
+        // each line, in the later file's place (the list stays in file order).
+        let mut seen = std::collections::HashSet::new();
+        assert!(
+            nucleic
+                .impropers
+                .iter()
+                .all(|(pattern, _, _)| seen.insert(pattern.clone()))
+        );
+        assert!(
+            nucleic
+                .impropers
+                .windows(2)
+                .all(|pair| pair[0].2 <= pair[1].2)
+        );
+        let found = nucleic.amber_improper("C", ["CX", "N", "O"]).unwrap();
+        assert_eq!(found.line, ["X", "X", "C", "O"].map(String::from));
+        let found = nucleic.amber_improper("CB", ["NB", "CB", "CA"]).unwrap();
+        assert_eq!(found.line, ["NB", "CA", "CB", "CB"].map(String::from));
+        // OPC: the extra point and the Li/Merz HFE sodium for OPC.
+        assert_eq!(parameters.bond("OW", "EP").unwrap().length, 0.15939833);
+        assert_eq!(parameters.nonbonded("Na+").unwrap(), (1.467, 0.02960343));
+        assert_eq!(parameters.mass("EP", 0), 0.0);
+    }
+
+    #[test]
+    fn cached_torsion_lookups_answer_as_the_scan_does() {
+        let parameters = ParameterSet::load().unwrap();
+        let templates = super::super::TemplateSet::load().unwrap();
+        let show = |t: &Option<Vec<TorsionParameter>>| format!("{t:?}");
+        let mut checked = 0;
+        for template in templates.glycans() {
+            let types: Vec<&str> = template
+                .atoms
+                .iter()
+                .map(|a| a.atom_type.as_str())
+                .collect();
+            let mut neighbors = vec![Vec::new(); types.len()];
+            for &[a, b] in &template.bonds {
+                neighbors[a].push(b);
+                neighbors[b].push(a);
+            }
+            for &[second, third] in &template.bonds {
+                for &first in neighbors[second].iter().filter(|&&a| a != third) {
+                    for &fourth in neighbors[third]
+                        .iter()
+                        .filter(|&&a| a != second && a != first)
+                    {
+                        let q = [types[first], types[second], types[third], types[fourth]];
+                        let scan = best_torsions(&parameters.dihedrals, q, false);
+                        // the first lookup fills the cache, the second reads it
+                        assert_eq!(show(&parameters.dihedrals(q).ok()), show(&scan));
+                        assert_eq!(show(&parameters.dihedrals(q).ok()), show(&scan));
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(checked > 1000);
     }
 
     #[test]

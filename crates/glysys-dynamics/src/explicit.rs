@@ -32,12 +32,41 @@ const PER_ATOM_TASK: usize = 512;
 /// Below this many atoms the per-atom loops of a step run on the calling
 /// thread: waking the pool for one of them takes longer than the loop.
 const PARALLEL_ATOMS: usize = 32_768;
-/// 1 fs for flexible waters, 2 fs with SETTLE. Larger requests are rejected
-/// rather than silently integrated.
+/// 1 fs for flexible waters, 2 fs with SETTLE, for standard hydrogen masses.
+/// Larger requests are rejected rather than silently integrated;
+/// [`timestep_limit_fs`] gives the limit of a system.
 pub fn max_timestep_fs(constraints: ConstraintModel) -> f64 {
     match constraints {
         ConstraintModel::None => 1.0,
         ConstraintModel::Settle | ConstraintModel::HBonds => 2.0,
+    }
+}
+
+/// Lightest mass a hydrogen outside rigid water needs for a 4 fs step:
+/// three times 1.008 Da (`mass-repartition-factor = 3`), less rounding.
+pub const REPARTITIONED_HYDROGEN_AMU: f64 = 3.0 * glysys::HYDROGEN_MASS_AMU * (1. - 1e-9);
+
+/// Longest time step of a system: [`max_timestep_fs`], and 4 fs when the
+/// bonds to hydrogen are constrained and every hydrogen outside rigid water
+/// carries at least three times its standard mass (hydrogen mass
+/// repartitioning with factor 3 or more). Rigid waters do not limit it.
+pub fn timestep_limit_fs(system: &ParameterizedSystem, constraints: ConstraintModel) -> f64 {
+    let limit = max_timestep_fs(constraints);
+    if constraints == ConstraintModel::None {
+        return limit;
+    }
+    let water: std::collections::HashSet<usize> =
+        classify_waters(system).into_iter().flatten().collect();
+    let repartitioned = system
+        .atoms()
+        .iter()
+        .enumerate()
+        .filter(|(index, atom)| atom.element() == 1 && !water.contains(index))
+        .all(|(_, atom)| atom.mass() >= REPARTITIONED_HYDROGEN_AMU);
+    if repartitioned {
+        super::MAX_EXPLICIT_TIMESTEP_FS
+    } else {
+        limit
     }
 }
 
@@ -269,10 +298,7 @@ fn water_targets(
     system: &ParameterizedSystem,
     waters: &[[usize; 3]],
 ) -> Result<Vec<(f64, f64, f64)>> {
-    waters
-        .iter()
-        .map(|w| glysys_energy::pbc::water_equilibrium(system, *w).map_err(Error::Energy))
-        .collect()
+    glysys_energy::pbc::water_equilibria(system, waters).map_err(Error::Energy)
 }
 
 /// Solute heavy-atom positional restraints at the prepared geometry.
@@ -327,11 +353,21 @@ fn fingerprint(
     // physical recipe and integrator settings, but not stage lengths or
     // coordinate-output cadence.
     if model_version(protocol) == super::EXPLICIT_LF_MIDDLE_MODEL_VERSION {
+        // With the Monte Carlo barostat the pressure and its schedule are
+        // part of the model too; NVT digests stay as they were.
+        let barostat = if protocol.has_npt() {
+            format!(
+                ":P={}:barostat-interval={}",
+                protocol.pressure_bar, protocol.barostat_interval
+            )
+        } else {
+            String::new()
+        };
         return format!(
             "{:x}",
             Sha256::digest(
                 format!(
-                    "{}:{:?}:{:?}:{:?}:dt={}:T={}:friction={}:cutoff={:?}:rf={:?}:dispersion={}:restraints={restraints}:{system:?}",
+                    "{}:{:?}:{:?}:{:?}:dt={}:T={}:friction={}:cutoff={:?}:rf={:?}:dispersion={}{barostat}:restraints={restraints}:{system:?}",
                     model_version(protocol),
                     electrostatics_kind(protocol),
                     protocol.constraints,
@@ -388,6 +424,52 @@ fn fingerprint(
             .as_bytes()
         )
     )
+}
+
+/// Give an explicit checkpoint state another schedule: `schedule` must be the
+/// state's protocol apart from stage lengths (`equilibration_steps`,
+/// `production_steps`, each stage's `steps`) and the frame cadence
+/// (`save_every`). The state must belong to `system`, the system it
+/// integrates (with the protocol's hydrogen mass repartitioning applied, as
+/// the runtime applies it): the fingerprint check of a restore, against the
+/// state's own protocol. Its fingerprint is then recomputed.
+/// The leap-frog and staged models hash their stage list, so a benchmark that
+/// lengthens a checkpoint's last stage to time a window past the end of the
+/// run needs this; LF-middle states pass unchanged.
+pub fn reschedule(
+    system: &ParameterizedSystem,
+    state: &mut SimulationState,
+    schedule: &SimulationProtocol,
+) -> Result<()> {
+    let restraints = system
+        .atom_count()
+        .saturating_sub(classify_waters(system).len() * 3);
+    if state.system_fingerprint != fingerprint(system, &state.protocol, restraints) {
+        return Err(invalid("checkpoint chemistry fingerprint mismatch"));
+    }
+    let without_schedule = |protocol: &SimulationProtocol| {
+        let mut protocol = protocol.clone();
+        protocol.equilibration_steps = 0;
+        protocol.production_steps = 0;
+        protocol.save_every = 0;
+        if let Some(stages) = &mut protocol.stages {
+            stages.iter_mut().for_each(|stage| stage.steps = 0);
+        }
+        serde_json::to_value(protocol).ok()
+    };
+    if without_schedule(&state.protocol) != without_schedule(schedule) {
+        return Err(invalid(
+            "a new schedule may change stage lengths and the frame interval only",
+        ));
+    }
+    if state.step > schedule.total_steps() {
+        return Err(invalid(
+            "the new schedule ends before the checkpoint's step",
+        ));
+    }
+    state.protocol = schedule.clone();
+    state.system_fingerprint = fingerprint(system, &state.protocol, restraints);
+    Ok(())
 }
 
 pub fn model_version(protocol: &SimulationProtocol) -> &'static str {
@@ -880,10 +962,80 @@ impl<'a> ExplicitSimulation<'a> {
     ) -> Result<Self> {
         Self::construct(system, protocol, Some(coordinates), |_, _, _, _, _| {})
     }
+
+    /// Replicas of one system whose protocols differ only in their seed, as
+    /// [`Self::new`] gives each: the preparation minimisation, which does not
+    /// depend on the seed, runs once, and the other replicas start from its
+    /// result (their constraints, velocities and random streams are their
+    /// own).
+    pub fn new_replicas(
+        system: &'a ParameterizedSystem,
+        protocols: Vec<SimulationProtocol>,
+    ) -> Result<Vec<Self>> {
+        let Some(first) = protocols.first().cloned() else {
+            return Ok(Vec::new());
+        };
+        let without_seed = |protocol: &SimulationProtocol| {
+            serde_json::to_value(SimulationProtocol {
+                seed: 0,
+                ..protocol.clone()
+            })
+            .ok()
+        };
+        if protocols
+            .iter()
+            .any(|protocol| without_seed(protocol) != without_seed(&first))
+        {
+            return Err(invalid(
+                "the replicas' protocols must be the same apart from the seed",
+            ));
+        }
+        let mut minimized = None;
+        let mut replicas = Vec::with_capacity(protocols.len());
+        for protocol in protocols {
+            replicas.push(match &minimized {
+                None => {
+                    let mut kept = Vec::new();
+                    let replica = Self::construct_keeping(
+                        system,
+                        protocol,
+                        None,
+                        Some(&mut kept),
+                        |_, _, _, _, _| {},
+                    )?;
+                    minimized = Some(kept);
+                    replica
+                }
+                Some(coordinates) => Self::construct(
+                    system,
+                    protocol,
+                    Some(coordinates.clone()),
+                    |_, _, _, _, _| {},
+                )?,
+            });
+        }
+        Ok(replicas)
+    }
+
     fn construct<F>(
         system: &'a ParameterizedSystem,
         protocol: SimulationProtocol,
         minimized: Option<Vec<Vec3>>,
+        progress: F,
+    ) -> Result<Self>
+    where
+        F: FnMut(&str, usize, usize, f64, f64),
+    {
+        Self::construct_keeping(system, protocol, minimized, None, progress)
+    }
+
+    /// [`Self::construct`], also handing out the minimised coordinates
+    /// (before the constraints) in `keep`.
+    fn construct_keeping<F>(
+        system: &'a ParameterizedSystem,
+        protocol: SimulationProtocol,
+        minimized: Option<Vec<Vec3>>,
+        keep: Option<&mut Vec<Vec3>>,
         mut progress: F,
     ) -> Result<Self>
     where
@@ -891,6 +1043,9 @@ impl<'a> ExplicitSimulation<'a> {
     {
         progress("prepare", 0, 1, 0., 0.);
         protocol.validate()?;
+        if let Some(reason) = system.export_only_reason() {
+            return Err(invalid(reason));
+        }
         if protocol.solvent != SolventModel::Explicit {
             return Err(invalid("explicit driver needs solvent=explicit"));
         }
@@ -902,12 +1057,12 @@ impl<'a> ExplicitSimulation<'a> {
                 "Parrinello-Rahman requires the Nose-Hoover leap-frog integrator",
             ));
         }
-        if protocol.timestep_fs > max_timestep_fs(protocol.constraints) {
+        super::check_mass_repartitioning(system, &protocol)?;
+        let limit = timestep_limit_fs(system, protocol.constraints);
+        if protocol.timestep_fs > limit {
             return Err(invalid(format!(
-                "timestep {:.2} fs exceeds the {:?} limit of {:.1} fs",
-                protocol.timestep_fs,
-                protocol.constraints,
-                max_timestep_fs(protocol.constraints)
+                "timestep {:.2} fs exceeds this system's {:?} limit of {:.1} fs (above 2 fs the hydrogens need repartitioned masses, factor 3 or more)",
+                protocol.timestep_fs, protocol.constraints, limit
             )));
         }
         let box_vec = BoxVectors::from_system(system).map_err(Error::Energy)?;
@@ -977,6 +1132,9 @@ impl<'a> ExplicitSimulation<'a> {
                 dispersion_coefficient,
                 &mut progress,
             )?;
+        }
+        if let Some(keep) = keep {
+            keep.clone_from(&coordinates);
         }
         let h_bonds = solute_h_bonds(system, &waters);
         let targets = water_targets(system, &waters)?;
@@ -1127,7 +1285,8 @@ impl<'a> ExplicitSimulation<'a> {
         {
             return Err(invalid("incompatible or invalid explicit checkpoint"));
         }
-        if state.protocol.timestep_fs > max_timestep_fs(state.protocol.constraints) {
+        super::check_mass_repartitioning(system, &state.protocol)?;
+        if state.protocol.timestep_fs > timestep_limit_fs(system, state.protocol.constraints) {
             return Err(invalid("checkpoint timestep exceeds the constraint limit"));
         }
         let box_vec = BoxVectors::new(
@@ -1203,9 +1362,11 @@ impl<'a> ExplicitSimulation<'a> {
         if (reference.components.total() - state.potential_energy).abs()
             > 1e-3 + 1e-4 * reference.components.total().abs()
         {
-            return Err(invalid(
-                "checkpoint energy does not match prepared chemistry",
-            ));
+            return Err(invalid(format!(
+                "checkpoint energy does not match prepared chemistry (checkpoint {:.4}, recomputed {:.4} kcal/mol)",
+                state.potential_energy,
+                reference.components.total()
+            )));
         }
         let degrees_of_freedom = coupling_plan.as_ref().map_or_else(
             || dof_count(system.atom_count(), &settle),
@@ -1418,7 +1579,9 @@ impl<'a> ExplicitSimulation<'a> {
                 &mut next_coords,
                 &self.masses,
             )?;
-            settle.shake_solute_positions(&mut next_coords)?;
+            // SHAKE corrects along the bonds of the positions it starts
+            // from, as SETTLE does for the waters (see `nvt_step`).
+            settle.shake_solute_positions_from_old(&prev_coords, &mut next_coords)?;
             // Position SHAKE/SETTLE supplies a constraint impulse. Rebuild
             // the half-step velocity from the committed displacement before
             // the second force kick; otherwise the position correction is
@@ -1479,7 +1642,12 @@ impl<'a> ExplicitSimulation<'a> {
                 &mut next_coords,
                 &self.masses,
             )?;
-            settle.shake_solute_positions(&mut next_coords)?;
+            // SHAKE corrects along the bonds of the positions it starts
+            // from, as SETTLE does for the waters. Correcting along the
+            // drifted bond instead shortens every turn of an X-H bond and
+            // drains its kinetic energy (a glycan ran 60-70 K colder than
+            // its water under BAOAB at 2 fs and 1/ps).
+            settle.shake_solute_positions_from_old(&prev_coords, &mut next_coords)?;
             settle.velocity_from_displacement(
                 &prev_coords,
                 &next_coords,
@@ -1528,7 +1696,7 @@ impl<'a> ExplicitSimulation<'a> {
                 &mut next_coords,
                 &self.masses,
             )?;
-            settle.shake_solute_positions(&mut next_coords)?;
+            settle.shake_solute_positions_from_old(&midpoint_coords, &mut next_coords)?;
             settle.velocity_from_displacement(
                 &midpoint_coords,
                 &next_coords,
@@ -2155,12 +2323,15 @@ impl<'a> ExplicitSimulation<'a> {
 
     /// Check external geometry without evaluating forces or projecting the
     /// sampled frame. Production and opt-in reference checks share these
-    /// existing f32 constraint residual bounds.
+    /// existing f32 constraint residual bounds. `scale` is the scaling the
+    /// coordinates received after their constraints were solved (see
+    /// [`Self::barostat_scale`]); the distances are judged with it undone.
     fn validate_external_state(
         &self,
         coordinates: &[Vec3],
         velocities: &[Vec3],
         step: usize,
+        scale: [f64; 3],
     ) -> Result<()> {
         let total_steps = self.state.protocol.total_steps();
         if coordinates.len() != self.masses.len()
@@ -2172,7 +2343,7 @@ impl<'a> ExplicitSimulation<'a> {
             return Err(invalid("invalid external dynamics state"));
         }
         if let Some(settle) = &self.settle {
-            let position_error = settle.max_violation(coordinates);
+            let position_error = settle.max_violation_scaled(coordinates, scale);
             let velocity_error = settle.max_velocity_violation(coordinates, velocities);
             if !position_error.is_finite()
                 || !velocity_error.is_finite()
@@ -2189,6 +2360,46 @@ impl<'a> ExplicitSimulation<'a> {
         Ok(())
     }
 
+    /// Scaling of the coordinates of a leap-frog state at `step`, in the box
+    /// `box_angstrom` with the coupling variables `coupling`, after the
+    /// constraints of the step that produced it. A barostat step of an NPT
+    /// stage scales the box and the coordinates by `1 + dt_p b'/b` along
+    /// each axis once the constraints are solved, as GROMACS does (see
+    /// [`Self::leapfrog_step_in`]), so until the next step's constraints
+    /// every rigid distance is off by that factor. The factor is recovered
+    /// from the new box and the box velocity the step used: the old box is
+    /// `b - dt_p b'`. Every other state has scale 1.
+    fn barostat_scale(
+        &self,
+        step: usize,
+        box_angstrom: [f64; 3],
+        coupling: &CouplingState,
+    ) -> Result<[f64; 3]> {
+        let Some(plan) = &self.coupling_plan else {
+            return Ok([1.; 3]);
+        };
+        if step == 0
+            || !plan.has_pressure_coupling
+            || self.state.protocol.stage_info(step - 1).2 != Ensemble::Npt
+            || !CouplingPlan::acts_on(step - 1, plan.pressure_interval)
+        {
+            return Ok([1.; 3]);
+        }
+        let dt_p = plan.pressure_interval as f64 * self.state.protocol.timestep_fs * 0.001;
+        let mut scale = [1.; 3];
+        for (axis, factor) in scale.iter_mut().enumerate() {
+            let old = box_angstrom[axis] - dt_p * coupling.box_velocity[axis];
+            *factor = box_angstrom[axis] / old;
+            // the integrators refuse a step that changes the box by more
+            if !(old > 0. && (*factor - 1.).abs() <= 0.1) {
+                return Err(invalid(
+                    "external leap-frog box does not follow from its box velocity",
+                ));
+            }
+        }
+        Ok(scale)
+    }
+
     /// Install backend-evaluated forces and energy without running a CPU
     /// reference force calculation. Geometry checks never modify the frame.
     pub fn install_evaluated_state(
@@ -2200,7 +2411,7 @@ impl<'a> ExplicitSimulation<'a> {
         gradient: Vec<Vec3>,
         virial: f64,
     ) -> Result<()> {
-        self.validate_external_state(&coordinates, &velocities, step)?;
+        self.validate_external_state(&coordinates, &velocities, step, [1.; 3])?;
         if !virial.is_finite() {
             return Err(invalid("nonfinite external virial"));
         }
@@ -2224,7 +2435,7 @@ impl<'a> ExplicitSimulation<'a> {
         velocities: Vec<Vec3>,
         step: usize,
     ) -> Result<()> {
-        self.validate_external_state(&coordinates, &velocities, step)?;
+        self.validate_external_state(&coordinates, &velocities, step, [1.; 3])?;
         let box_vec = self.box_vectors()?;
         self.refresh_pairs_in(&coordinates, &box_vec)?;
         let energy = self.electrostatics.reference(
@@ -2285,7 +2496,8 @@ impl<'a> ExplicitSimulation<'a> {
         {
             return Err(invalid("invalid external leap-frog state"));
         }
-        self.validate_external_state(&coordinates, &velocities, step)?;
+        let scale = self.barostat_scale(step, box_angstrom, &coupling)?;
+        self.validate_external_state(&coordinates, &velocities, step, scale)?;
         self.commit(coordinates, velocities, energy, gradient, virial)?;
         self.state.box_angstrom = box_angstrom;
         self.state.step = step;
@@ -2389,12 +2601,61 @@ impl<'a> ExplicitSimulation<'a> {
         entry.observe(&oxygen, box_vec.as_array());
     }
 
+    /// Kinetic energy behind the reported temperature, kcal/mol.
+    ///
+    /// The BAOAB integrator (Langevin or v-rescale) stores the velocities
+    /// after its closing half kick and their RATTLE projection. Those are not
+    /// the velocities its thermostat holds at the target: for a harmonic mode
+    /// of angular frequency ω their mean kinetic energy is low by the factor
+    /// 1 - (ω Δt/2)², about 0.6% (1.8 K) for rigid TIP3P water at 2 fs. The
+    /// velocities of the middle of the step, after the thermostat, sample
+    /// the target temperature (exactly for a harmonic mode, as the positions
+    /// do; they are the ones LF-middle stores), and are the ones reported
+    /// for states a thermostatted BAOAB step produced (see
+    /// [`Self::middle_velocities`]); every other state reports its stored
+    /// velocities.
+    pub fn reported_kinetic_energy(&self) -> f64 {
+        match self.middle_velocities() {
+            Some(middle) => kinetic_energy(&self.masses, &middle),
+            None => kinetic_energy(&self.masses, &self.state.velocities),
+        }
+    }
+
+    /// The velocities of the middle of the BAOAB step that produced the
+    /// stored state: its closing half kick undone and the result projected
+    /// on the constraints, `P(v - Δt/2 · ∇U/m)`. `None` for a state another
+    /// integrator, an NVE step or the initial draw produced, whose stored
+    /// velocities are the ones to report.
+    fn middle_velocities(&self) -> Option<Vec<Vec3>> {
+        let step = self.state.step;
+        if step == 0
+            || self.state.velocity_convention != VelocityConvention::LegacyFullStep
+            || self.state.protocol.stage_info(step - 1).2 == Ensemble::Nve
+            || self.state.gradient.len() != self.masses.len()
+        {
+            return None;
+        }
+        let half_dt = 0.5 * self.state.protocol.timestep_fs * 0.001;
+        let mut middle: Vec<Vec3> = self
+            .state
+            .velocities
+            .iter()
+            .zip(&self.state.gradient)
+            .zip(&self.kick_per_ps)
+            .map(|((velocity, gradient), kick)| add(*velocity, scale(*gradient, -half_dt * kick)))
+            .collect();
+        if let Some(constraints) = &self.settle {
+            constraints
+                .constrain_velocities(&self.state.coordinates, &mut middle)
+                .ok()?;
+        }
+        Some(middle)
+    }
+
     pub fn frame(&self) -> super::TrajectoryFrame {
         let mut frame = frame_from_state_wrapped(&self.state, &self.masses, &self.molecules);
-        frame.temperature_k = kinetic_temperature(
-            kinetic_energy(&self.masses, &self.state.velocities),
-            self.degrees_of_freedom,
-        );
+        frame.kinetic_energy = self.reported_kinetic_energy();
+        frame.temperature_k = kinetic_temperature(frame.kinetic_energy, self.degrees_of_freedom);
         let total_amu: f64 = self.masses.iter().sum();
         let volume =
             self.state.box_angstrom[0] * self.state.box_angstrom[1] * self.state.box_angstrom[2];
@@ -2584,6 +2845,47 @@ mod tests {
         }
     }
 
+    /// The replicas of `new_replicas` are, seed by seed, the states `new`
+    /// gives: one minimisation for all of them changes nothing.
+    #[test]
+    fn replicas_share_the_minimisation_and_keep_their_own_seeds() {
+        let system = solvated_dipeptide();
+        for electrostatics in [ElectrostaticsModel::ReactionField, ElectrostaticsModel::Pme] {
+            let protocol = |seed| SimulationProtocol {
+                solvent: SolventModel::Explicit,
+                constraints: ConstraintModel::Settle,
+                electrostatics,
+                cutoff_angstrom: Some(5.0),
+                minimization_iterations: 30,
+                seed,
+                ..Default::default()
+            };
+            let seeds = [5, 6, 9];
+            let replicas =
+                ExplicitSimulation::new_replicas(&system, seeds.map(protocol).to_vec()).unwrap();
+            for (seed, replica) in seeds.into_iter().zip(&replicas) {
+                let alone = ExplicitSimulation::new(&system, protocol(seed)).unwrap();
+                assert_eq!(replica.state.coordinates, alone.state.coordinates);
+                assert_eq!(replica.state.velocities, alone.state.velocities);
+                assert_eq!(replica.state.potential_energy, alone.state.potential_energy);
+                assert_eq!(replica.state.barostat_rng, alone.state.barostat_rng);
+                assert_eq!(
+                    replica.state.system_fingerprint,
+                    alone.state.system_fingerprint
+                );
+            }
+            assert_ne!(replicas[0].state.velocities, replicas[1].state.velocities);
+        }
+        let mut other = SimulationProtocol {
+            solvent: SolventModel::Explicit,
+            cutoff_angstrom: Some(5.0),
+            ..Default::default()
+        };
+        let first = other.clone();
+        other.temperature_k = 310.0;
+        assert!(ExplicitSimulation::new_replicas(&system, vec![first, other]).is_err());
+    }
+
     #[test]
     fn pressure_conversion_matches_independent_dimensions() {
         // bar = (kcal/mol / N_A) * 1e30 Å^3/m^3 * 1e5 Pa/bar / 1e5 Pa/bar.
@@ -2770,6 +3072,173 @@ mod tests {
         );
     }
 
+    /// A constrained BAOAB Langevin protocol at 300 K and 2 fs.
+    fn baoab_protocol(
+        ensemble: Ensemble,
+        friction: f64,
+        seed: u64,
+        steps: usize,
+    ) -> SimulationProtocol {
+        let mut protocol = nve_protocol();
+        protocol.equilibration_ensemble = ensemble;
+        protocol.production_ensemble = ensemble;
+        protocol.equilibration_steps = 0;
+        protocol.production_steps = steps;
+        protocol.timestep_fs = 2.0;
+        protocol.constraints = ConstraintModel::Settle;
+        protocol.thermostat = Thermostat::Langevin;
+        protocol.friction_per_ps = friction;
+        protocol.barostat_interval = 25;
+        protocol.dispersion_correction = true;
+        protocol.seed = seed;
+        protocol
+    }
+
+    #[test]
+    fn preparation_minimisation_trials_stay_physical() {
+        // The dipeptide in a 10 A box (1,532 atoms): the steepest-descent and
+        // first L-BFGS trials moved atoms by 0.01-0.1 times their gradient
+        // and reached 4.2e9 kcal/mol from a clash-free start of -3,213; no
+        // atom moves more than 0.1 A per such trial now, and every trial
+        // energy stays below zero (largest -2,412 kcal/mol).
+        let system = solvated_dipeptide_padded(10.0);
+        let protocol = SimulationProtocol {
+            solvent: SolventModel::Explicit,
+            constraints: ConstraintModel::Settle,
+            timestep_fs: 2.0,
+            cutoff_angstrom: Some(9.0),
+            rf_dielectric: Some(78.5),
+            thermostat: Thermostat::Langevin,
+            minimization_iterations: 500,
+            ..SimulationProtocol::default()
+        };
+        let (mut start, mut largest, mut trials) = (None, f64::NEG_INFINITY, 0);
+        ExplicitSimulation::new_with_progress(
+            &system,
+            protocol,
+            |stage, completed, _, energy, _| match stage {
+                "minimize-pre" if completed > 0 => {
+                    start.get_or_insert(energy);
+                }
+                "minimize-pre-trial" | "minimize-trial" => {
+                    largest = f64::max(largest, energy);
+                    trials += 1;
+                }
+                _ => {}
+            },
+        )
+        .unwrap();
+        let start = start.unwrap();
+        assert!(trials > 100, "{trials} trials");
+        assert!(
+            largest < 0.0,
+            "largest trial energy {largest} kcal/mol from {start}"
+        );
+    }
+
+    #[test]
+    fn baoab_reports_the_temperature_its_thermostat_holds() {
+        // BAOAB stores its velocities after the closing half kick; their
+        // kinetic energy is low by about (omega dt/2)^2 per mode, 1.8 K for
+        // rigid water at 2 fs (OpenMM's BAOAB gives the same gap between
+        // its end-of-step and post-thermostat velocities, the latter at the
+        // target). The positions, and the velocities of the middle of the
+        // step, sample the target; the reported temperature must be theirs,
+        // in NVT and in NPT. The gap is the same in every run, the means of
+        // this small box scatter by +-3 K from seed to seed. (Strong
+        // coupling: the kinetic energy settles within a picosecond.)
+        let system = solvated_dipeptide();
+        let (equilibration, samples) = (1000, 4000);
+        for (ensemble, seed) in [(Ensemble::Nvt, 3), (Ensemble::Npt, 5)] {
+            let protocol = baoab_protocol(ensemble, 10.0, seed, equilibration + samples);
+            let mut sim = ExplicitSimulation::new(&system, protocol).unwrap();
+            for _ in 0..equilibration {
+                sim.step().unwrap();
+            }
+            let (mut stored, mut reported) = (0., 0.);
+            for _ in 0..samples {
+                sim.step().unwrap();
+                stored += kinetic_temperature(
+                    kinetic_energy(&sim.masses, &sim.state.velocities),
+                    sim.degrees_of_freedom,
+                );
+                reported += sim.frame().temperature_k;
+            }
+            let (stored, reported) = (stored / samples as f64, reported / samples as f64);
+            eprintln!("{ensemble:?}: stored velocities {stored:.2} K, reported {reported:.2} K");
+            assert!(
+                (1.0..3.0).contains(&(reported - stored)),
+                "{ensemble:?}: reported {reported:.2} K, end-of-step velocities {stored:.2} K"
+            );
+            assert!(
+                (reported - 300.).abs() < 5.,
+                "{ensemble:?}: reported {reported:.2} K for a 300 K thermostat"
+            );
+        }
+    }
+
+    #[test]
+    fn baoab_keeps_a_constrained_glycan_at_the_bath_temperature() {
+        // SHAKE has to correct along the bonds of the positions a drift
+        // starts from. Correcting along the drifted bond shortens every turn
+        // of an X-H bond: a numerical friction on the solute that a 1/ps
+        // thermostat cannot keep up with. A branched N-glycan ran 55-70 K
+        // colder than its water, and its box 6-11 K under target.
+        let system = SystemBuilder::new(BuildOptions {
+            add_water: true,
+            add_ions: false,
+            padding_angstrom: 6.0,
+            ..Default::default()
+        })
+        .unwrap()
+        .prepare_pdb_str(include_str!(
+            "../../../tests/fixtures/glycam_web_branched_n_glycan.pdb"
+        ))
+        .unwrap();
+        let (equilibration, samples) = (1000, 2000);
+        let mut protocol = baoab_protocol(Ensemble::Nvt, 1.0, 9, equilibration + samples);
+        protocol.cutoff_angstrom = Some(6.0);
+        let mut sim = ExplicitSimulation::new(&system, protocol).unwrap();
+        let mut in_water = vec![false; sim.masses.len()];
+        for water in &sim.waters {
+            for &atom in water {
+                in_water[atom] = true;
+            }
+        }
+        let solute_constraints =
+            sim.settle.as_ref().unwrap().constraint_count() - 3 * sim.waters.len();
+        let solute_atoms = in_water.iter().filter(|w| !**w).count();
+        let dof = [
+            6. * sim.waters.len() as f64,
+            (3 * solute_atoms - solute_constraints) as f64,
+        ];
+        for _ in 0..equilibration {
+            sim.step().unwrap();
+        }
+        let mut temperature = [0.; 2];
+        let mut count = 0.;
+        for step in 0..samples {
+            sim.step().unwrap();
+            if step % 5 == 0 {
+                let middle = sim.middle_velocities().unwrap();
+                let mut kinetic = [0.; 2];
+                for ((mass, v), water) in sim.masses.iter().zip(&middle).zip(&in_water) {
+                    kinetic[usize::from(!*water)] += mass * norm2(*v) / (2. * ACCEL);
+                }
+                for group in 0..2 {
+                    temperature[group] += 2. * kinetic[group] / (dof[group] * KB);
+                }
+                count += 1.;
+            }
+        }
+        let [water, solute] = temperature.map(|t| t / count);
+        eprintln!("water {water:.1} K, glycan {solute:.1} K ({} dof)", dof[1]);
+        assert!(
+            (solute - water).abs() < 20.,
+            "glycan at {solute:.1} K in water at {water:.1} K"
+        );
+    }
+
     #[test]
     fn settle_holds_water_geometry_in_nvt() {
         let system = solvated_dipeptide();
@@ -2887,6 +3356,41 @@ mod tests {
         assert_ne!(original, fingerprint(&system, &extended, 0));
     }
 
+    /// `glysys-md benchmark --starting-checkpoint` lengthens a checkpoint's
+    /// last stage; the leap-frog fingerprint hashes the stage list, so the
+    /// lengthened state was refused ("fingerprint mismatch"). `reschedule`
+    /// checks the state against its own schedule and re-signs it; anything
+    /// but stage lengths and the frame interval stays refused.
+    #[test]
+    fn a_leapfrog_checkpoint_takes_a_longer_schedule_only_through_reschedule() {
+        let system = solvated_dipeptide();
+        let protocol = leapfrog_protocol(20);
+        let mut sim = ExplicitSimulation::new(&system, protocol.clone()).unwrap();
+        sim.advance(10).unwrap();
+        let mut extended = protocol.clone();
+        extended.production_steps = super::super::MAX_NATIVE_STEPS;
+        extended.save_every = usize::MAX;
+        let mut lengthened = sim.state.clone();
+        lengthened.protocol = extended.clone();
+        assert!(
+            ExplicitSimulation::restore(&system, lengthened)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("fingerprint mismatch")
+        );
+        let mut state = sim.state.clone();
+        reschedule(&system, &mut state, &extended).unwrap();
+        let mut resumed = ExplicitSimulation::restore(&system, state).unwrap();
+        resumed.advance(30).unwrap();
+        assert_eq!(resumed.state.step, 40);
+        let mut warmer = extended.clone();
+        warmer.temperature_k += 1.0;
+        assert!(reschedule(&system, &mut sim.state.clone(), &warmer).is_err());
+        let other = solvated_dipeptide_padded(7.0);
+        assert!(reschedule(&other, &mut sim.state.clone(), &extended).is_err());
+    }
+
     fn leapfrog_protocol(steps: usize) -> SimulationProtocol {
         SimulationProtocol {
             solvent: SolventModel::Explicit,
@@ -2925,6 +3429,55 @@ mod tests {
             dispersion_correction: true,
             ..leapfrog_protocol(steps)
         }
+    }
+
+    #[test]
+    fn lf_middle_runs_npt_with_the_monte_carlo_barostat() {
+        // OpenMM's usual NPT pairing: LF-middle Langevin with the Monte Carlo
+        // barostat. The barostat moves molecule centroids every 10 steps; the
+        // waters stay rigid, the temperature at the bath's.
+        let system = solvated_dipeptide();
+        let mut protocol = baoab_protocol(Ensemble::Npt, 5.0, 11, 2000);
+        protocol.langevin_discretization = LangevinDiscretization::LfMiddle;
+        protocol.barostat_interval = 10;
+        let mut sim = ExplicitSimulation::new(&system, protocol.clone()).unwrap();
+        assert_eq!(
+            sim.state.velocity_convention,
+            VelocityConvention::LfMiddleCentered
+        );
+        let volume = |sim: &ExplicitSimulation| sim.state.box_angstrom.iter().product::<f64>();
+        let start = volume(&sim);
+        let mut temperature = 0.;
+        for step in 0..2000 {
+            sim.step().unwrap();
+            if step >= 1000 {
+                temperature += sim.frame().temperature_k / 1000.;
+            }
+        }
+        assert_eq!(sim.state.barostat_attempts, 200);
+        assert!(sim.state.barostat_accepts > 0);
+        assert_ne!(volume(&sim), start);
+        assert!(
+            sim.settle
+                .as_ref()
+                .unwrap()
+                .max_violation(&sim.state.coordinates)
+                < 1e-6
+        );
+        assert!((temperature - 300.).abs() < 20., "{temperature} K");
+        // and resumes from its own checkpoint
+        let restored = ExplicitSimulation::restore(&system, sim.state.clone()).unwrap();
+        assert_eq!(restored.state.step, 2000);
+
+        // not with an NVE stage, nor with Parrinello-Rahman
+        let mut nve = protocol.clone();
+        nve.production_ensemble = Ensemble::Nve;
+        assert!(ExplicitSimulation::new(&system, nve).is_err());
+        let mut parrinello = protocol;
+        parrinello.pressure_coupling = PressureCoupling::ParrinelloRahman;
+        parrinello.pressure_tau_ps = Some(2.0);
+        parrinello.pressure_compressibility_bar_inverse = vec![4.5e-5];
+        assert!(ExplicitSimulation::new(&system, parrinello).is_err());
     }
 
     #[test]
@@ -3110,6 +3663,79 @@ mod tests {
             (finite_difference - from_virial).abs() < 2e-3 * from_virial.abs().max(1e-3),
             "-dU/dV {finite_difference} against virial/3V {from_virial}"
         );
+    }
+
+    #[test]
+    fn leapfrog_state_right_after_a_fast_barostat_step_is_accepted() {
+        // A strong pressure difference compresses the box by tenths of a
+        // percent per coupling step, as a freshly solvated box does. The
+        // barostat scales the coordinates after the constraints, so a state
+        // taken on such a step has its rigid distances scaled with the box.
+        let system = solvated_dipeptide();
+        let mut protocol = leapfrog_npt_protocol(200);
+        protocol.pressure_bar = 2000.0;
+        protocol.pressure_tau_ps = Some(0.5);
+        // GROMACS' default for this coupling time is every step; every 10
+        // steps each coupling step moves the box ten times as far.
+        protocol.pressure_coupling_interval = Some(10);
+        let mut sim = ExplicitSimulation::new(&system, protocol).unwrap();
+        let interval = sim.coupling_plan().unwrap().pressure_interval;
+        while sim.state.step < 40 || !CouplingPlan::acts_on(sim.state.step - 1, interval) {
+            sim.step().unwrap();
+        }
+        let state = sim.state.clone();
+        let coupling = state.coupling.clone().unwrap();
+        let settle = sim.settle.as_ref().unwrap();
+        let scaled = settle.max_violation(&state.coordinates);
+        assert!(
+            scaled > 5e-4,
+            "rigid distances off by {scaled:e} A: the box did not move fast enough"
+        );
+        let install =
+            |sim: &mut ExplicitSimulation, coordinates: &[Vec3], coupling: &CouplingState| {
+                sim.install_leapfrog_state(
+                    coordinates.to_vec(),
+                    state.velocities.clone(),
+                    state.step,
+                    state.potential_energy,
+                    state.gradient.clone(),
+                    state.virial_kcal_mol,
+                    state.box_angstrom,
+                    coupling.clone(),
+                )
+            };
+        install(&mut sim, &state.coordinates, &coupling).unwrap();
+
+        // Still refused: a water off its geometry in the unscaled box, and
+        // a box velocity that does not explain the scaling.
+        let mut broken = state.coordinates.clone();
+        broken[sim.waters[0][1]].x += 2e-3;
+        assert!(install(&mut sim, &broken, &coupling).is_err());
+        let mut still = coupling.clone();
+        still.box_velocity = [0.; 3];
+        assert!(install(&mut sim, &state.coordinates, &still).is_err());
+
+        // One step later the constraints hold in the box itself.
+        sim.step().unwrap();
+        assert!(
+            sim.settle
+                .as_ref()
+                .unwrap()
+                .max_violation(&sim.state.coordinates)
+                < 1e-6
+        );
+        let next = sim.state.clone();
+        sim.install_leapfrog_state(
+            next.coordinates,
+            next.velocities,
+            next.step,
+            next.potential_energy,
+            next.gradient,
+            next.virial_kcal_mol,
+            next.box_angstrom,
+            next.coupling.unwrap(),
+        )
+        .unwrap();
     }
 
     #[test]

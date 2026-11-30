@@ -4,7 +4,7 @@
 //! step for step while single precision allows it, with the same thermostat
 //! frictions, pressures and box.
 use glysys::{BuildOptions, ParameterizedSystem, SystemBuilder, Vec3};
-use glysys_dynamics::coupling::CouplingPlan;
+use glysys_dynamics::coupling::{CouplingPlan, CouplingState};
 use glysys_dynamics::explicit::{ExplicitSimulation, pme_parameters, rf_backend};
 use glysys_dynamics::{
     ConstraintModel, ElectrostaticsModel, Ensemble, PressureCoupling, SimulationProtocol,
@@ -81,7 +81,7 @@ fn protocol(electrostatics: ElectrostaticsModel, ensemble: Ensemble) -> Simulati
         temperature_coupling_interval: Some(5),
         pressure_coupling_interval: Some(4),
         com_removal_interval: Some(10),
-        // a power-of-two mesh: the one both engines evaluate identically
+        // one mesh for both engines (power-of-two sizes are no longer needed)
         pme_grid: Some([32, 32, 32]),
         minimization_iterations: 200,
         save_every: 1_000_000,
@@ -137,8 +137,13 @@ struct Pair {
 /// A CPU simulation at step 0 and a resident evaluator holding the same
 /// state, forces included.
 async fn start(electrostatics: ElectrostaticsModel, ensemble: Ensemble) -> Pair {
+    start_with(protocol(electrostatics, ensemble)).await
+}
+
+async fn start_with(protocol: SimulationProtocol) -> Pair {
     let system = solvated_dipeptide();
-    let protocol = protocol(electrostatics, ensemble);
+    let electrostatics = protocol.electrostatics;
+    let ensemble = protocol.production_ensemble;
     let cpu = ExplicitSimulation::new(&system, protocol.clone())
         .unwrap()
         .into_owned();
@@ -271,10 +276,12 @@ fn follows_in_npt(electrostatics: ElectrostaticsModel) {
     pollster::block_on(async {
         let mut pair = start(electrostatics, Ensemble::Npt).await;
         let start_box = pair.cpu.state.box_angstrom;
+        let mut moved = 0.0f64;
         let mut done = 0;
         // the pressures of steps 0, 4 and 8 drive the box on steps 1, 5 and 9
         for step in [1, 2, 6, 10, 13] {
             let (variables, distance) = advance_to(&mut pair, &mut done, step).await;
+            moved = moved.max((pair.cpu.state.box_angstrom[0] - start_box[0]).abs());
             assert!(
                 distance < 3e-4 * step as f64,
                 "{electrostatics:?} step {step}: {distance:e} A apart"
@@ -327,9 +334,11 @@ fn follows_in_npt(electrostatics: ElectrostaticsModel) {
                 "group {group} at {temperature} K"
             );
         }
-        // The box has moved, and the two engines agree on the pressure of
-        // step 12, which both have just computed for the barostat.
-        assert!((pair.cpu.state.box_angstrom[0] - start_box[0]).abs() > 1e-5);
+        // The box has moved (at some step: it can swing back, as the RF box
+        // of the merged builder does to 4e-6 A at step 13), and the two
+        // engines agree on the pressure of step 12, which both have just
+        // computed for the barostat.
+        assert!(moved > 1e-5, "the box moved at most {moved:e} A");
         assert!(variables.pressure_pending);
         let coupling = pair.cpu.state.coupling.as_ref().unwrap();
         assert_eq!(coupling.pressure_step, Some(12));
@@ -340,6 +349,78 @@ fn follows_in_npt(electrostatics: ElectrostaticsModel) {
             coupling.pressure_bar,
             variables.pressure_bar
         );
+    });
+}
+
+/// The barostat scales the box and the coordinates after the constraints of
+/// its step, so a state the device hands back right after such a step has
+/// every rigid distance scaled with the box. While the box compresses fast,
+/// as a freshly solvated one does, that is more than the 5e-4 A the engine
+/// allows a constraint; the engine judges it with the scaling undone.
+#[test]
+fn a_state_taken_right_after_a_fast_barostat_step_is_accepted() {
+    let _guard = gpu_test_guard();
+    pollster::block_on(async {
+        let mut protocol = protocol(ElectrostaticsModel::ReactionField, Ensemble::Npt);
+        protocol.pressure_bar = 2000.0;
+        protocol.pressure_tau_ps = Some(0.5);
+        let mut pair = start_with(protocol).await;
+        let interval = pair.plan.pressure_interval;
+        let steps = 10 * interval + 2;
+        assert!(CouplingPlan::acts_on(steps - 1, interval));
+        pair.gpu.dynamics_steps_leapfrog(0, steps).await.unwrap();
+        assert_eq!(pair.gpu.dynamics_status().await.unwrap(), None);
+        let variables = pair.gpu.read_leapfrog_variables().await.unwrap();
+        let (state, energy) = pair
+            .gpu
+            .read_dynamics_snapshot(variables.box_angstrom.map(|v| v as f32))
+            .await
+            .unwrap();
+        // relative box change of the last step, times the H-H distance
+        let dt_p = interval as f64 * 0.002;
+        let drag = dt_p * variables.box_velocity[0]
+            / (variables.box_angstrom[0] - dt_p * variables.box_velocity[0]);
+        assert!(
+            drag.abs() * 1.5139 > 5e-4,
+            "the box moved by {drag:e} on the last step: not fast enough"
+        );
+        let gradient = energy
+            .gradients
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|g| Vec3 {
+                x: g[0] as f64,
+                y: g[1] as f64,
+                z: g[2] as f64,
+            })
+            .collect();
+        let coupling = CouplingState {
+            thermostat_velocity: variables.thermostat_velocity.to_vec(),
+            thermostat_position: variables.thermostat_position.to_vec(),
+            box_velocity: variables.box_velocity,
+            pressure_bar: variables.pressure_bar,
+            pressure_step: variables.pressure_pending.then(|| steps - 1),
+        };
+        pair.cpu
+            .install_leapfrog_state(
+                state.coordinates,
+                state.velocities,
+                steps,
+                energy.lj
+                    + energy.rf
+                    + energy.bonds
+                    + energy.angles
+                    + energy.proper_torsions
+                    + energy.improper_torsions
+                    + pair.cpu.dispersion_energy(),
+                gradient,
+                energy.virial.unwrap(),
+                variables.box_angstrom,
+                coupling,
+            )
+            .unwrap();
+        assert_eq!(pair.cpu.state.step, steps);
     });
 }
 

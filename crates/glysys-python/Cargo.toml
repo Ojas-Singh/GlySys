@@ -1,0 +1,48 @@
+[package]
+name = "glysys-python"
+version = "0.1.2"
+edition = "2024"
+rust-version = "1.97"
+authors = ["GlySys contributors"]
+license = "AGPL-3.0-only"
+description = "Python bindings (PyO3) for GlySys preparation, energies and native dynamics"
+repository = "https://github.com/Ojas-Singh/GlySys"
+# Built into the `glysys` Python wheel by maturin (see the root
+# pyproject.toml); it is not a crates.io package.
+publish = false
+
+# Outside the Cargo workspace (see the root Cargo.toml `exclude`): a PyO3
+# extension module cannot link test binaries without a Python library, so
+# `cargo test --workspace` must not build it.
+[workspace]
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+anyhow = "1"
+glysys = { version = "0.1.2", path = "../.." }
+glysys-dynamics = { version = "0.1.2", path = "../glysys-dynamics" }
+glysys-energy = { version = "0.1.2", path = "../glysys-energy" }
+glysys-gpu = { version = "0.1.2", path = "../glysys-gpu" }
+glysys-runtime = { version = "0.1.2", path = "../glysys-runtime" }
+numpy = "0.30"
+pollster = "0.4"
+pyo3 = { version = "0.30", features = ["abi3-py39"] }
+rayon = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+ureq = "3"
+
+[dev-dependencies]
+# The `.mdp` resolver's own unit tests (compiled from glysys-md).
+tempfile = "3"
+
+[features]
+# maturin turns this on (pyproject.toml); plain `cargo check` leaves it off.
+extension-module = ["pyo3/extension-module"]
+
+[profile.release]
+lto = "thin"
+strip = true

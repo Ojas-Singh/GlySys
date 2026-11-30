@@ -140,10 +140,36 @@ impl Work {
             .collect()
     }
 
-    /// External bond partners of each (residue, atom) from explicit bonds.
+    /// Explicit bonds that are covalent: LINK/CONECT records to a metal or a
+    /// monatomic ion are coordination (kept for the output, never used as
+    /// chemistry: linkage forms, glycosylated residues, leaving hydrogens).
+    pub(crate) fn covalent_bonds(&self) -> Vec<&(AtomRef, AtomRef)> {
+        let index_of = self.index_of();
+        let coordination = |(uid, name): &AtomRef| {
+            index_of.get(uid).is_some_and(|&index| {
+                let residue = &self.residues[index];
+                let heavy = residue
+                    .atoms
+                    .iter()
+                    .filter(|atom| !atom.is_hydrogen())
+                    .count();
+                residue.kind == ResidueKind::Ion
+                    || residue
+                        .atom(name)
+                        .is_some_and(|atom| chemistry::is_coordination_atom(&atom.element, heavy))
+            })
+        };
+        self.bonds
+            .iter()
+            .filter(|(first, second)| !coordination(first) && !coordination(second))
+            .collect()
+    }
+
+    /// External covalent bond partners of each (residue, atom) from explicit
+    /// bonds.
     pub(crate) fn explicit_partners(&self) -> HashMap<(usize, String), Vec<AtomRef>> {
         let mut partners = HashMap::<(usize, String), Vec<AtomRef>>::new();
-        for (first, second) in &self.bonds {
+        for (first, second) in self.covalent_bonds() {
             partners
                 .entry(first.clone())
                 .or_default()
@@ -194,12 +220,14 @@ pub(crate) fn load(
         .map(|(key, name, parent)| ((key.clone(), name.clone()), parent.clone()))
         .collect::<HashMap<_, _>>();
     for residue in raw.residues {
-        let (name, variant) = chemistry::residue_alias(&residue.reference.name);
-        let heavy = residue
+        let heavy_names = residue
             .atoms
             .iter()
             .filter(|atom| !matches!(atom.element.as_str(), "H" | "D"))
-            .count();
+            .map(|atom| atom.name.as_str())
+            .collect::<Vec<_>>();
+        let (name, variant) = chemistry::residue_alias_of(&residue.reference.name, &heavy_names);
+        let heavy = heavy_names.len();
         let key = ResidueKey {
             chain: residue.reference.chain.clone(),
             number: residue.reference.number,
@@ -391,9 +419,16 @@ pub(crate) fn is_pdb_saccharide(name: &str) -> bool {
 }
 
 /// Glycosidic and glycan-protein bonds present in the coordinates but not
-/// declared by LINK/CONECT (older entries): a glycan carbon within 1.65 Å
-/// of an oxygen or nitrogen of another residue.
-pub(crate) fn infer_glycan_bonds(work: &mut Work) {
+/// declared by LINK/CONECT (older entries): a glycan's anomeric carbon
+/// within 1.65 Å of an oxygen or nitrogen of another residue.  The anomeric
+/// carbon is the one the carbohydrate reader maps to the GLYCAM anomeric
+/// carbon; for a glycan it cannot read, a carbon named C1 or C2 bonded to a
+/// ring oxygen.  Other carbons that close to another residue (a methyl or
+/// ring carbon in a clash) are not bonded.
+pub(crate) fn infer_glycan_bonds(
+    work: &mut Work,
+    library: &crate::carbohydrate::CarbohydrateLibrary,
+) {
     let mut points = Vec::new();
     for (index, residue) in work.residues.iter().enumerate() {
         for atom in &residue.atoms {
@@ -411,7 +446,12 @@ pub(crate) fn infer_glycan_bonds(work: &mut Work) {
         if residue.kind != ResidueKind::Glycan {
             continue;
         }
-        for atom in residue.atoms.iter().filter(|atom| atom.element == "C") {
+        let anomeric = anomeric_carbon(residue, library);
+        for atom in residue
+            .atoms
+            .iter()
+            .filter(|atom| atom.element == "C" && Some(atom.name.as_str()) == anomeric.as_deref())
+        {
             for candidate in grid.near(atom.position, 1.65) {
                 let (other, name, position) = &points[candidate];
                 if *other != index && distance(atom.position, *position) < 1.65 {
@@ -468,6 +508,66 @@ pub(crate) fn infer_glycan_bonds(work: &mut Work) {
     }
 }
 
+/// The name of a glycan residue's anomeric carbon (see [`infer_glycan_bonds`]).
+pub(crate) fn anomeric_carbon(
+    residue: &WResidue,
+    library: &crate::carbohydrate::CarbohydrateLibrary,
+) -> Option<String> {
+    let heavy = residue
+        .atoms
+        .iter()
+        .filter(|atom| !atom.is_hydrogen())
+        .collect::<Vec<_>>();
+    let view = crate::pdb::PdbResidue {
+        reference: crate::report::ResidueRef {
+            chain: residue.chain.clone(),
+            name: residue.input_name.clone(),
+            number: residue.number,
+            insertion_code: residue.icode,
+        },
+        atoms: heavy
+            .iter()
+            .map(|atom| crate::pdb::PdbAtom {
+                serial: 0,
+                name: atom.name.clone(),
+                residue_name: residue.input_name.clone(),
+                chain: residue.chain.clone(),
+                residue_number: residue.number,
+                insertion_code: residue.icode,
+                element: atom.element.clone(),
+                occupancy: atom.occupancy,
+                b_factor: atom.b_factor,
+                position: crate::model::Vec3 {
+                    x: atom.position[0],
+                    y: atom.position[1],
+                    z: atom.position[2],
+                },
+            })
+            .collect(),
+    };
+    let outside = vec![Vec::new(); view.atoms.len()];
+    if let Ok(identified) = library.identify(&view, &outside) {
+        return Some(view.atoms[identified.anomeric].name.clone());
+    }
+    let bonded = |a: &WAtom, b: &WAtom| a.name != b.name && distance(a.position, b.position) < 1.7;
+    heavy
+        .iter()
+        .find(|atom| {
+            matches!(atom.name.as_str(), "C1" | "C2")
+                && atom.element == "C"
+                && heavy.iter().any(|oxygen| {
+                    oxygen.element == "O"
+                        && bonded(atom, oxygen)
+                        && heavy
+                            .iter()
+                            .filter(|carbon| carbon.element == "C" && bonded(oxygen, carbon))
+                            .count()
+                            == 2
+                })
+        })
+        .map(|atom| atom.name.clone())
+}
+
 /// Assign polymer neighbours from peptide / phosphodiester geometry.
 pub(crate) fn link_polymers(work: &mut Work) {
     for residue in &mut work.residues {
@@ -511,10 +611,19 @@ pub(crate) fn prune_polymer_bonds(work: &mut Work) {
 }
 
 pub(crate) fn bonded_in_chain(first: &WResidue, second: &WResidue) -> bool {
-    let peptide = first
-        .position("C")
-        .zip(second.position("N"))
-        .is_some_and(|(c, n)| distance(c, n) < 2.0);
+    // A peptide bond C-N, or, when the deposit lacks one of the two atoms,
+    // the next backbone atom at peptide distance (C-CA and CA-N are 2.4 A
+    // across a peptide bond): the missing atom is rebuilt there, so fix and
+    // prepare agree that the chain continues (4U61: PHE C209 without N).
+    let peptide = match (first.position("C"), second.position("N")) {
+        (Some(c), Some(n)) => distance(c, n) < 2.0,
+        (Some(c), None) => second
+            .position("CA")
+            .is_some_and(|ca| distance(c, ca) < 2.9),
+        (None, Some(n)) => first.position("CA").is_some_and(|ca| distance(ca, n) < 2.9),
+        (None, None) => false,
+    } && first.kind == ResidueKind::Protein
+        && second.kind == ResidueKind::Protein;
     let phosphodiester = first
         .position("O3'")
         .zip(second.position("P"))

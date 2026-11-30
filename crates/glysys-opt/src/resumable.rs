@@ -44,6 +44,9 @@ impl LbfgsState {
             || config
                 .time_limit_seconds
                 .is_some_and(|x| !x.is_finite() || x <= 0.)
+            || config
+                .max_coordinate_step
+                .is_some_and(|x| !x.is_finite() || x <= 0.)
         {
             return Err(OptimizationError::InvalidConfiguration(
                 "positive iteration, history, tolerance, step and valid Armijo values are required"
@@ -180,11 +183,20 @@ impl LbfgsState {
             return;
         }
         let mut direction = lbfgs_direction(&self.gradient, &self.s, &self.y, &self.rho);
+        // Without curvature pairs the direction is the bare negative gradient.
+        let mut steepest = self.s.is_empty();
         if dot(&self.gradient, &direction) >= 0. {
             direction = self.gradient.iter().map(|x| -x).collect();
+            steepest = true;
         }
         let slope = dot(&self.gradient, &direction);
-        let step = self.config.initial_step;
+        let mut step = self.config.initial_step;
+        if steepest && let Some(limit) = self.config.max_coordinate_step {
+            let largest = infinity_norm(&direction);
+            if step * largest > limit {
+                step = limit / largest;
+            }
+        }
         let candidate = self
             .point
             .iter()
@@ -321,6 +333,51 @@ mod tests {
             assert!(outcome.history.windows(2).all(|p| p[1] <= p[0]));
         }
     }
+    #[test]
+    fn a_coordinate_step_limit_shortens_the_steepest_descent_step() {
+        // gradient 1,000 at x = 1: an initial step of 0.1 would try x = -99
+        let config = LbfgsConfig {
+            max_coordinate_step: Some(0.1),
+            ..Default::default()
+        };
+        let mut state = LbfgsState::new(&[1., 0.5], &config).unwrap();
+        let start = state.request().unwrap().to_vec();
+        state
+            .submit(
+                500. * start[0] * start[0] + 0.5 * start[1] * start[1],
+                vec![1000. * start[0], start[1]],
+            )
+            .unwrap();
+        let first = state.request().unwrap();
+        assert!((first[0] - 0.9).abs() < 1e-12, "{first:?}");
+        assert!(
+            first
+                .iter()
+                .zip(&start)
+                .all(|(a, b)| (a - b).abs() <= 0.1 + 1e-12)
+        );
+        let mut point = first.to_vec();
+        for _ in 0..200 {
+            let value = 500. * point[0] * point[0] + 0.5 * point[1] * point[1];
+            state
+                .submit(value, vec![1000. * point[0], point[1]])
+                .unwrap();
+            let Some(next) = state.request() else { break };
+            point = next.to_vec();
+        }
+        assert!(state.outcome().unwrap().point[0].abs() < 1e-4);
+        assert!(
+            LbfgsState::new(
+                &[1.],
+                &LbfgsConfig {
+                    max_coordinate_step: Some(0.),
+                    ..Default::default()
+                }
+            )
+            .is_err()
+        );
+    }
+
     #[test]
     fn rejected_trial_keeps_committed_coordinates() {
         let mut state = LbfgsState::new(
