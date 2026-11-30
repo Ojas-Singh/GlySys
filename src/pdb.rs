@@ -1315,3 +1315,21 @@ pub(crate) fn is_metal_ion(name: &str) -> bool {
 }
 
 pub(crate) const NUCLEIC_RESIDUES: &[&str] = &["DA", "DC", "DG", "DT", "A", "C", "G", "U"];
+
+#[cfg(test)]
+mod c_mannosyl_tests {
+    use super::*;
+
+    #[test]
+    fn trc_is_the_amino_acid_only_with_a_tryptophans_atoms() {
+        let tryptophan = ["N", "CA", "C", "O", "CB", "CG", "CD1", "NE1", "CE2", "CD2"];
+        assert!(is_c_mannosyl_trp("TRC", tryptophan));
+        // the wwPDB's TRC is tricarballylic acid, C6 H8 O6
+        let tricarballylic_acid = [
+            "C1", "C2", "C3", "C4", "C5", "C6", "O1", "O2", "O3", "O4", "O5", "O6",
+        ];
+        assert!(!is_c_mannosyl_trp("TRC", tricarballylic_acid));
+        assert!(!is_c_mannosyl_trp("TRP", tryptophan));
+        assert!(!PROTEIN_RESIDUES.contains(&"TRC"));
+    }
+}

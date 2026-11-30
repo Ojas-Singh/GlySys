@@ -2263,6 +2263,19 @@ fn chiral_volume(centre: Vec3, a: Vec3, b: Vec3, c: Vec3) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_alpha_d_mannose_has_a_c_glycosyl_residue() {
+        assert_eq!(c_glycosyl_form("0MA"), Ok(crate::forcefield::C_MANNOSYL));
+        for (form, mentions) in [
+            ("0MB", "beta-D-mannopyranose"),
+            ("2MA", "another residue"),
+            ("0GA", "GLYCAM 0GA"),
+        ] {
+            let reason = c_glycosyl_form(form).unwrap_err();
+            assert!(reason.contains(mentions), "{form}: {reason}");
+        }
+    }
+
     use super::*;
     use crate::pdb::PdbAtom;
     use crate::report::ResidueRef;

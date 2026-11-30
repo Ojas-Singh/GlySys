@@ -817,15 +817,19 @@ impl SystemBuilder {
                 if n_terminal || c_terminal {
                     // the C-mannosyl library has the internal residue only
                     Err(BuildError::UnsupportedResidue {
-                        residue: residue.reference.to_string(),
+                        residue: residue.reference.to_string().trim_end().to_string(),
                         reason: format!(
-                            "a C-mannosylated tryptophan at a {} end of a chain: the C-mannosyl library (TRC) has no {} terminal form",
+                            "a C-mannosylated tryptophan at the {} of a chain: the C-mannosyl library (TRC) has no {} form",
+                            if n_terminal {
+                                "N terminus"
+                            } else {
+                                "C terminus"
+                            },
                             if n_terminal {
                                 "N-terminal"
                             } else {
                                 "C-terminal"
-                            },
-                            if n_terminal { "N-" } else { "C-" }
+                            }
                         ),
                     })
                 } else {
