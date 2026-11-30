@@ -25,8 +25,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import parity as P  # noqa: E402
+import ffparity as F  # noqa: E402
 
-P.AMINO.add("TRC")  # the C-mannosylated tryptophan is a protein residue for the TER/bond logic
+P.AMINO.update({"TRC", "ACE", "NHE", "NME"})  # the C-mannosylated tryptophan and the caps are protein residues for the TER/bond logic
 
 PAIR = ("CW", "Cg")
 
@@ -133,6 +134,10 @@ def build(args):
 def compare(args):
     directory = Path(args.out) / args.name
     result = P.compare_system(directory)
+    # CMAP terms (ff19SB): the residues in a CMAP list get a grid, TRC (in none) and the residues next to it keep theirs
+    g = F.parmed_parameters(directory / "glysys" / "system.prmtop")
+    t = F.parmed_parameters(directory / "tleap.prmtop")
+    result["cmaps"] = F.cmap_differences(g["cmaps"], t["cmaps"])
     (directory / "comparison.json").write_text(json.dumps(result, indent=1, default=str))
     show(args.name, result)
 
@@ -149,6 +154,9 @@ def show(name, r):
         print(f"  {k}: glysys {t['glysys']} tleap {t['tleap']} only_glysys {t['only_glysys']} only_tleap {t['only_tleap']} "
               f"differ {t['parameters_differ']} max_abs {t['max_abs_diff']}"
               + (f" order_differs {t['atom_order_differs']}" if k == "impropers" else ""))
+    if "cmaps" in r:
+        c = r["cmaps"]
+        print(f"  cmaps: glysys {c['glysys']} tleap {c['tleap']} only_glysys {c['only_glysys']} only_tleap {c['only_tleap']} differ {c['parameters_differ']}")
     print("  duplicate terms", r["duplicate_terms"]["glysys"], r["duplicate_terms"]["tleap"])
     print("  energies |glysys - tleap| (kcal/mol):", {k: f"{v:.2e}" for k, v in r["energy_abs_diff"].items()})
     print("  counts", r["counts_glysys"], r["counts_tleap"])
