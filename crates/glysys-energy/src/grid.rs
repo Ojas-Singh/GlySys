@@ -1828,6 +1828,7 @@ mod tests {
                 add_water: false,
                 add_ions: false,
                 repair: true,
+                lone_residues: true,
                 ..BuildOptions::default()
             })
             .unwrap()
