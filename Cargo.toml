@@ -36,7 +36,7 @@ clap = { version = "4.5", features = ["derive"] }
 # reducing-end anomer in GLYCAM names; 0.3.3 reads the glycan chemistry from
 # the coordinates. Builds use the tagged crabWURCS repository; `cargo publish`
 # substitutes the matching crates.io release.
-crabwurcs = { git = "https://github.com/Ojas-Singh/crabWURCS", tag = "v0.4.0", version = "0.4.0", default-features = false }
+crabwurcs = { git = "https://github.com/Ojas-Singh/crabWURCS", tag = "v0.4.1", version = "0.4.1", default-features = false }
 # gzip input (`.pdb.gz`, `.cif.gz`): flate2 with its pure-Rust miniz_oxide
 # backend (MIT/Apache-2.0), already in the tree through pdbtbx, so it adds no
 # crate and builds for WebAssembly.
