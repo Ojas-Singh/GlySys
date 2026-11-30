@@ -257,7 +257,7 @@ ff19SB's CMAP is assigned as tleap assigns it: a residue whose name is in one
 of the 16 residue lists of `frcmod.ff19SB` gets the grid of that list on
 C(previous)-N-CA-C-N(next) when it has both neighbours, so termini and residues
 at chain breaks get none. GLYCAM's glycosylated residues NLN, OLS, OLT and OLP
-are in no list, and tleap gives them no CMAP (their CA keeps GLYCAM's ff14SB
+and the C-mannosylated tryptophan TRC are in no list, and tleap gives them no CMAP (their CA keeps GLYCAM's ff14SB
 type CX); GlySys does the same. The residues on either side of a glycosylated
 residue keep theirs.
 
@@ -641,6 +641,74 @@ N-glycosidic bond, an alpha GlcNAc in an N-glycan, an O-glycan root of the
 other anomer, an L-sugar under a D name) is reported
 (`unusual_glycan_chemistry`).
 
+## C-mannosylated tryptophan
+
+A tryptophan whose CD1 is bonded to C1 of an alpha-D-mannopyranose (a LINK
+or CONECT record, a `_struct_conn` row, or a contact within 1.75 Å) is
+prepared as the lab's `TRC` and `ChA` (`data/amber/lib/cman_trp.lib`,
+`parm/frcmod.cman_trp`, [`PROVENANCE.md`](data/amber/PROVENANCE.md)). `TRC` is
+ff14SB's tryptophan without HD1 (CD1 type `CW`, charge -0.2062 in all), `ChA`
+is GLYCAM's `0MA` with the charge of C1 0.4452 instead of 0.4330 (+0.2062),
+so the pair is neutral and the system keeps an integral charge. The sugar is
+read from its atoms like every carbohydrate: its configuration at C1 comes
+from the coordinates, whatever the deposited name (`MAN` or `BMA`) and
+whatever the ring does (the deposits hold chairs, half chairs, skew boats and
+the 1C4 chair, which GlySys keeps as deposited). A sugar read as beta-D-mannose
+(GLYCAM `0MB`), as another sugar, or carrying another residue is refused with
+what its atoms say, not built as alpha-D-mannose, and so is a C-mannosylated
+tryptophan at a chain end (the library has no terminal `TRC`).
+
+The library's frcmod is a dump of a prmtop and restates ff14SB and GLYCAM06j-1
+terms; only the 21 lines that hold the bond `CW`-`Cg` as two bonded atoms are
+loaded (one bond, 321.0 kcal/mol/Å² at 1.516 Å; five angles; fourteen torsions;
+one improper), with the GLYCAM files, ff14SB and ff19SB alike. No other pair of
+atom types has these terms, so no system without the link changes. The 208
+other lines equal the embedded ff14SB, ff19SB and GLYCAM06j-1 values (a test
+compares them), except the torsion `O-C-CX-H1`, which the file gives as zeros
+where ff14SB has 0.8, 0.0 and 0.08 kcal/mol, and six impropers with ff14SB's
+parameters on a line with another atom order: loading them would change the
+backbone and the improper order of every residue, so they are not loaded
+(`PROVENANCE.md` lists them). With ff19SB, `TRC` keeps `CX` like GLYCAM's `NLN`
+and is in no CMAP list, so tleap and GlySys give it no grid, and the residues
+on either side keep theirs.
+
+`fix` adds no HD1 and no O1, keeps the link (it infers it from the distance
+when no record names it) and writes the pair as `TRP` and the deposited sugar,
+or as `TRC` and `ChA` with `--naming amber`, which `prepare` reads back to the
+same system. The wwPDB's `TRC` is tricarballylic acid, so a residue named `TRC`
+is the amino acid only with a tryptophan's atoms; a ligand `TRC` is parameterized
+as before. The manifest lists the glycan at its tryptophan (crabWURCS reads it
+as a monosaccharide, `DManpa1-OH`, WURCS `a1122h-1a_1-5`, whose `-OH` ends
+every reported glycan and does not describe the C-C bond) and records
+`A/TRP/8 -> TRC; A/0MA/1008 -> ChA`. The pair is `ATOM`/`HETATM` records
+named `TRC` and `ChA` in `system.pdb`, and residue names of the Amber and
+GROMACS files.
+
+Checked against AmberTools 24.8 (November 2026; `benchmarks/preparation/cman_parity.py`):
+tleap read GlySys' own `system.pdb` for 17 systems of 85,270 atoms (a capped
+and an uncapped peptide built with tleap, in ff14SB and ff19SB; a cut-out of
+3T5O; 10 PDB entries with 1 to 12 sites each; 7R84 and 6OOL again in ff19SB)
+with the library and the 21 lines loaded. Every charge, atom type and
+Lennard-Jones parameter, every bond, angle, torsion and improper with its
+parameters and atom order, and every CMAP term (2, 187 and 251 in the ff19SB
+systems) equals tleap's; OpenMM's energies of the two prmtops at the same
+coordinates differ by at most 8.0e-3 kcal/mol (the angle term, tleap's rounded
+radian constant), 1-4 and nonbonded terms by 3e-11. With the whole frcmod
+loaded in tleap instead, the three `H1-CX-C-O` torsions of the capped
+peptide lose their 0.8 and 0.08 terms (0.63 kcal/mol at its geometry) and
+four impropers of `TRC` change their atom order. The 44 PDB entries with a
+tryptophan CD1 bonded to a C1 that the RCSB search finds (below; 277 sites,
+239 deposited as `MAN` and 38 as `BMA`): `prepare --fix --no-water` prepares
+31 (70.5%, 203 sites, every system with an integral charge) and refuses 13: 9
+whose sugar the atoms read as beta-D-mannose (4 deposited as `BMA`, 5 as `MAN`;
+the signed volume of C1 is negative, -0.3 to -3.1 Å^3, where it is +1.1 to
++2.9 for the alpha ones), 1 with the tryptophan at a chain end, and 3 for
+chemistry that has nothing to do with the link (an incomplete NAG, a lone
+amino acid, a sugar GLYCAM lacks). The 203 prepared rings, by their
+Cremer-Pople angle: 174 4C1, 15 1C4 (3T5O, 4E0S, 6S0B, 8G04, 8U18), 10 half
+chairs or envelopes and 4 boats or skew boats.
+@@MD@@
+
 ## Generic force field for everything else (`prepare`)
 
 Residues that no ff14SB, GLYCAM06j-1, OL15/OL3 or ion template covers — drug
@@ -699,8 +767,8 @@ ligands or carbohydrates deposited incomplete, carbohydrates GLYCAM lacks
 whose generic parameterization fails (often an AM1 open shell of a sugar cut
 from its glycan), elements outside Sage, a free amino acid (ff14SB has no
 template with both termini), a glycan bonded to an amino acid GLYCAM06j-1
-has no linkage residue for (anything but Asn ND2, Ser OG, Thr OG1 and Hyp
-OD1), a bond for which no force field has a parameter (named with its atoms
+has no linkage residue for (anything but Asn ND2, Ser OG, Thr OG1, Hyp OD1 and,
+for an alpha-D-mannose, Trp CD1), a bond for which no force field has a parameter (named with its atoms
 and residues), or two heavy atoms closer than 0.8 Å (one group deposited
 twice). A ligand bonded to another residue is refused as covalently bound
 before it is parameterized. On 137 systems of the prep-bench parity set, tleap 24.8
@@ -788,7 +856,8 @@ phosphate is removed), structural Mg/Ca/Zn/Mn/Fe(II)/Cu/Co/Ni/Cd/Hg ions
 (Li/Merz 12-6 compromise set; coordination bonds are not modelled), small
 molecules via the generic force field above, and
 standard proteins, standalone GLYCAM-compatible glycans, noncovalent
-lectin–glycan complexes, and existing Asn/Ser/Thr/Hyp glycosylation.
+lectin–glycan complexes, existing Asn/Ser/Thr/Hyp glycosylation and
+C-mannosylated tryptophan.
 Metal-containing ligands, covalently bound ligands, missing heavy atoms and
 ambiguous covalent chemistry are rejected with residue-level diagnostics.
 
@@ -833,6 +902,11 @@ AmberTools states that force-field parameter
 files in `dat/leap` are in the public domain. See
 [`data/amber/PROVENANCE.md`](data/amber/PROVENANCE.md) for the pinned subset
 (AmberTools 23.6, and the ff19SB and water-model files from AmberTools 24.8).
+
+The C-mannosylated tryptophan library and parameters
+(`data/amber/lib/cman_trp.lib`, `data/amber/parm/frcmod.cman_trp`) were
+developed in the authors' laboratory and are distributed under this repository's
+licence.
 
 OpenFF Sage 2.2.1 parameters (`data/openff`) are CC-BY-4.0 (Open Force Field
 Initiative); the AM1-BCC corrections come from openff-recharge (MIT) and the
