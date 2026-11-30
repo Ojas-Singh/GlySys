@@ -680,7 +680,8 @@ is the amino acid only with a tryptophan's atoms; a ligand `TRC` is parameterize
 as before. The manifest lists the glycan at its tryptophan (crabWURCS reads it
 as a monosaccharide, `DManpa1-OH`, WURCS `a1122h-1a_1-5`, whose `-OH` ends
 every reported glycan and does not describe the C-C bond) and records
-`A/TRP/8 -> TRC; A/0MA/1008 -> ChA`. The pair is `ATOM`/`HETATM` records
+`A/TRP/8 -> TRC; A/0MA/1008 -> ChA`; the manifest's carbohydrate force field
+names the library and parameter files for such a system only. The pair is `ATOM`/`HETATM` records
 named `TRC` and `ChA` in `system.pdb`, and residue names of the Amber and
 GROMACS files.
 

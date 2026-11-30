@@ -130,6 +130,17 @@ pub struct BoxContact {
     pub atoms: [String; 2],
 }
 
+/// The carbohydrate force field of a system with a C-mannosylated tryptophan also names the
+/// library and parameter file of the link (the same text for every such system; a system
+/// without one keeps the text of [`force_field_versions`]).
+pub(crate) fn name_c_mannosyl_files(versions: &mut BTreeMap<String, String>) {
+    if let Some(carbohydrate) = versions.get_mut("carbohydrate") {
+        carbohydrate.push_str(
+            " + C-mannosyl tryptophan (TRC, ChA: data/amber/lib/cman_trp.lib; the CW-Cg lines of data/amber/parm/frcmod.cman_trp)",
+        );
+    }
+}
+
 pub(crate) fn force_field_versions(options: &crate::BuildOptions) -> BTreeMap<String, String> {
     use crate::{ProteinForceField, WaterModel};
     let water = options.water_model.label();

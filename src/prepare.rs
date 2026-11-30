@@ -172,12 +172,16 @@ impl SystemBuilder {
         let mut solute_atoms = 0;
         let mut solute_charge = 0.0;
         let mut glycans = parsed.glycans.clone();
+        let mut force_field_versions = crate::report::force_field_versions(&self.options);
         if unsupported_residues.is_empty() {
             match self.parameterize(&parsed, &protonation_decisions, &mut warnings) {
                 Ok(system) => {
                     solute_atoms = system.solute_atom_count;
                     solute_charge = system.charge();
                     glycans = reported_glycans(&parsed, &system, &warnings)?;
+                    if has_c_mannosyl(&system) {
+                        crate::report::name_c_mannosyl_files(&mut force_field_versions);
+                    }
                 }
                 Err(BuildError::MissingHeavyAtoms { residue, atoms }) => {
                     missing_heavy_atoms.push(format!("{residue}: {atoms}"));
@@ -187,7 +191,7 @@ impl SystemBuilder {
         }
         Ok(BuildReport {
             input_sha256: format!("{:x}", Sha256::digest(contents.as_bytes())),
-            force_field_versions: crate::report::force_field_versions(&self.options),
+            force_field_versions,
             output_sha256: BTreeMap::new(),
             options: self.options.clone(),
             selected_model: self.options.model,
@@ -395,9 +399,13 @@ impl SystemBuilder {
                 ],
             })
         };
+        let mut force_field_versions = crate::report::force_field_versions(&self.options);
+        if has_c_mannosyl(&system) {
+            crate::report::name_c_mannosyl_files(&mut force_field_versions);
+        }
         let report = BuildReport {
             input_sha256,
-            force_field_versions: crate::report::force_field_versions(&self.options),
+            force_field_versions,
             output_sha256: BTreeMap::new(),
             options: self.options.clone(),
             selected_model: self.options.model,
@@ -1407,6 +1415,14 @@ impl SystemBuilder {
 /// The glycans a build reports: the input's, or the prepared solute's when a
 /// residue was rebuilt from a corrected template (it is then no longer the
 /// input's glycan), with the input's names for the sites they are on.
+/// Whether the system holds the C-mannosyl library's TRC or ChA.
+fn has_c_mannosyl(system: &System) -> bool {
+    system
+        .residues
+        .iter()
+        .any(|residue| residue.name == crate::forcefield::C_MANNOSYL)
+}
+
 fn reported_glycans(
     parsed: &ParsedPdb,
     system: &System,

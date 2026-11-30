@@ -1112,10 +1112,10 @@ mod tests {
             assert!(linkage.masses.is_empty() && linkage.nonbonded.is_empty());
             // none of them is known to the base
             for key in linkage.bonds.keys() {
-                assert!(base.bonds.get(key).is_none(), "{key:?}");
+                assert!(!base.bonds.contains_key(key), "{key:?}");
             }
             for key in linkage.angles.keys() {
-                assert!(base.angles.get(key).is_none(), "{key:?}");
+                assert!(!base.angles.contains_key(key), "{key:?}");
             }
             // every other line is the base's
             let (mut bonds, mut angles, mut torsions, mut impropers) = (0, 0, 0, 0);

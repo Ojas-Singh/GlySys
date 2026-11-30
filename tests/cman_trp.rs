@@ -422,3 +422,25 @@ fn the_structure_lists_the_site_under_either_naming() {
         assert_eq!(sites[0].glycan_residue.number, 1008);
     }
 }
+
+#[test]
+fn the_report_names_the_c_mannosyl_files_only_for_a_system_that_uses_them() {
+    let with = prepare(CUTOUT);
+    let carbohydrate = &with.report().force_field_versions["carbohydrate"];
+    assert!(carbohydrate.contains("cman_trp.lib") && carbohydrate.contains("frcmod.cman_trp"));
+    // `inspect` says the same, and a system without the link keeps the text it had
+    let inspected = builder(BuildOptions::default())
+        .inspect_pdb_str(CUTOUT)
+        .unwrap();
+    assert_eq!(
+        inspected.force_field_versions["carbohydrate"],
+        *carbohydrate
+    );
+    let without = builder(BuildOptions::default())
+        .prepare_pdb_str(include_str!("fixtures/dipeptide.pdb"))
+        .unwrap();
+    assert_eq!(
+        without.report().force_field_versions["carbohydrate"],
+        "GLYCAM06j-1 + GLYCAM-Web GLYCAM_06k_gmml2 additions"
+    );
+}

@@ -289,7 +289,9 @@ Output changes:
   same system as from the `TRP` and `MAN` it wrote without.
 - The manifest lists the glycan at its tryptophan (`A/TRP/8`; crabWURCS reads a
   monosaccharide, `DManpa1-OH`) and a `glycan_name_normalized` warning records
-  `A/TRP/8 -> TRC; A/0MA/1008 -> ChA`.
+  `A/TRP/8 -> TRC; A/0MA/1008 -> ChA`. The `carbohydrate` entry of the
+  manifest's force-field versions names `cman_trp.lib` and `frcmod.cman_trp` for
+  such a system only.
 - A residue named `TRC` is the amino acid only if it has a tryptophan's atoms:
   the wwPDB's `TRC` is tricarballylic acid, still a ligand for the generic force
   field, and `TRC` is not in the list of protein residue names.
