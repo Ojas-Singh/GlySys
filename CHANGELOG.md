@@ -258,6 +258,73 @@ Changes:
 - Removed: the reducing-O1 splitter that moved any atom named O1 (a ketose's
   C1 hydroxyl) into `ROH`.
 
+### C-mannosylated tryptophan
+
+A tryptophan whose CD1 is bonded to C1 of an alpha-D-mannopyranose is
+prepared, fixed and written like an N- or O-glycosylated residue: `prepare`
+refused it before ("glycosylation at Trp CD1 ... is not supported") and `fix`
+put an HD1 on the CD1 that carries the sugar. Of the 44 PDB entries the RCSB
+search finds with a tryptophan CD1 bonded to a C1 (277 sites), `prepare --fix
+--no-water` now prepares 31 (70.5%, 203 sites, an integral charge in every one)
+and refuses 13: 9 whose sugar the atoms read as beta-D-mannose (4 deposited as
+BMA, 5 as MAN), 1 with the tryptophan at a chain end and 3 for chemistry that
+has nothing to do with the link. Nothing changes for a system without the link:
+the outputs of 15 systems (glycoproteins, tryptophan-rich proteins, ff19SB with
+OPC, an entry with the wwPDB's `TRC` ligand) are byte-identical to the build
+before.
+
+Output changes:
+
+- The pair is `TRC` (ff14SB's tryptophan without HD1, charge -0.2062) and `ChA`
+  (GLYCAM's `0MA` with the charge of C1 0.4452 instead of 0.4330, +0.2062) in
+  every file, with the lab's library in `data/amber/lib/cman_trp.lib` and
+  parameters in `data/amber/parm/frcmod.cman_trp`; the link has the terms of
+  its bond `CW`-`Cg` (321.0 kcal/mol/Å² at 1.516 Å, 5 angles, 14 torsions, 1
+  improper). A sugar read from its atoms as beta-D-mannose (GLYCAM `0MB`),
+  another sugar, or a mannose with another residue on it is refused with what
+  the atoms say; so is the tryptophan at a chain end (no terminal `TRC`).
+- `fix` keeps the link, infers it from the distance when no record names it,
+  adds no HD1 and no O1 and does not read the C-C bond as a clash; with
+  `--naming amber` it writes `TRC` and `ChA`, which `prepare` reads back to the
+  same system as from the `TRP` and `MAN` it wrote without.
+- The manifest lists the glycan at its tryptophan (`A/TRP/8`; crabWURCS reads a
+  monosaccharide, `DManpa1-OH`) and a `glycan_name_normalized` warning records
+  `A/TRP/8 -> TRC; A/0MA/1008 -> ChA`.
+- A residue named `TRC` is the amino acid only if it has a tryptophan's atoms:
+  the wwPDB's `TRC` is tricarballylic acid, still a ligand for the generic force
+  field, and `TRC` is not in the list of protein residue names.
+
+Changes:
+
+- The frcmod restates ff14SB and GLYCAM06j-1 terms taken from a prmtop; only
+  its lines with the bond `CW`-`Cg` are loaded (`forcefield::linkage_lines`),
+  with the GLYCAM files, for ff14SB and ff19SB. A test compares every other line
+  with the embedded ff14SB, ff19SB and GLYCAM06j-1 parameters: they are
+  identical except the torsion `O-C-CX-H1` (zeros in the file; 0.8, 0.0, 0.08 in
+  ff14SB) and six impropers on a line with another atom order, which loading
+  would change for every residue.
+- `ChA` is a GLYCAM template but not a carbohydrate-reading core: the sugar is
+  read as `0MA` and named `ChA` when its C1 is bonded to Trp CD1.
+  `pdb::is_c_mannosyl_trp`, `carbohydrate::c_glycosyl_form`, `prepare`'s
+  `c_glycosylation`; a tryptophan's CD1 joins the glycosylation sites
+  (`inferred_glycosylation_links`, `glycan_reports`, the `Structure` metadata).
+- ff19SB: `TRC` keeps `CX`, is in no CMAP list and gets no grid, as tleap gives
+  none to GLYCAM's `NLN`; its neighbours keep theirs.
+- Tests: `tests/cman_trp.rs` (cut-outs of 3T5O and 3OJY, two tleap-built
+  peptides), `glysys-energy/tests/c_mannosylated_tryptophan.rs` (energy against
+  OpenMM's on the same prmtop, analytic gradient at the link), and an ignored
+  GPU energy test. `benchmarks/preparation`: `cman_parity.py`, `cman_survey.py`,
+  `cman_peptide.py`, `ring_pucker.py`, `openmm_cman.py`, `identity_check.py`.
+
+Checked against AmberTools 24.8 on 17 systems of 85,270 atoms (a capped and an
+uncapped peptide in ff14SB and ff19SB, a 3T5O cut-out, 10 PDB entries with 1 to
+12 sites, two of them also in ff19SB): every charge, atom type and
+Lennard-Jones parameter, every bond, angle, torsion and improper with its
+parameters and atom order, and every CMAP term equals tleap's; OpenMM's
+energies of the two prmtops at the same coordinates differ by at most 8.0e-3
+kcal/mol (angles; tleap's rounded radian constant).
+@@MD@@
+
 ### Preparation of deposited entries
 
 `prepare --fix --no-water` of a uniform random sample of 5,137 of the 26,070
