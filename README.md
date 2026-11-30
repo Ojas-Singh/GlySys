@@ -662,8 +662,9 @@ The library's frcmod is a dump of a prmtop and restates ff14SB and GLYCAM06j-1
 terms; only the 21 lines that hold the bond `CW`-`Cg` as two bonded atoms are
 loaded (one bond, 321.0 kcal/mol/Å² at 1.516 Å; five angles; fourteen torsions;
 one improper), with the GLYCAM files, ff14SB and ff19SB alike. No other pair of
-atom types has these terms, so no system without the link changes. The 208
-other lines equal the embedded ff14SB, ff19SB and GLYCAM06j-1 values (a test
+atom types has these terms, so no system without the link changes. The other
+24 bonds, 42 angles, 64 torsions, 7 impropers, 20 masses and 20 Lennard-Jones
+types equal the embedded ff14SB, ff19SB and GLYCAM06j-1 values (a test
 compares them), except the torsion `O-C-CX-H1`, which the file gives as zeros
 where ff14SB has 0.8, 0.0 and 0.08 kcal/mol, and six impropers with ff14SB's
 parameters on a line with another atom order: loading them would change the
