@@ -5,7 +5,7 @@
 
 Minimizes, then runs Langevin-middle dynamics (300 K, 1/ps, 2 fs, HBonds constraints, PME 0.9 nm) on
 PREPARED_DIR/system.prmtop + system.inpcrd and records every 0.5 ps the temperature (from the kinetic energy and
-3N - constraints - 3 degrees of freedom) and the Cremer-Pople puckering of every ChA ring (C1 C2 C3 C4 C5 O5), so
+3N - constraints - 3 degrees of freedom) and the Cremer-Pople puckering of every ChA ring (O5 C1 C2 C3 C4 C5), so
 that a ring that leaves the starting chair shows. NVT with the box of the prepared system.
 """
 import argparse, json, sys

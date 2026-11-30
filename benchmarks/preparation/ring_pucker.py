@@ -5,14 +5,17 @@
 
 Prints, per residue, Q (A), theta (degrees) and the conformer name for theta within 30 degrees of the pole or
 the equator: 4C1 (theta ~ 0), 1C4 (theta ~ 180), boat/skew in between. Cremer-Pople (J. Am. Chem. Soc. 1975, 97,
-1354) with the ring atoms in the order C1, C2, C3, C4, C5, O5; theta = 0 is the 4C1 chair of a D-pyranose.
+1354) with the ring atoms in the order O5, C1, C2, C3, C4, C5; theta = 0 is the 4C1 chair of a D-pyranose.
 """
-import argparse, math, sys
+import argparse
+import math
+import sys
 from pathlib import Path
 
 import numpy as np
 
-RING = ["C1", "C2", "C3", "C4", "C5", "O5"]
+# Cremer and Pople number a pyranose ring from its oxygen; starting at C1 exchanges the poles (theta -> 180 - theta).
+RING = ["O5", "C1", "C2", "C3", "C4", "C5"]
 
 
 def pucker(xyz):
@@ -37,12 +40,6 @@ def pucker(xyz):
     return q, theta, phi
 
 
-def sign_for_dpyranose(xyz):
-    """Cremer-Pople's axis is fixed by the ring numbering direction; with the order C1..C5, O5 the pole theta = 0 is 4C1
-    when the ring is viewed so that the atoms run clockwise from above: flip theta when the normal points the other way."""
-    return xyz
-
-
 def conformer(theta):
     if theta < 30:
         return "4C1"
@@ -63,9 +60,21 @@ def read(path, names):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("pdb")
+    ap.add_argument("pdb", nargs="?")
+    ap.add_argument("--self-test", action="store_true", help="an ideal 4C1 D-pyranose must have theta 0")
     ap.add_argument("--resname", nargs="+", default=["ChA", "MAN", "BMA", "0MA"])
     a = ap.parse_args()
+    if a.self_test:
+        # seen with the atoms O5, C1 ... C5 clockwise, C4 is above and C1 below the plane of O5, C2, C3, C5: that is 4C1
+        height = {"O5": 1, "C1": -1, "C2": 1, "C3": -1, "C4": 1, "C5": -1}
+        ring = [(1.4 * math.cos(-k * math.pi / 3), 1.4 * math.sin(-k * math.pi / 3), 0.25 * height[n])
+                for k, n in enumerate(RING)]
+        theta = pucker(ring)[1]
+        assert theta < 1e-3 or sys.exit(f"theta {theta}")
+        print("ok")
+        return
+    if a.pdb is None:
+        ap.error("give a PDB file")
     for key, atoms in read(a.pdb, set(a.resname)).items():
         if not all(n in atoms for n in RING):
             continue
