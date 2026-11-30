@@ -208,6 +208,13 @@ pub struct BuildOptions {
     /// The explicit water model of the box (TIP3P unless asked otherwise).
     #[serde(skip_serializing_if = "is_default")]
     pub water_model: WaterModel,
+    /// Accept an amino acid bonded to no other residue, as a piece cut out of
+    /// a protein can leave one. No Amber library has a template with both
+    /// termini, so it gets the N-terminal one, whose carbonyl carbon then has
+    /// no OXT (a `lone_residue` warning names it); without this it is
+    /// refused. For energies of a cut-out region, not for simulating one.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub lone_residues: bool,
 }
 
 fn is_one(value: &f64) -> bool {
@@ -256,6 +263,9 @@ impl std::fmt::Debug for BuildOptions {
         if !is_default(&self.water_model) {
             out.field("water_model", &self.water_model);
         }
+        if self.lone_residues {
+            out.field("lone_residues", &self.lone_residues);
+        }
         out.finish()
     }
 }
@@ -283,6 +293,7 @@ impl Default for BuildOptions {
             mass_repartition_water: false,
             protein_force_field: ProteinForceField::default(),
             water_model: WaterModel::default(),
+            lone_residues: false,
         }
     }
 }

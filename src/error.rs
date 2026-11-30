@@ -99,6 +99,9 @@ pub enum BuildWarning {
     /// taken as a bond because the anomeric oxygen the residue would
     /// otherwise be given lies on the partner atom (within 0.8 A).
     StretchedGlycosidicBond(String),
+    /// An amino acid bonded to no other residue, taken with an open carbonyl
+    /// carbon because `BuildOptions::lone_residues` is set.
+    LoneResidue(String),
 }
 
 pub type Result<T> = std::result::Result<T, BuildError>;

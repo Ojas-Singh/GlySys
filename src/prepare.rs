@@ -729,7 +729,20 @@ impl SystemBuilder {
             PROTEIN_RESIDUES.contains(&residue.reference.name.as_str())
                 || caps.contains(&residue_key(residue))
         };
-        let terminal = protein_terminal_flags(&kept, is_protein);
+        let mut terminal = protein_terminal_flags(&kept, is_protein);
+        if self.options.lone_residues {
+            // A residue cut out on both sides: the N-terminal template, with
+            // the open carbonyl said in a warning.
+            for (index, residue) in kept.iter().enumerate() {
+                if let Some(flags) = terminal.get_mut(&index)
+                    && *flags == (true, true)
+                    && PROTEIN_RESIDUES.contains(&residue.reference.name.as_str())
+                {
+                    *flags = (true, false);
+                    warnings.push(BuildWarning::LoneResidue(residue.reference.to_string()));
+                }
+            }
+        }
         let nucleic = nucleic_terminal_flags(&kept);
         // The leaprc files a tleap user sources for these residues.
         let glycam_layer = kept.iter().enumerate().any(|(index, residue)| {

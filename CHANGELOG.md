@@ -17,6 +17,18 @@ runs no longer stop on stale readbacks; hydrogen mass repartitioning allows
 an explicit GPU request refuses what the GPU engine cannot run; and a Python
 package.
 
+### The docking line, cut-out regions and crabWURCS 0.4.0
+
+- `glysys_energy::grid` (the docking grid SugarGLIDER uses),
+  `ParameterizedSystem::subsystem` and `without_charges`, a fused energy and
+  gradient pass and cached pair and torsion tables. A subsystem keeps its CMAP
+  terms and virtual sites, and the fused pass includes them.
+- `BuildOptions::lone_residues` takes an amino acid bonded to no other residue
+  (refused otherwise), as a region cut out of a protein can leave one: the
+  N-terminal template with an open carbonyl carbon, named in a `lone_residue`
+  warning.
+- crabWURCS 0.4.0.
+
 ### PDBx/mmCIF and structures beyond the PDB format's limits
 
 On 500 random carbohydrate-containing PDB entries with both formats,
