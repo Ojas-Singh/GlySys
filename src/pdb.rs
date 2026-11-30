@@ -572,7 +572,11 @@ pub(crate) fn parse(contents: &str, options: &BuildOptions) -> Result<ParsedPdb>
     let mut discarded_hydrogen_count = 0usize;
     let mut residues = Vec::with_capacity(raw.residues.len());
     for mut residue in raw.residues {
-        let protein = PROTEIN_RESIDUES.contains(&residue.reference.name.as_str());
+        let protein = PROTEIN_RESIDUES.contains(&residue.reference.name.as_str())
+            || is_c_mannosyl_trp(
+                &residue.reference.name,
+                residue.atoms.iter().map(|atom| atom.name.as_str()),
+            );
         if protein && let Some(state) = protonation_from_hydrogens(&residue) {
             residue.reference.name = state.into();
         }
@@ -711,9 +715,10 @@ pub(crate) fn glycan_reports(crab_contents: &str) -> Result<Vec<GlycanReport>> {
                 .and_then(|site| site.split('/').nth(1))
                 .is_none_or(|name| {
                     !PROTEIN_RESIDUES.contains(&name)
+                        // (TRP: C-mannosylation, bonded through CD1)
                         || matches!(
                             name,
-                            "ASN" | "NLN" | "SER" | "OLS" | "THR" | "OLT" | "HYP" | "OLP"
+                            "ASN" | "NLN" | "SER" | "OLS" | "THR" | "OLT" | "HYP" | "OLP" | "TRP"
                         )
                 })
         })
@@ -1263,6 +1268,31 @@ pub(crate) const PROTEIN_RESIDUES: &[&str] = &[
     "HID", "HIE", "HIP", "HYP", "ILE", "LEU", "LYN", "LYS", "MET", "PHE", "PRO", "SER", "THR",
     "TRP", "TYR", "VAL", "NLN", "OLS", "OLT", "OLP",
 ];
+
+/// The residue name of the C-mannosylated tryptophan (Amber library
+/// `cman_trp.lib`). It is not in [`PROTEIN_RESIDUES`]: the wwPDB component
+/// `TRC` is tricarballylic acid, which stays a ligand. A residue named `TRC`
+/// is the amino acid only if it holds a tryptophan's ring atoms.
+pub(crate) const C_MANNOSYL_TRP: &str = "TRC";
+
+/// Whether a residue of this name with these atom names is a tryptophan (the
+/// wwPDB `TRP`) or the C-mannosylated one (`TRC` with a tryptophan's atoms).
+pub(crate) fn is_c_mannosyl_trp<'a>(name: &str, atoms: impl IntoIterator<Item = &'a str>) -> bool {
+    if name != C_MANNOSYL_TRP {
+        return false;
+    }
+    let mut seen = [false; 4];
+    for atom in atoms {
+        match atom {
+            "CA" => seen[0] = true,
+            "CD1" => seen[1] = true,
+            "NE1" => seen[2] = true,
+            "CE2" => seen[3] = true,
+            _ => {}
+        }
+    }
+    seen.iter().all(|found| *found)
+}
 
 pub(crate) fn is_water(name: &str) -> bool {
     matches!(name, "HOH" | "WAT" | "TIP" | "TP3")

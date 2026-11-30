@@ -12,6 +12,19 @@ pub(crate) fn element_symbol(atomic_number: u8) -> &'static str {
     crate::elements::symbol(atomic_number).unwrap_or("X")
 }
 
+/// An amino acid of the system: a standard or Amber/GLYCAM residue name, or
+/// the C-mannosylated tryptophan (`TRC`, which the wwPDB gives to
+/// tricarballylic acid: it counts with a tryptophan's atoms).
+fn is_protein_residue(system: &System, residue: &crate::model::Residue) -> bool {
+    crate::pdb::PROTEIN_RESIDUES.contains(&residue.name.as_str())
+        || crate::pdb::is_c_mannosyl_trp(
+            &residue.name,
+            system.atoms[residue.atom_range()]
+                .iter()
+                .map(|atom| atom.name.as_str()),
+        )
+}
+
 /// Serialize a fully parameterized (possibly solvated) system as PDB text.
 pub(crate) fn write_pdb_system(system: &System) -> String {
     let mut output = String::new();
@@ -26,7 +39,7 @@ pub(crate) fn write_pdb_system(system: &System) -> String {
     let mut serial = 0;
     let addresses = pdb_residue_addresses(system);
     for (index, residue) in system.residues.iter().enumerate() {
-        let is_protein = crate::pdb::PROTEIN_RESIDUES.contains(&residue.name.as_str());
+        let is_protein = is_protein_residue(system, residue);
         let record = if is_protein { "ATOM  " } else { "HETATM" };
         let address = &addresses[index];
         let chain_ends = system.residues.get(index + 1).is_none_or(|_| {
@@ -157,7 +170,7 @@ pub(crate) fn write_mmcif_system(system: &System, name: &str) -> String {
     let mut polymer_index = vec![None; system.residues.len()];
     let mut next_in_chain = std::collections::HashMap::<&str, usize>::new();
     for (index, residue) in system.residues.iter().enumerate() {
-        let polymer = crate::pdb::PROTEIN_RESIDUES.contains(&residue.name.as_str())
+        let polymer = is_protein_residue(system, residue)
             || crate::pdb::NUCLEIC_RESIDUES.contains(&residue.name.trim_end_matches(['5', '3']));
         if polymer && residue.first_atom < system.solute_atom_count {
             let next = next_in_chain.entry(residue.chain.as_str()).or_default();
@@ -180,7 +193,7 @@ pub(crate) fn write_mmcif_system(system: &System, name: &str) -> String {
         .collect::<Vec<_>>();
     let mut atoms = Vec::with_capacity(system.atoms.len());
     for (index, residue) in system.residues.iter().enumerate() {
-        let protein = crate::pdb::PROTEIN_RESIDUES.contains(&residue.name.as_str());
+        let protein = is_protein_residue(system, residue);
         let solute = residue.first_atom < system.solute_atom_count;
         for atom in &system.atoms[residue.atom_range()] {
             atoms.push(mmcif::CifAtom {

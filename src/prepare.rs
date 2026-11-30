@@ -452,6 +452,7 @@ impl SystemBuilder {
             })
             .cloned()
             .collect::<Vec<_>>();
+        trc_as_trp(&mut kept);
         let caps = protein_caps(&mut kept);
         let ions = self.ion_residues(&mut kept);
         // An overlap is reported when the structure is prepared.
@@ -675,6 +676,7 @@ impl SystemBuilder {
             })
             .cloned()
             .collect::<Vec<_>>();
+        trc_as_trp(&mut kept);
         let caps = protein_caps(&mut kept);
         let ions = self.ion_residues(&mut kept);
         remove_alternate_copies(&mut kept, &caps, &ions, warnings)?;
@@ -708,6 +710,15 @@ impl SystemBuilder {
             ));
         }
         normalize_special_residues(&mut kept, &declared_bonds, protonation, warnings);
+        let c_glycosylated = c_glycosylation(&kept, &declared_bonds, &self.templates, warnings)?;
+        let c_trp = c_glycosylated
+            .iter()
+            .map(|pair| pair.0)
+            .collect::<HashSet<_>>();
+        let c_sugar = c_glycosylated
+            .iter()
+            .map(|pair| pair.1)
+            .collect::<HashSet<_>>();
         // Hydrogens supplied on carbohydrates (read as GLYCAM residues) keep
         // their coordinates; those of ligands, water and nucleic acids are not
         // glycan hydrogens.
@@ -789,7 +800,32 @@ impl SystemBuilder {
                     .filter(|atom| atom.element != "H" && atom.element != "D")
                     .all(|atom| template.atom(&atom.name).is_some())
             };
-            let chosen = if PROTEIN_RESIDUES.contains(&name) && n_terminal && c_terminal {
+            let chosen = if c_trp.contains(&residue_index) {
+                if n_terminal || c_terminal {
+                    // the C-mannosyl library has the internal residue only
+                    Err(BuildError::UnsupportedResidue {
+                        residue: residue.reference.to_string(),
+                        reason: format!(
+                            "a C-mannosylated tryptophan at a {} end of a chain: the C-mannosyl library (TRC) has no {} terminal form",
+                            if n_terminal {
+                                "N-terminal"
+                            } else {
+                                "C-terminal"
+                            },
+                            if n_terminal { "N-" } else { "C-" }
+                        ),
+                    })
+                } else {
+                    Ok(self.templates.protein_in_stack(
+                        crate::forcefield::C_MANNOSYL_TRP,
+                        false,
+                        false,
+                        glycam_layer,
+                    ))
+                }
+            } else if c_sugar.contains(&residue_index) {
+                Ok(self.templates.glycan(crate::forcefield::C_MANNOSYL))
+            } else if PROTEIN_RESIDUES.contains(&name) && n_terminal && c_terminal {
                 // ff14SB and ff19SB share the N- and C-terminal libraries, none
                 // with both termini: a lone amino acid would get one terminus
                 // and a dangling bond.
@@ -1080,7 +1116,11 @@ impl SystemBuilder {
                 bonds.push([first_atom + first, first_atom + second]);
             }
             residues.push(Residue {
-                name: parameterized_residue_name(name, template),
+                name: if c_trp.contains(&residue_index) {
+                    template.name.clone()
+                } else {
+                    parameterized_residue_name(name, template)
+                },
                 number: residue.reference.number,
                 insertion_code: residue.reference.insertion_code,
                 chain: residue.reference.chain.clone(),
@@ -1236,9 +1276,18 @@ impl SystemBuilder {
                 )
         };
         if let Some(&[first, second]) = bonds.iter().find(|&&[first, second]| {
+            let c_trp = |atom: usize| {
+                let residue = &residues[atoms[atom].residue];
+                residue.name == crate::forcefield::C_MANNOSYL_TRP
+                    && atoms[residue.atom_range()]
+                        .iter()
+                        .any(|candidate| candidate.name == "NE1")
+            };
             let protein = |atom: usize| {
                 let name = residues[atoms[atom].residue].name.as_str();
-                PROTEIN_RESIDUES.contains(&name) || matches!(name, "NLN" | "OLS" | "OLT" | "OLP")
+                PROTEIN_RESIDUES.contains(&name)
+                    || matches!(name, "NLN" | "OLS" | "OLT" | "OLP")
+                    || c_trp(atom)
             };
             let site = |atom: usize| {
                 matches!(
@@ -1247,7 +1296,7 @@ impl SystemBuilder {
                         atoms[atom].name.as_str()
                     ),
                     ("NLN", "ND2") | ("OLS", "OG") | ("OLT", "OG1") | ("OLP", "OD1")
-                )
+                ) || (c_trp(atom) && atoms[atom].name == "CD1")
             };
             (glycam(first) && protein(second) && !site(second))
                 || (glycam(second) && protein(first) && !site(first))
@@ -1543,6 +1592,84 @@ fn normalize_special_residues(
                 residue.reference
             )));
             residue.reference.name = renamed.into();
+        }
+    }
+}
+
+/// Tryptophans whose CD1 is bonded to the anomeric carbon (C1) of a
+/// carbohydrate, with that carbohydrate: (tryptophan, sugar) as indices into
+/// `residues`. The pair is C-mannosylation: it is built as TRC and ChA (the
+/// C-mannosyl library), which exists for alpha-D-mannopyranose (GLYCAM `0MA`)
+/// alone; the sugar read as another residue is refused with what it was read
+/// as, the coordinates deciding the configuration.
+fn c_glycosylation(
+    residues: &[PdbResidue],
+    bonds: &[DeclaredAtomBond],
+    templates: &crate::forcefield::TemplateSet,
+    warnings: &mut Vec<BuildWarning>,
+) -> Result<Vec<(usize, usize)>> {
+    let find = |chain: &str, number: i32, atom: &str| {
+        residues.iter().position(|residue| {
+            residue.reference.chain == chain
+                && residue.reference.number == number
+                && residue.atoms.iter().any(|candidate| candidate.name == atom)
+        })
+    };
+    let mut pairs = BTreeSet::new();
+    for (first, second) in bonds {
+        for (trp, sugar) in [(first, second), (second, first)] {
+            if trp.2 != "CD1" || sugar.2 != "C1" {
+                continue;
+            }
+            let (Some(trp), Some(sugar)) =
+                (find(&trp.0, trp.1, "CD1"), find(&sugar.0, sugar.1, "C1"))
+            else {
+                continue;
+            };
+            if residues[trp].reference.name == "TRP"
+                && !PROTEIN_RESIDUES.contains(&residues[sugar].reference.name.as_str())
+                && templates.glycan(&residues[sugar].reference.name).is_some()
+            {
+                pairs.insert((trp, sugar));
+            }
+        }
+    }
+    let mut found = Vec::new();
+    for (trp, sugar) in pairs {
+        let form = residues[sugar].reference.name.as_str();
+        let renamed = crate::carbohydrate::c_glycosyl_form(form).map_err(|reason| {
+            BuildError::UnsupportedResidue {
+                residue: residues[trp].reference.to_string().trim_end().to_string(),
+                reason: format!(
+                    "C-glycosylation at Trp CD1 (bonded to {} C1): {reason}",
+                    residues[sugar].reference.to_string().trim_end()
+                ),
+            }
+        })?;
+        warnings.push(BuildWarning::GlycanNameNormalized(format!(
+            "{} -> {}; {} -> {renamed} (C-mannosylated tryptophan: CD1 - C1)",
+            residues[trp].reference.to_string().trim_end(),
+            crate::forcefield::C_MANNOSYL_TRP,
+            residues[sugar].reference.to_string().trim_end()
+        )));
+        found.push((trp, sugar));
+    }
+    Ok(found)
+}
+
+/// A tryptophan named TRC (Amber's C-mannosylated one, as `--naming amber`
+/// writes it) is read as any tryptophan: the bond to the sugar makes it TRC
+/// again (`c_glycosylation`).
+fn trc_as_trp(residues: &mut [PdbResidue]) {
+    for residue in residues {
+        if pdb::is_c_mannosyl_trp(
+            &residue.reference.name,
+            residue.atoms.iter().map(|atom| atom.name.as_str()),
+        ) {
+            residue.reference.name = "TRP".into();
+            for atom in &mut residue.atoms {
+                atom.residue_name = "TRP".into();
+            }
         }
     }
 }
@@ -2679,6 +2806,8 @@ fn inferred_glycosylation_links(
             "SER" | "OLS" => "OG",
             "THR" | "OLT" => "OG1",
             "HYP" | "OLP" => "OD1",
+            // C-mannosylation: a tryptophan whose CD1 carries the sugar
+            "TRP" => "CD1",
             _ => continue,
         };
         let already = bonded.contains(&(
@@ -2705,7 +2834,12 @@ fn inferred_glycosylation_links(
                     sugar.reference.number,
                     "C1",
                 ));
-            let limit = if reducing_end { 3.0 } else { 1.75 };
+            // (the C-C bond of a C-glycoside is never taken from a stretched contact)
+            let limit = if reducing_end && attachment != "CD1" {
+                3.0
+            } else {
+                1.75
+            };
             if let Some(c1) = sugar.atoms.iter().find(|atom| atom.name == "C1")
                 && c1.position.distance2(anchor.position) < limit * limit
                 && !links.iter().any(|link: &pdb::DeclaredLink| {
