@@ -940,8 +940,11 @@ fn resident_settle_nve_tracks_cpu_step() {
         // single steps above were each followed by a static evaluation of
         // every term. Six steps apart the two runs differed by 9.5e-7 A/ps
         // on the GB10, and by 1.2e-6 with a pair list (since withdrawn) that
-        // summed the forces in another order; a wrong constraint order or a
-        // stale force is orders of magnitude more.
+        // summed the forces in another order. Binaries that passed at 4e-6
+        // gave 4.8e-6 after a restart of the machine (same driver; positions
+        // 1.5e-8 A apart): SETTLE turns a position's last bit into a velocity
+        // difference of that bit over the step, 1.5e-5 A/ps for that one. A
+        // wrong constraint order or a stale force is orders of magnitude more.
         for (a, b) in a
             .coordinates
             .iter()
@@ -953,7 +956,7 @@ fn resident_settle_nve_tracks_cpu_step() {
                     .abs()
                     .max((a.y - b.y).abs())
                     .max((a.z - b.z).abs())
-                    < 4e-6,
+                    < 2e-5,
                 "batch size changed deterministic NVE"
             );
         }
