@@ -332,7 +332,7 @@ energies of the two prmtops at the same coordinates differ by at most 8.0e-3
 kcal/mol (angles; tleap's rounded radian constant).
 Dynamics: `glysys-md` ran 7R85 (2 sites, 21,616 atoms) for 100 ps on the CPU at
 300.1, 300.0 and 299.9 K in its NVT, NPT and production stages, and a 5,175-atom
-cut-out of 3T5O around a 1C4 sugar (the ring stays 1C4 in 199 of 200 frames);
+cut-out of 3T5O around a 4C1 sugar (the ring stays 4C1 in 199 of 200 frames);
 OpenMM from the prmtop holds 300.1 K; `grompp` (GROMACS 2025.4) accepts the
 files.
 
