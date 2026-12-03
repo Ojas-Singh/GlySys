@@ -375,6 +375,16 @@ pub struct EnergyEvaluator<'a> {
     /// `pairs` and their constants laid out column by column when every pair is uncharged (`None`
     /// otherwise), for the vectorised loop of `total_and_gradient_into` (see `NeutralPairs`).
     neutral_pairs: std::sync::OnceLock<Option<NeutralPairs>>,
+    /// Rigid fragments of a search that moves only rigid bodies and torsions (`with_rigid_fragments`).
+    rigid: Option<RigidFragments>,
+}
+
+/// See [`EnergyEvaluator::with_rigid_fragments`].
+struct RigidFragments {
+    /// fragment of every atom: atoms of one fragment never move relative to each other
+    fragment: Vec<u32>,
+    /// the terms left out, at the system's own coordinates
+    constant: f64,
 }
 
 /// The cutoff-free pair list of an evaluator whose pairs all have a zero charge product (the neutral
@@ -479,6 +489,7 @@ impl<'a> EnergyEvaluator<'a> {
             active_pairs: std::sync::OnceLock::new(),
             pair_constants: std::sync::OnceLock::new(),
             neutral_pairs: std::sync::OnceLock::new(),
+            rigid: None,
         })
     }
 
@@ -495,6 +506,7 @@ impl<'a> EnergyEvaluator<'a> {
             active_pairs: std::sync::OnceLock::new(),
             pair_constants: std::sync::OnceLock::new(),
             neutral_pairs: std::sync::OnceLock::new(),
+            rigid: self.rigid,
         }
     }
 
@@ -515,6 +527,53 @@ impl<'a> EnergyEvaluator<'a> {
     pub fn with_active_terms(mut self, selection: AtomSelection) -> Result<Self> {
         self = self.with_selection(selection)?;
         self.active_terms_only = true;
+        Ok(self)
+    }
+
+    /// For a search that moves the system only as rigid fragments joined by rotatable bonds (`fragment[i]`
+    /// is atom i's fragment; a bond between two fragments is a rotatable bond): `total_and_gradient_into`
+    /// leaves out every term such moves cannot change - bonds, angles, improper torsions, proper torsions
+    /// about a bond inside a fragment, and non-bonded pairs inside a fragment - and adds their value at the
+    /// system's own coordinates instead. The value is the same function up to rounding (the terms left out
+    /// are constant only in exact arithmetic), and its gradient projected on rigid-body and torsion moves
+    /// is the same; the Cartesian gradient is not. Every other path (`components`, `gradient_only`) is
+    /// unchanged. Needs the cutoff-free path without term selection.
+    pub fn with_rigid_fragments(mut self, fragment: Vec<u32>) -> Result<Self> {
+        let n = self.system.atom_count();
+        if fragment.len() != n {
+            return Err(EnergyError::CoordinateCount {
+                expected: n,
+                received: fragment.len(),
+            });
+        }
+        if self.options.cutoff.is_some() || self.active_terms_only || self.options.obc2.is_some() {
+            return Err(EnergyError::InvalidConfiguration(
+                "rigid fragments need the cutoff-free path without term selection or OBC2".into(),
+            ));
+        }
+        if self.neutral_pairs.get().is_some() {
+            return Err(EnergyError::InvalidConfiguration(
+                "rigid fragments must be set before the first evaluation".into(),
+            ));
+        }
+        self.rigid = Some(RigidFragments {
+            fragment,
+            constant: 0.0,
+        });
+        let coordinates = self.system.coordinates();
+        let full = self.components(&coordinates)?.total();
+        let mut gradient = vec![
+            Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0
+            };
+            n
+        ];
+        let moving = self.total_and_gradient_into(&coordinates, &mut gradient)?;
+        if let Some(rigid) = self.rigid.as_mut() {
+            rigid.constant = full - moving;
+        }
         Ok(self)
     }
 
@@ -625,13 +684,21 @@ impl<'a> EnergyEvaluator<'a> {
                 if constants.iter().any(|c| c.charges != 0.0) {
                     return None;
                 }
+                // with rigid fragments, only the pairs that span two fragments
+                let keep: Vec<usize> = (0..pairs.len())
+                    .filter(|&k| {
+                        self.rigid.as_ref().is_none_or(|r| {
+                            r.fragment[pairs[k].0 as usize] != r.fragment[pairs[k].1 as usize]
+                        })
+                    })
+                    .collect();
                 Some(NeutralPairs {
-                    first: pairs.iter().map(|p| p.0).collect(),
-                    second: pairs.iter().map(|p| p.1).collect(),
-                    sigma: constants.iter().map(|c| c.sigma).collect(),
-                    epsilon: constants.iter().map(|c| c.epsilon).collect(),
-                    scnb: constants.iter().map(|c| c.scnb).collect(),
-                    unit_scnb: constants.iter().all(|c| c.scnb == 1.0),
+                    first: keep.iter().map(|&k| pairs[k].0).collect(),
+                    second: keep.iter().map(|&k| pairs[k].1).collect(),
+                    sigma: keep.iter().map(|&k| constants[k].sigma).collect(),
+                    epsilon: keep.iter().map(|&k| constants[k].epsilon).collect(),
+                    scnb: keep.iter().map(|&k| constants[k].scnb).collect(),
+                    unit_scnb: keep.iter().all(|&k| constants[k].scnb == 1.0),
                 })
             })
             .as_ref()
@@ -915,7 +982,14 @@ impl<'a> EnergyEvaluator<'a> {
         };
         gradient.fill(ZERO);
         let mut result = EnergyComponents::default();
-        for bond in self.system.bonds() {
+        let rigid = self.rigid.as_ref();
+        // rigid fragments: no bond or angle can change (see `with_rigid_fragments`)
+        let bonded: &[_] = if rigid.is_some() {
+            &[]
+        } else {
+            self.system.bonds()
+        };
+        for bond in bonded {
             let [first, second] = bond.atoms();
             if self.active_terms_only
                 && !self.selection.is_movable(first)
@@ -931,7 +1005,12 @@ impl<'a> EnergyEvaluator<'a> {
             add_scaled(&mut gradient[first], vector, derivative);
             add_scaled(&mut gradient[second], vector, -derivative);
         }
-        for angle in self.system.angles() {
+        let angles: &[_] = if rigid.is_some() {
+            &[]
+        } else {
+            self.system.angles()
+        };
+        for angle in angles {
             let [first, center, third] = angle.atoms();
             if self.active_terms_only
                 && ![first, center, third]
@@ -979,6 +1058,9 @@ impl<'a> EnergyEvaluator<'a> {
             van_der_waals = Self::neutral_pair_terms(pairs, coordinates, pair_gradient);
         } else {
             self.for_each_nonbonded_pair_with_constants(coordinates, |first, second, c| {
+                if rigid.is_some_and(|r| r.fragment[first] == r.fragment[second]) {
+                    return;
+                }
                 let vector = subtract(coordinates[first], coordinates[second]);
                 let radius = norm(vector).max(1.0e-8);
                 let ratio6 = (c.sigma / radius).powi(6);
@@ -1042,6 +1124,12 @@ impl<'a> EnergyEvaluator<'a> {
                 if torsion.force() == 0.0 {
                     continue;
                 }
+                // rigid fragments: only a proper torsion about a bond between two fragments can change
+                if let Some(r) = rigid
+                    && (torsion.is_improper() || r.fragment[quad[1]] == r.fragment[quad[2]])
+                {
+                    continue;
+                }
                 let periodicity = torsion.periodicity() as f64;
                 let (phi, grad_phi, phi_gradient) = match geometry {
                     Some((atoms, phi, grad_phi, phi_gradient)) if atoms == quad => {
@@ -1090,7 +1178,7 @@ impl<'a> EnergyEvaluator<'a> {
                 slot.z += extra.z;
             }
         });
-        Ok(result.total())
+        Ok(result.total() + rigid.map_or(0.0, |r| r.constant))
     }
 
     /// Evaluate only the Cartesian gradient. Dynamics uses this on ordinary
