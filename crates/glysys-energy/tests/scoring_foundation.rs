@@ -242,3 +242,162 @@ fn fused_energy_and_gradient_matches_the_two_pass_path() {
         }
     }
 }
+
+/// `with_rigid_fragments`: cut the glycan at one rotatable bond, turn one side about it, and the energy
+/// of the reduced evaluator (moving terms plus the constant) must be the full energy, and so must its
+/// derivative along the torsion; only rounding may differ.
+#[test]
+fn rigid_fragments_keep_the_energy_of_rigid_and_torsion_moves() {
+    use glysys::SystemBuilder;
+    use glysys_energy::EnergyEvaluator;
+    let system = SystemBuilder::new(BuildOptions {
+        add_water: false,
+        add_ions: false,
+        ..Default::default()
+    })
+    .unwrap()
+    .prepare_pdb_str(include_str!("../../../tests/fixtures/glycan.pdb"))
+    .unwrap()
+    .without_charges();
+    let n = system.atom_count();
+    let bonds: Vec<[usize; 2]> = system.bonds().iter().map(|b| b.atoms()).collect();
+    let side = |cut: usize| -> Vec<bool> {
+        // atoms reached from the cut bond's second atom without crossing it
+        let mut seen = vec![false; n];
+        let mut stack = vec![bonds[cut][1]];
+        seen[bonds[cut][1]] = true;
+        while let Some(a) = stack.pop() {
+            for (k, b) in bonds.iter().enumerate() {
+                if k == cut {
+                    continue;
+                }
+                let other = if b[0] == a {
+                    b[1]
+                } else if b[1] == a {
+                    b[0]
+                } else {
+                    continue;
+                };
+                if !seen[other] {
+                    seen[other] = true;
+                    stack.push(other);
+                }
+            }
+        }
+        seen
+    };
+    // the bridge with the most balanced halves (heavy atoms on both ends)
+    let heavy = |i: usize| system.atoms()[i].element() != 1;
+    let (cut, moving) = (0..bonds.len())
+        .filter(|&k| heavy(bonds[k][0]) && heavy(bonds[k][1]))
+        .map(|k| (k, side(k)))
+        .filter(|(k, s)| !s[bonds[*k][0]])
+        .max_by_key(|(_, s)| {
+            let m = s.iter().filter(|&&x| x).count();
+            m.min(n - m)
+        })
+        .unwrap();
+    assert!(moving.iter().filter(|&&x| x).count() > 6);
+    let fragment: Vec<u32> = moving.iter().map(|&m| u32::from(m)).collect();
+    let options = || EnergyOptions {
+        cutoff: None,
+        dielectric: 1.0,
+        obc2: None,
+        ..EnergyOptions::default()
+    };
+    let full = EnergyEvaluator::new(&system, options()).unwrap();
+    let reduced = EnergyEvaluator::new(&system, options())
+        .unwrap()
+        .with_rigid_fragments(fragment)
+        .unwrap();
+    let base = system.coordinates();
+    let [a, b] = bonds[cut];
+    let origin = base[a];
+    let axis = {
+        let d = Vec3 {
+            x: base[b].x - origin.x,
+            y: base[b].y - origin.y,
+            z: base[b].z - origin.z,
+        };
+        let l = (d.x * d.x + d.y * d.y + d.z * d.z).sqrt();
+        Vec3 {
+            x: d.x / l,
+            y: d.y / l,
+            z: d.z / l,
+        }
+    };
+    for angle in [0.0_f64, 0.7, 2.1, -1.3] {
+        let (s, c) = angle.sin_cos();
+        let coords: Vec<Vec3> = base
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                if !moving[i] {
+                    return *p;
+                }
+                // Rodrigues rotation about the bond
+                let v = Vec3 {
+                    x: p.x - origin.x,
+                    y: p.y - origin.y,
+                    z: p.z - origin.z,
+                };
+                let k = axis;
+                let cross = Vec3 {
+                    x: k.y * v.z - k.z * v.y,
+                    y: k.z * v.x - k.x * v.z,
+                    z: k.x * v.y - k.y * v.x,
+                };
+                let dot = k.x * v.x + k.y * v.y + k.z * v.z;
+                Vec3 {
+                    x: origin.x + v.x * c + cross.x * s + k.x * dot * (1.0 - c),
+                    y: origin.y + v.y * c + cross.y * s + k.y * dot * (1.0 - c),
+                    z: origin.z + v.z * c + cross.z * s + k.z * dot * (1.0 - c),
+                }
+            })
+            .collect();
+        let zero = Vec3 {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        };
+        let (mut g_full, mut g_reduced) = (vec![zero; n], vec![zero; n]);
+        let e_full = full.total_and_gradient_into(&coords, &mut g_full).unwrap();
+        let e_reduced = reduced
+            .total_and_gradient_into(&coords, &mut g_reduced)
+            .unwrap();
+        assert!(
+            (e_full - e_reduced).abs() <= 1.0e-9 * e_full.abs().max(1.0),
+            "angle {angle}: {e_full} vs {e_reduced}"
+        );
+        // the derivative along the torsion: sum over the moving atoms of g . (axis x (r - origin))
+        let along = |g: &[Vec3]| -> f64 {
+            (0..n)
+                .filter(|&i| moving[i])
+                .map(|i| {
+                    let r = Vec3 {
+                        x: coords[i].x - origin.x,
+                        y: coords[i].y - origin.y,
+                        z: coords[i].z - origin.z,
+                    };
+                    let t = Vec3 {
+                        x: axis.y * r.z - axis.z * r.y,
+                        y: axis.z * r.x - axis.x * r.z,
+                        z: axis.x * r.y - axis.y * r.x,
+                    };
+                    g[i].x * t.x + g[i].y * t.y + g[i].z * t.z
+                })
+                .sum()
+        };
+        let (d_full, d_reduced) = (along(&g_full), along(&g_reduced));
+        assert!(
+            (d_full - d_reduced).abs() <= 1.0e-7 * d_full.abs().max(1.0),
+            "angle {angle}: torsion derivative {d_full} vs {d_reduced}"
+        );
+        // and the net force on the whole molecule (a rigid translation): zero in both, to rounding
+        let net = |g: &[Vec3]| g.iter().fold(0.0, |acc, v| acc + v.x);
+        assert!(
+            (net(&g_full) - net(&g_reduced)).abs()
+                <= 1.0e-7 * g_full.iter().map(|v| v.x.abs()).sum::<f64>().max(1.0)
+        );
+    }
+}
