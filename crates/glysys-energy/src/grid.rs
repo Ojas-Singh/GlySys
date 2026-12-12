@@ -1213,7 +1213,9 @@ impl DockingGrid {
             if let Some(gradient) = gradient.as_deref_mut() {
                 let table = |k: usize| {
                     along[k]
-                        * (wv * well_gradient[k] + we * charge * phi_gradient[k] + reward_gradient[k])
+                        * (wv * well_gradient[k]
+                            + we * charge * phi_gradient[k]
+                            + reward_gradient[k])
                         + penalty_gradient[k]
                 };
                 gradient[a].x += table(0);

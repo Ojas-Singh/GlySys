@@ -288,7 +288,14 @@ fn grid_gradient_matches_finite_differences_of_the_grid() {
 
 /// Finite-difference check of the gradient of `grid` at `ligand` for every axis of the listed atoms.
 fn assert_gradient_matches(grid: &DockingGrid, ligand: &[Vec3], atoms: &[usize]) {
-    let mut gradient = vec![Vec3 { x: 0.0, y: 0.0, z: 0.0 }; ligand.len()];
+    let mut gradient = vec![
+        Vec3 {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0
+        };
+        ligand.len()
+    ];
     let value = grid.energy_gradient(ligand, Some(&mut gradient));
     assert!((value - grid.energy(ligand)).abs() < 1.0e-9);
     let h = 1.0e-4;
