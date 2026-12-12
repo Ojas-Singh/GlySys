@@ -287,6 +287,76 @@ fn grid_gradient_matches_finite_differences_of_the_grid() {
     }
 }
 
+/// Finite-difference check of the gradient of `grid` at `ligand` for every axis of the listed atoms.
+fn assert_gradient_matches(grid: &DockingGrid, ligand: &[Vec3], atoms: &[usize]) {
+    let mut gradient = vec![Vec3 { x: 0.0, y: 0.0, z: 0.0 }; ligand.len()];
+    let value = grid.energy_gradient(ligand, Some(&mut gradient));
+    assert!((value - grid.energy(ligand)).abs() < 1.0e-9);
+    let h = 1.0e-4;
+    for &atom in atoms {
+        for axis in 0..3 {
+            let (mut up, mut down) = (ligand.to_vec(), ligand.to_vec());
+            let bump = |p: &mut Vec3, d: f64| match axis {
+                0 => p.x += d,
+                1 => p.y += d,
+                _ => p.z += d,
+            };
+            bump(&mut up[atom], h);
+            bump(&mut down[atom], -h);
+            let numeric = (grid.energy(&up) - grid.energy(&down)) / (2.0 * h);
+            let analytic = [gradient[atom].x, gradient[atom].y, gradient[atom].z][axis];
+            assert!(
+                (numeric - analytic).abs() < 1.0e-3 * (1.0 + analytic.abs()),
+                "atom {atom} axis {axis}: {numeric} vs {analytic}"
+            );
+        }
+    }
+}
+
+fn edge_grid(pocket: &Pocket, ligand: &[Vec3]) -> DockingGrid {
+    let coords = pocket.system.coordinates();
+    DockingGrid::build(
+        &pocket.system,
+        &coords,
+        &pocket.receptor,
+        &pocket.ligand,
+        centroid(ligand),
+        12.0,
+        0.5,
+        Screening::MehlerSolmajer,
+    )
+    .unwrap()
+}
+
+#[test]
+fn grid_gradient_is_the_gradient_of_the_energy_for_an_atom_outside_the_cube_on_one_axis() {
+    let pocket = pocket();
+    let coords = pocket.system.coordinates();
+    let mut ligand: Vec<Vec3> = pocket.ligand.iter().map(|&i| coords[i]).collect();
+    let grid = edge_grid(&pocket, &ligand);
+    // push one atom 1.3 A beyond the +x face and one 0.7 A beyond the -z face; the others stay inside
+    let c = centroid(&ligand);
+    let half = grid.extent() / 2.0;
+    ligand[0].x = c.x + half + 1.3;
+    let last = ligand.len() - 1;
+    ligand[last].z = c.z - half - 0.7;
+    assert_gradient_matches(&grid, &ligand, &[0, 5, last]);
+}
+
+#[test]
+fn grid_gradient_is_the_gradient_of_the_energy_for_an_atom_outside_the_cube_at_a_corner() {
+    let pocket = pocket();
+    let coords = pocket.system.coordinates();
+    let mut ligand: Vec<Vec3> = pocket.ligand.iter().map(|&i| coords[i]).collect();
+    let grid = edge_grid(&pocket, &ligand);
+    let c = centroid(&ligand);
+    let half = grid.extent() / 2.0;
+    ligand[1].x = c.x - half - 0.9;
+    ligand[1].y = c.y + half + 2.1;
+    ligand[1].z = c.z + half + 0.4;
+    assert_gradient_matches(&grid, &ligand, &[1, 2]);
+}
+
 #[test]
 fn a_subsystem_has_the_internal_energy_of_its_atoms() {
     let pocket = pocket();
