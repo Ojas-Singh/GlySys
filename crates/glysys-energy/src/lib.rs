@@ -833,9 +833,12 @@ impl<'a> EnergyEvaluator<'a> {
                 for second in first + 1..n {
                     match marks[second] {
                         0 => out.push((first as u32, second as u32, 1.0, 1.0)),
-                        SCALED => {
-                            out.push((first as u32, second as u32, scales[second].0, scales[second].1))
-                        }
+                        SCALED => out.push((
+                            first as u32,
+                            second as u32,
+                            scales[second].0,
+                            scales[second].1,
+                        )),
                         _ => {}
                     }
                 }
