@@ -9,7 +9,7 @@
 //! search (see the pull request that introduced it).
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StepPolicy {
     /// First trial step of an iteration that has curvature pairs (a quasi-Newton direction). `None`: `initial_step`.
@@ -22,16 +22,6 @@ pub struct StepPolicy {
     /// Stop a minimisation after this many objective calls per iteration of its iteration cap (rounded up).
     /// `None`: only the iteration cap applies.
     pub eval_ratio: Option<f64>,
-}
-
-impl Default for StepPolicy {
-    fn default() -> Self {
-        Self {
-            history_step: None,
-            first_length: None,
-            eval_ratio: None,
-        }
-    }
 }
 
 impl StepPolicy {
