@@ -30,7 +30,17 @@ pub struct LbfgsState {
     s: Vec<Vec<f64>>,
     y: Vec<Vec<f64>>,
     rho: Vec<f64>,
+    /// Objective evaluations submitted so far (the initial point, accepted and rejected trials).
+    evals: usize,
+    /// Evaluation cap of this minimisation (`StepPolicy::eval_ratio` x the iteration cap).
+    eval_cap: Option<usize>,
+    /// A line search that has halved its step below this gives up.
+    step_floor: f64,
 }
+
+/// The library's historical floor of the line search.
+const STEP_FLOOR: f64 = 1e-12;
+
 impl LbfgsState {
     pub fn new(initial: &[f64], config: &LbfgsConfig) -> Result<Self> {
         if config.max_iterations == 0
@@ -44,6 +54,7 @@ impl LbfgsState {
             || config
                 .time_limit_seconds
                 .is_some_and(|x| !x.is_finite() || x <= 0.)
+            || !config.step_policy.is_valid()
         {
             return Err(OptimizationError::InvalidConfiguration(
                 "positive iteration, history, tolerance, step and valid Armijo values are required"
@@ -65,7 +76,14 @@ impl LbfgsState {
             s: Vec::new(),
             y: Vec::new(),
             rho: Vec::new(),
+            evals: 0,
+            eval_cap: config.step_policy.evaluation_cap(config.max_iterations),
+            step_floor: STEP_FLOOR,
         })
+    }
+    /// Objective evaluations submitted so far.
+    pub fn evaluations(&self) -> usize {
+        self.evals
     }
     fn expired(&self) -> bool {
         self.config
@@ -98,6 +116,7 @@ impl LbfgsState {
                 "completed optimizer has no pending evaluation".into(),
             ));
         }
+        self.evals += 1;
         match &mut self.phase {
             Phase::Initial => {
                 if !value.is_finite() || gradient.iter().any(|x| !x.is_finite()) {
@@ -118,11 +137,14 @@ impl LbfgsState {
                     || value > self.value + self.config.armijo * (*step) * (*slope)
                 {
                     *step *= 0.5;
-                    if *step < 1e-12 {
+                    if *step < self.step_floor {
                         self.phase = Phase::Done { converged: false };
                     } else {
                         for ((c, p), d) in candidate.iter_mut().zip(&self.point).zip(direction) {
                             *c = p + *step * *d;
+                        }
+                        if self.eval_cap.is_some_and(|cap| self.evals >= cap) {
+                            self.phase = Phase::Done { converged: false };
                         }
                     }
                     return Ok(None);
@@ -175,6 +197,10 @@ impl LbfgsState {
             self.phase = Phase::Done { converged: false };
             return;
         }
+        if self.eval_cap.is_some_and(|cap| self.evals >= cap) {
+            self.phase = Phase::Done { converged: false };
+            return;
+        }
         if infinity_norm(&self.gradient) <= self.config.gradient_tolerance {
             self.phase = Phase::Done { converged: true };
             return;
@@ -184,7 +210,18 @@ impl LbfgsState {
             direction = self.gradient.iter().map(|x| -x).collect();
         }
         let slope = dot(&self.gradient, &direction);
-        let step = self.config.initial_step;
+        let policy = self.config.step_policy;
+        let step = policy.first_trial_step(
+            self.config.initial_step,
+            !self.s.is_empty(),
+            dot(&self.gradient, &self.gradient).sqrt(),
+        );
+        // A first step scaled by the gradient can start far below the absolute floor: the floor follows it.
+        self.step_floor = if policy.first_length.is_some() {
+            (step * policy.floor_ratio()).min(STEP_FLOOR)
+        } else {
+            STEP_FLOOR
+        };
         let candidate = self
             .point
             .iter()
@@ -342,5 +379,177 @@ mod tests {
         assert_eq!(state.point, checkpoint);
         assert_eq!(state.iteration, 0);
         assert_eq!(state.request(), Some([0.].as_slice()));
+    }
+}
+
+#[cfg(test)]
+mod step_policy_tests {
+    use super::*;
+
+    /// Run a minimisation of `f` and return (outcome, evaluations).
+    fn run(
+        start: &[f64],
+        config: &LbfgsConfig,
+        f: impl Fn(&[f64]) -> (f64, Vec<f64>),
+    ) -> (LbfgsOutcome, usize) {
+        let mut state = LbfgsState::new(start, config).unwrap();
+        while let Some(point) = state.request() {
+            let (value, gradient) = f(point);
+            state.submit(value, gradient).unwrap();
+        }
+        (state.outcome().unwrap(), state.evaluations())
+    }
+
+    /// A badly scaled quadratic: curvature 1 and 400.
+    fn quadratic(x: &[f64]) -> (f64, Vec<f64>) {
+        (
+            0.5 * (x[0] * x[0] + 400. * x[1] * x[1]),
+            vec![x[0], 400. * x[1]],
+        )
+    }
+
+    fn capped(policy: StepPolicy) -> LbfgsConfig {
+        LbfgsConfig {
+            max_iterations: 12,
+            initial_step: 0.05,
+            gradient_tolerance: 1e-9,
+            step_policy: policy,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_default_policy_is_the_historical_search_bit_for_bit() {
+        // reference: the line search as it was before the policy existed (initial_step at every iteration)
+        let config = capped(StepPolicy::default());
+        assert_eq!(config.step_policy, StepPolicy::default());
+        let (old, evals_old) = run(&[3., 1.], &config, quadratic);
+        // a policy that spells the defaults out is the same search
+        let spelled = capped(StepPolicy {
+            history_step: Some(0.05),
+            first_length: None,
+            eval_ratio: None,
+        });
+        let (same, evals_same) = run(&[3., 1.], &spelled, quadratic);
+        assert_eq!(old.point, same.point);
+        assert_eq!(old.value.to_bits(), same.value.to_bits());
+        assert_eq!(old.history, same.history);
+        assert_eq!(evals_old, evals_same);
+        // and the iteration-by-iteration trial points are those of a hand-rolled initial_step search
+        let mut state = LbfgsState::new(&[3., 1.], &config).unwrap();
+        let first = state.request().unwrap().to_vec();
+        let (v, g) = quadratic(&first);
+        state.submit(v, g.clone()).unwrap();
+        let trial = state.request().unwrap();
+        assert_eq!(trial[0].to_bits(), (3. - 0.05 * g[0]).to_bits());
+        assert_eq!(trial[1].to_bits(), (1. - 0.05 * g[1]).to_bits());
+    }
+
+    #[test]
+    fn the_engine_policy_gets_closer_at_a_capped_call_budget() {
+        let (old, evals_old) = run(&[3., 1.], &capped(StepPolicy::default()), quadratic);
+        let (new, evals_new) = run(&[3., 1.], &capped(StepPolicy::engine()), quadratic);
+        assert!(new.value.is_finite());
+        assert!(
+            new.value < 1e-2 * old.value,
+            "default {} engine {}",
+            old.value,
+            new.value
+        );
+        // the call cap is 1.35 per iteration of the cap: ceil(1.35 * 12) = 17 calls at most
+        assert!(evals_new <= 17, "{evals_new}");
+        assert!(evals_old >= evals_new.min(12));
+        assert!(new.history.windows(2).all(|p| p[1] <= p[0]));
+    }
+
+    #[test]
+    fn a_first_move_is_at_most_the_length_cap_and_a_huge_gradient_still_searches() {
+        let config = LbfgsConfig {
+            step_policy: StepPolicy {
+                first_length: Some(1.0),
+                ..Default::default()
+            },
+            initial_step: 0.05,
+            ..Default::default()
+        };
+        let mut state = LbfgsState::new(&[1., 0.], &config).unwrap();
+        let start = state.request().unwrap().to_vec();
+        // gradient of length 1e6: the first trial moves 1.0 along -g, not 5e4
+        state.submit(5e5, vec![1e6, 0.]).unwrap();
+        let first = state.request().unwrap();
+        assert!(
+            ((first[0] - start[0]).abs() - 1.0).abs() < 1e-12,
+            "{first:?}"
+        );
+        // a steep wall: the objective rises for every move longer than 1e-8, so about 27 halvings of the first trial
+        // are rejected before one is acceptable; the absolute floor of 1e-12 would give up after 20
+        let mut state = LbfgsState::new(&[1., 0.], &config).unwrap();
+        let p = state.request().unwrap().to_vec();
+        state.submit(5e5, vec![1e6, 0.]).unwrap();
+        let mut accepted = false;
+        for _ in 0..60 {
+            let Some(x) = state.request().map(|x| x.to_vec()) else {
+                break;
+            };
+            let moved = (p[0] - x[0]).abs();
+            let value = if moved < 1e-8 {
+                5e5 - 1e3 * moved
+            } else {
+                5e5 + 1.
+            };
+            if state.submit(value, vec![1e6, 0.]).unwrap().is_some() && state.evaluations() > 2 {
+                accepted = state.outcome().is_none() || state.outcome().unwrap().value < 5e5;
+                break;
+            }
+        }
+        assert!(
+            accepted,
+            "the line search gave up before reaching the tiny acceptable step"
+        );
+    }
+
+    #[test]
+    fn no_progress_ends_the_search_without_an_infinite_loop_or_a_worse_point() {
+        // the objective never decreases along any direction: every trial is rejected
+        for policy in [StepPolicy::default(), StepPolicy::engine()] {
+            let config = capped(policy);
+            let mut state = LbfgsState::new(&[0.5], &config).unwrap();
+            let mut calls = 0;
+            while let Some(point) = state.request() {
+                calls += 1;
+                assert!(calls < 200, "line search did not terminate");
+                let at_start = (point[0] - 0.5).abs() < 1e-300;
+                let (value, g) = if at_start {
+                    (1.0, vec![1.0])
+                } else {
+                    (2.0, vec![1.0])
+                };
+                state.submit(value, g).unwrap();
+            }
+            let out = state.outcome().unwrap();
+            assert_eq!(out.point, vec![0.5]);
+            assert_eq!(out.value, 1.0);
+            assert!(!out.converged);
+        }
+    }
+
+    #[test]
+    fn invalid_policies_are_refused() {
+        for policy in [
+            StepPolicy {
+                history_step: Some(0.),
+                ..Default::default()
+            },
+            StepPolicy {
+                first_length: Some(f64::NAN),
+                ..Default::default()
+            },
+            StepPolicy {
+                eval_ratio: Some(-1.),
+                ..Default::default()
+            },
+        ] {
+            assert!(LbfgsState::new(&[1.], &capped(policy)).is_err());
+        }
     }
 }

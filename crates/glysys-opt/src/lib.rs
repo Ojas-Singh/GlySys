@@ -2,6 +2,8 @@
 
 pub mod genetic_state;
 pub mod resumable;
+pub mod step_policy;
+pub use step_policy::StepPolicy;
 
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -194,6 +196,10 @@ pub struct LbfgsConfig {
     /// aware of a deadline.
     #[serde(default)]
     pub time_limit_seconds: Option<f64>,
+    /// Where each line search starts and how many calls one minimisation may spend; the default is the historical
+    /// behaviour, bit for bit. See [`StepPolicy`].
+    #[serde(default)]
+    pub step_policy: StepPolicy,
 }
 
 impl Default for LbfgsConfig {
@@ -205,6 +211,7 @@ impl Default for LbfgsConfig {
             initial_step: 0.1,
             armijo: 1.0e-4,
             time_limit_seconds: None,
+            step_policy: StepPolicy::default(),
         }
     }
 }
