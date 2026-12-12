@@ -2,6 +2,8 @@
 
 pub mod genetic_state;
 pub mod resumable;
+pub mod step_policy;
+pub use step_policy::StepPolicy;
 
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -204,6 +206,10 @@ pub struct LbfgsConfig {
     /// strained structure from pushing atoms into each other.
     #[serde(default)]
     pub max_coordinate_step: Option<f64>,
+    /// Where each line search starts and how many calls one minimisation may spend; the default is the historical
+    /// behaviour, bit for bit. See [`StepPolicy`].
+    #[serde(default)]
+    pub step_policy: StepPolicy,
 }
 
 impl Default for LbfgsConfig {
@@ -216,6 +222,7 @@ impl Default for LbfgsConfig {
             armijo: 1.0e-4,
             time_limit_seconds: None,
             max_coordinate_step: None,
+            step_policy: StepPolicy::default(),
         }
     }
 }
