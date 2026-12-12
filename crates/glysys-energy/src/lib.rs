@@ -394,6 +394,47 @@ pub struct EnergyEvaluator<'a> {
     active_pairs: std::sync::OnceLock<Vec<(u32, u32, f64, f64)>>,
     /// Per-pair constants of `pairs`, in the same order (see `PairConstants`).
     pair_constants: std::sync::OnceLock<Vec<PairConstants>>,
+    /// `pairs` and their constants laid out column by column when every pair is uncharged (`None`
+    /// otherwise), for the vectorised loop of `total_and_gradient_into` (see `NeutralPairs`).
+    neutral_pairs: std::sync::OnceLock<Option<NeutralPairs>>,
+    /// Rigid fragments of a search that moves only rigid bodies and torsions (`with_rigid_fragments`).
+    rigid: Option<RigidFragments>,
+}
+
+/// See [`EnergyEvaluator::with_rigid_fragments`].
+struct RigidFragments {
+    /// fragment of every atom: atoms of one fragment never move relative to each other
+    fragment: Vec<u32>,
+    /// the terms left out, at the system's own coordinates
+    constant: f64,
+}
+
+/// The cutoff-free pair list of an evaluator whose pairs all have a zero charge product (the neutral
+/// glycan a grid search scores), as columns: the atoms, and the three constants the Lennard-Jones term
+/// reads. Columns let the per-pair arithmetic run two pairs per SIMD instruction, which a list of
+/// structs with an atom lookup in the middle does not.
+struct NeutralPairs {
+    first: Vec<u32>,
+    second: Vec<u32>,
+    sigma: Vec<f64>,
+    epsilon: Vec<f64>,
+    scnb: Vec<f64>,
+    /// Every `scnb` is 1 (GLYCAM scales no 1-4 Lennard-Jones term): dividing by it and multiplying by
+    /// it are then exact identities, so the loop skips both and gives the same bits.
+    unit_scnb: bool,
+}
+
+/// Pairs per block of the vectorised pair loop: the block's columns stay in the first-level cache
+/// between its three passes.
+const PAIR_BLOCK: usize = 256;
+
+/// Per-thread columns of one block of the vectorised pair loop.
+struct PairBlock {
+    dx: [f64; PAIR_BLOCK],
+    dy: [f64; PAIR_BLOCK],
+    dz: [f64; PAIR_BLOCK],
+    energy: [f64; PAIR_BLOCK],
+    scale: [f64; PAIR_BLOCK],
 }
 
 struct InteractionKernel<'a> {
@@ -470,6 +511,8 @@ impl<'a> EnergyEvaluator<'a> {
             pairs: std::sync::OnceLock::new(),
             active_pairs: std::sync::OnceLock::new(),
             pair_constants: std::sync::OnceLock::new(),
+            neutral_pairs: std::sync::OnceLock::new(),
+            rigid: None,
         })
     }
 
@@ -486,6 +529,8 @@ impl<'a> EnergyEvaluator<'a> {
             pairs: std::sync::OnceLock::new(),
             active_pairs: std::sync::OnceLock::new(),
             pair_constants: std::sync::OnceLock::new(),
+            neutral_pairs: std::sync::OnceLock::new(),
+            rigid: self.rigid,
         }
     }
 
@@ -529,6 +574,53 @@ impl<'a> EnergyEvaluator<'a> {
     pub fn with_active_terms(mut self, selection: AtomSelection) -> Result<Self> {
         self = self.with_selection(selection)?;
         self.active_terms_only = true;
+        Ok(self)
+    }
+
+    /// For a search that moves the system only as rigid fragments joined by rotatable bonds (`fragment[i]`
+    /// is atom i's fragment; a bond between two fragments is a rotatable bond): `total_and_gradient_into`
+    /// leaves out every term such moves cannot change - bonds, angles, improper torsions, proper torsions
+    /// about a bond inside a fragment, and non-bonded pairs inside a fragment - and adds their value at the
+    /// system's own coordinates instead. The value is the same function up to rounding (the terms left out
+    /// are constant only in exact arithmetic), and its gradient projected on rigid-body and torsion moves
+    /// is the same; the Cartesian gradient is not. Every other path (`components`, `gradient_only`) is
+    /// unchanged. Needs the cutoff-free path without term selection.
+    pub fn with_rigid_fragments(mut self, fragment: Vec<u32>) -> Result<Self> {
+        let n = self.system.atom_count();
+        if fragment.len() != n {
+            return Err(EnergyError::CoordinateCount {
+                expected: n,
+                received: fragment.len(),
+            });
+        }
+        if self.options.cutoff.is_some() || self.active_terms_only || self.options.obc2.is_some() {
+            return Err(EnergyError::InvalidConfiguration(
+                "rigid fragments need the cutoff-free path without term selection or OBC2".into(),
+            ));
+        }
+        if self.neutral_pairs.get().is_some() {
+            return Err(EnergyError::InvalidConfiguration(
+                "rigid fragments must be set before the first evaluation".into(),
+            ));
+        }
+        self.rigid = Some(RigidFragments {
+            fragment,
+            constant: 0.0,
+        });
+        let coordinates = self.system.coordinates();
+        let full = self.components(&coordinates)?.total();
+        let mut gradient = vec![
+            Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0
+            };
+            n
+        ];
+        let moving = self.total_and_gradient_into(&coordinates, &mut gradient)?;
+        if let Some(rigid) = self.rigid.as_mut() {
+            rigid.constant = full - moving;
+        }
         Ok(self)
     }
 
@@ -629,6 +721,115 @@ impl<'a> EnergyEvaluator<'a> {
         self.for_each_nonbonded_pair(coordinates, |first, second, (scee, scnb)| {
             visit(first, second, self.constants_of(first, second, scee, scnb));
         });
+    }
+
+    /// The cutoff-free pair list as columns, when no pair is charged (see `NeutralPairs`).
+    fn neutral_pair_list(&self, n: usize) -> Option<&NeutralPairs> {
+        self.neutral_pairs
+            .get_or_init(|| {
+                let pairs = self.pair_list(n);
+                let constants: Vec<PairConstants> = pairs
+                    .iter()
+                    .map(|&(first, second, scee, scnb)| {
+                        self.constants_of(first as usize, second as usize, scee, scnb)
+                    })
+                    .collect();
+                if constants.iter().any(|c| c.charges != 0.0) {
+                    return None;
+                }
+                // with rigid fragments, only the pairs that span two fragments
+                let keep: Vec<usize> = (0..pairs.len())
+                    .filter(|&k| {
+                        self.rigid.as_ref().is_none_or(|r| {
+                            r.fragment[pairs[k].0 as usize] != r.fragment[pairs[k].1 as usize]
+                        })
+                    })
+                    .collect();
+                Some(NeutralPairs {
+                    first: keep.iter().map(|&k| pairs[k].0).collect(),
+                    second: keep.iter().map(|&k| pairs[k].1).collect(),
+                    sigma: keep.iter().map(|&k| constants[k].sigma).collect(),
+                    epsilon: keep.iter().map(|&k| constants[k].epsilon).collect(),
+                    scnb: keep.iter().map(|&k| constants[k].scnb).collect(),
+                    unit_scnb: keep.iter().all(|&k| constants[k].scnb == 1.0),
+                })
+            })
+            .as_ref()
+    }
+
+    /// The Lennard-Jones energy of `pairs` (all uncharged), with its gradient added to `gradient`:
+    /// exactly what the scalar loop of `total_and_gradient_into` computes for such pairs, to the last
+    /// bit. Each block of pairs is done in three passes: the pair vectors are gathered, the per-pair
+    /// energy and force scale are computed (independent pairs, so the compiler runs two per SIMD
+    /// instruction - every lane operation is the same IEEE operation as the scalar one), and the
+    /// energies and forces are then added in pair order, as the scalar loop adds them.
+    fn neutral_pair_terms(
+        pairs: &NeutralPairs,
+        coordinates: &[Vec3],
+        gradient: &mut [Vec3],
+    ) -> f64 {
+        PAIR_SCRATCH.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            let block = guard.get_or_insert_with(|| {
+                Box::new(PairBlock {
+                    dx: [0.0; PAIR_BLOCK],
+                    dy: [0.0; PAIR_BLOCK],
+                    dz: [0.0; PAIR_BLOCK],
+                    energy: [0.0; PAIR_BLOCK],
+                    scale: [0.0; PAIR_BLOCK],
+                })
+            });
+            let mut van_der_waals = 0.0;
+            let count = pairs.first.len();
+            let mut start = 0;
+            while start < count {
+                let m = PAIR_BLOCK.min(count - start);
+                let end = start + m;
+                let (first, second) = (&pairs.first[start..end], &pairs.second[start..end]);
+                for k in 0..m {
+                    let vector = subtract(
+                        coordinates[first[k] as usize],
+                        coordinates[second[k] as usize],
+                    );
+                    block.dx[k] = vector.x;
+                    block.dy[k] = vector.y;
+                    block.dz[k] = vector.z;
+                }
+                neutral_pair_block(
+                    &block.dx[..m],
+                    &block.dy[..m],
+                    &block.dz[..m],
+                    &pairs.sigma[start..end],
+                    &pairs.epsilon[start..end],
+                    &pairs.scnb[start..end],
+                    pairs.unit_scnb,
+                    &mut block.energy[..m],
+                    &mut block.scale[..m],
+                );
+                // The pairs of one `first` atom are consecutive and every `second` is larger than it,
+                // so no other pair touches `gradient[first]` while its run lasts: its sum is kept in a
+                // register and written back when the run ends, with the additions in the same order.
+                let mut k = 0;
+                while k < m {
+                    let atom = first[k];
+                    let mut own = gradient[atom as usize];
+                    while k < m && first[k] == atom {
+                        van_der_waals += block.energy[k];
+                        let vector = Vec3 {
+                            x: block.dx[k],
+                            y: block.dy[k],
+                            z: block.dz[k],
+                        };
+                        add_scaled(&mut own, vector, block.scale[k]);
+                        add_scaled(&mut gradient[second[k] as usize], vector, -block.scale[k]);
+                        k += 1;
+                    }
+                    gradient[atom as usize] = own;
+                }
+                start = end;
+            }
+            van_der_waals
+        })
     }
 
     /// The pairs the cutoff-free selected-atoms path visits, in its exact order, built once. It
@@ -843,7 +1044,14 @@ impl<'a> EnergyEvaluator<'a> {
         };
         gradient.fill(ZERO);
         let mut result = EnergyComponents::default();
-        for bond in self.system.bonds() {
+        let rigid = self.rigid.as_ref();
+        // rigid fragments: no bond or angle can change (see `with_rigid_fragments`)
+        let bonded: &[_] = if rigid.is_some() {
+            &[]
+        } else {
+            self.system.bonds()
+        };
+        for bond in bonded {
             let [first, second] = bond.atoms();
             if self.active_terms_only
                 && !self.selection.is_movable(first)
@@ -859,7 +1067,12 @@ impl<'a> EnergyEvaluator<'a> {
             add_scaled(&mut gradient[first], vector, derivative);
             add_scaled(&mut gradient[second], vector, -derivative);
         }
-        for angle in self.system.angles() {
+        let angles: &[_] = if rigid.is_some() {
+            &[]
+        } else {
+            self.system.angles()
+        };
+        for angle in angles {
             let [first, center, third] = angle.atoms();
             if self.active_terms_only
                 && ![first, center, third]
@@ -897,28 +1110,42 @@ impl<'a> EnergyEvaluator<'a> {
         let mut van_der_waals = 0.0;
         let mut electrostatics = 0.0;
         let pair_gradient = &mut *gradient;
-        self.for_each_nonbonded_pair_with_constants(coordinates, |first, second, c| {
-            let vector = subtract(coordinates[first], coordinates[second]);
-            let radius = norm(vector).max(1.0e-8);
-            let ratio6 = (c.sigma / radius).powi(6);
-            van_der_waals += c.epsilon * (ratio6 * ratio6 - 2.0 * ratio6) / c.scnb;
-            // With a neutral subsystem - what a grid search scores the glycan with - every charge is
-            // zero, so the three divisions below produce nothing. Adding or subtracting an exact zero
-            // leaves a finite value unchanged, so skipping them is exact, not an approximation.
-            if c.charges != 0.0 {
-                electrostatics += c.charges / (dielectric * radius * c.scee);
-            }
-            if active_only && !selection.is_movable(first) && !selection.is_movable(second) {
-                return;
-            }
-            let mut derivative = 12.0 * c.epsilon * (ratio6 - ratio6 * ratio6) / (c.scnb * radius);
-            if c.charges != 0.0 {
-                let coulomb = c.charges / (dielectric * c.scee * radius);
-                derivative -= coulomb / radius;
-            }
-            add_scaled(&mut pair_gradient[first], vector, derivative / radius);
-            add_scaled(&mut pair_gradient[second], vector, -derivative / radius);
-        });
+        let neutral = if !active_only && self.options.cutoff.is_none() {
+            self.neutral_pair_list(coordinates.len())
+        } else {
+            None
+        };
+        if let Some(pairs) = neutral {
+            // every charge product is zero: the scalar loop below would add only Lennard-Jones terms
+            van_der_waals = Self::neutral_pair_terms(pairs, coordinates, pair_gradient);
+        } else {
+            self.for_each_nonbonded_pair_with_constants(coordinates, |first, second, c| {
+                if rigid.is_some_and(|r| r.fragment[first] == r.fragment[second]) {
+                    return;
+                }
+                let vector = subtract(coordinates[first], coordinates[second]);
+                let radius = norm(vector).max(1.0e-8);
+                let ratio6 = (c.sigma / radius).powi(6);
+                van_der_waals += c.epsilon * (ratio6 * ratio6 - 2.0 * ratio6) / c.scnb;
+                // With a neutral subsystem - what a grid search scores the glycan with - every charge is
+                // zero, so the three divisions below produce nothing. Adding or subtracting an exact zero
+                // leaves a finite value unchanged, so skipping them is exact, not an approximation.
+                if c.charges != 0.0 {
+                    electrostatics += c.charges / (dielectric * radius * c.scee);
+                }
+                if active_only && !selection.is_movable(first) && !selection.is_movable(second) {
+                    return;
+                }
+                let mut derivative =
+                    12.0 * c.epsilon * (ratio6 - ratio6 * ratio6) / (c.scnb * radius);
+                if c.charges != 0.0 {
+                    let coulomb = c.charges / (dielectric * c.scee * radius);
+                    derivative -= coulomb / radius;
+                }
+                add_scaled(&mut pair_gradient[first], vector, derivative / radius);
+                add_scaled(&mut pair_gradient[second], vector, -derivative / radius);
+            });
+        }
         result.van_der_waals = van_der_waals;
         result.electrostatics = electrostatics;
         for restraint in &self.options.restraints {
@@ -942,6 +1169,10 @@ impl<'a> EnergyEvaluator<'a> {
             let result = &mut result;
             torsions.clear();
             torsions.resize(coordinates.len(), ZERO);
+            // A torsion with several Fourier terms is listed once per term, the terms one after
+            // another: their geometry (the angle twice and its gradient) is the same function of the
+            // same four positions, so it is computed for the first term and reused, bit for bit.
+            let mut geometry: Option<([usize; 4], f64, f64, [Vec3; 4])> = None;
             for torsion in self.system.dihedrals() {
                 let quad = torsion.atoms();
                 if self.active_terms_only
@@ -949,23 +1180,44 @@ impl<'a> EnergyEvaluator<'a> {
                 {
                     continue;
                 }
+                // A term without a barrier adds +0 to the energy and a zero-scaled vector to the
+                // gradient (the angle's gradient is finite, see `dihedral_with_gradient`), which leaves
+                // every sum as it was: skipping it is exact.
+                if torsion.force() == 0.0 {
+                    continue;
+                }
+                // rigid fragments: only a proper torsion about a bond between two fragments can change
+                if let Some(r) = rigid
+                    && (torsion.is_improper() || r.fragment[quad[1]] == r.fragment[quad[2]])
+                {
+                    continue;
+                }
                 let periodicity = torsion.periodicity() as f64;
-                let points = quad.map(|atom| coordinates[atom]);
-                let (grad_phi, phi_gradient) =
-                    pbc::dihedral_with_gradient(points[0], points[1], points[2], points[3]);
-                // The angle for the energy is computed a second time, by a different formulation
-                // that agrees with the gradient's to about one unit in the last place. Taking it
-                // from the gradient instead halves the torsion cost but moves those last bits, so
-                // it is opt-in and carries its own accuracy evidence (ADVISOR_LOG Log 31).
-                let phi = if fused_torsion_angle() {
-                    grad_phi
-                } else {
-                    dihedral(
-                        coordinates[quad[0]],
-                        coordinates[quad[1]],
-                        coordinates[quad[2]],
-                        coordinates[quad[3]],
-                    )
+                let (phi, grad_phi, phi_gradient) = match geometry {
+                    Some((atoms, phi, grad_phi, phi_gradient)) if atoms == quad => {
+                        (phi, grad_phi, phi_gradient)
+                    }
+                    _ => {
+                        let points = quad.map(|atom| coordinates[atom]);
+                        let (grad_phi, phi_gradient) =
+                            pbc::dihedral_with_gradient(points[0], points[1], points[2], points[3]);
+                        // The angle for the energy is computed a second time, by a different formulation
+                        // that agrees with the gradient's to about one unit in the last place. Taking it
+                        // from the gradient instead halves the torsion cost but moves those last bits, so
+                        // it is opt-in and carries its own accuracy evidence (ADVISOR_LOG Log 31).
+                        let phi = if fused_torsion_angle() {
+                            grad_phi
+                        } else {
+                            dihedral(
+                                coordinates[quad[0]],
+                                coordinates[quad[1]],
+                                coordinates[quad[2]],
+                                coordinates[quad[3]],
+                            )
+                        };
+                        geometry = Some((quad, phi, grad_phi, phi_gradient));
+                        (phi, grad_phi, phi_gradient)
+                    }
                 };
                 let energy = torsion.force() * (1.0 + (periodicity * phi - torsion.phase()).cos());
                 if torsion.is_improper() {
@@ -988,7 +1240,7 @@ impl<'a> EnergyEvaluator<'a> {
                 slot.z += extra.z;
             }
         });
-        Ok(result.total())
+        Ok(result.total() + rigid.map_or(0.0, |r| r.constant))
     }
 
     /// Evaluate only the Cartesian gradient. Dynamics uses this on ordinary
@@ -1913,6 +2165,214 @@ thread_local! {
     /// Reused buffer for the torsion part of [`EnergyEvaluator::total_and_gradient_into`], so the
     /// search's millions of calls allocate nothing.
     static TORSION_SCRATCH: std::cell::RefCell<Vec<Vec3>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Reused columns of the vectorised pair loop (`EnergyEvaluator::neutral_pair_terms`).
+    static PAIR_SCRATCH: std::cell::RefCell<Option<Box<PairBlock>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Per pair of a block: the Lennard-Jones energy and the force scale (`derivative / radius`) of the
+/// scalar loop in `total_and_gradient_into`, written as the same IEEE operations in the same order:
+/// `norm(vector).max(1e-8)`, `(sigma / radius).powi(6)` (which LLVM expands to `x^2 * (x^2 * x^2)`),
+/// the energy `epsilon * (r6^2 - 2 r6) / scnb` and the derivative `12 epsilon (r6 - r6^2) / (scnb r)`.
+/// The pairs are independent, so two are done per SIMD instruction where the target has 128-bit
+/// vectors (NEON on aarch64, SIMD128 in WebAssembly): every lane operation (add, multiply, divide,
+/// square root) is the same correctly rounded IEEE operation as the scalar one, and nothing is fused,
+/// so each lane gives the scalar result bit for bit. `max` is a comparison and a select, which gives
+/// `f64::max`'s value for every input, a NaN length included (`f64::max(NaN, x)` is `x`).
+#[allow(clippy::too_many_arguments)]
+fn neutral_pair_block(
+    dx: &[f64],
+    dy: &[f64],
+    dz: &[f64],
+    sigma: &[f64],
+    epsilon: &[f64],
+    scnb: &[f64],
+    unit_scnb: bool,
+    energy: &mut [f64],
+    scale: &mut [f64],
+) {
+    let m = dx.len();
+    assert!(
+        dy.len() == m && dz.len() == m && sigma.len() == m && epsilon.len() == m && scnb.len() == m
+    );
+    assert!(energy.len() == m && scale.len() == m);
+    let done = neutral_pair_block_simd(dx, dy, dz, sigma, epsilon, scnb, unit_scnb, energy, scale);
+    for k in done..m {
+        let length = (dx[k] * dx[k] + dy[k] * dy[k] + dz[k] * dz[k]).sqrt();
+        let radius = if length >= 1.0e-8 { length } else { 1.0e-8 };
+        let ratio = sigma[k] / radius;
+        let ratio2 = ratio * ratio;
+        let ratio6 = ratio2 * (ratio2 * ratio2);
+        energy[k] = epsilon[k] * (ratio6 * ratio6 - 2.0 * ratio6) / scnb[k];
+        let derivative = 12.0 * epsilon[k] * (ratio6 - ratio6 * ratio6) / (scnb[k] * radius);
+        scale[k] = derivative / radius;
+    }
+}
+
+/// The pairs of `neutral_pair_block` two at a time; returns how many it did (the rest is scalar).
+/// The slices have equal lengths (checked by the caller).
+#[allow(unused_macros)]
+macro_rules! pair_kernel {
+    ($dx:ident, $dy:ident, $dz:ident, $sigma:ident, $epsilon:ident, $scnb:ident, $unit:ident, $energy:ident, $scale:ident,
+     load = $load:path, store = $store:path, splat = $splat:path, add = $add:path, sub = $sub:path, mul = $mul:path,
+     div = $div:path, sqrt = $sqrt:path, select_ge = $select_ge:expr) => {{
+        let lanes = $dx.len() / 2 * 2;
+        let floor = $splat(1.0e-8);
+        let two = $splat(2.0);
+        let twelve = $splat(12.0);
+        let mut k = 0;
+        while k < lanes {
+            // SAFETY: k + 1 < len for every slice
+            let (x, y, z, sigma, epsilon, scnb) = unsafe {
+                (
+                    $load($dx.as_ptr().add(k)),
+                    $load($dy.as_ptr().add(k)),
+                    $load($dz.as_ptr().add(k)),
+                    $load($sigma.as_ptr().add(k)),
+                    $load($epsilon.as_ptr().add(k)),
+                    $load($scnb.as_ptr().add(k)),
+                )
+            };
+            let length = $sqrt($add($add($mul(x, x), $mul(y, y)), $mul(z, z)));
+            let radius = $select_ge(length, floor);
+            let ratio = $div(sigma, radius);
+            let ratio2 = $mul(ratio, ratio);
+            let ratio6 = $mul(ratio2, $mul(ratio2, ratio2));
+            // with every scnb 1: `x / 1` is `x` and `1 * r` is `r`, exactly
+            let energy = $mul(epsilon, $sub($mul(ratio6, ratio6), $mul(two, ratio6)));
+            let energy = if $unit { energy } else { $div(energy, scnb) };
+            let numerator = $mul($mul(twelve, epsilon), $sub(ratio6, $mul(ratio6, ratio6)));
+            let derivative = if $unit {
+                $div(numerator, radius)
+            } else {
+                $div(numerator, $mul(scnb, radius))
+            };
+            let scale = $div(derivative, radius);
+            unsafe {
+                $store($energy.as_mut_ptr().add(k), energy);
+                $store($scale.as_mut_ptr().add(k), scale);
+            }
+            k += 2;
+        }
+        lanes
+    }};
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments, unused_unsafe)]
+#[inline(always)]
+fn neutral_pair_block_simd(
+    dx: &[f64],
+    dy: &[f64],
+    dz: &[f64],
+    sigma: &[f64],
+    epsilon: &[f64],
+    scnb: &[f64],
+    unit_scnb: bool,
+    energy: &mut [f64],
+    scale: &mut [f64],
+) -> usize {
+    use core::arch::aarch64::{
+        float64x2_t, vaddq_f64, vbslq_f64, vcgeq_f64, vdivq_f64, vdupq_n_f64, vld1q_f64, vmulq_f64,
+        vsqrtq_f64, vst1q_f64, vsubq_f64,
+    };
+    // NEON is part of the aarch64 baseline
+    unsafe fn load(p: *const f64) -> float64x2_t {
+        unsafe { vld1q_f64(p) }
+    }
+    unsafe fn store(p: *mut f64, v: float64x2_t) {
+        unsafe { vst1q_f64(p, v) }
+    }
+    let ge = |a: float64x2_t, b: float64x2_t| unsafe { vbslq_f64(vcgeq_f64(a, b), a, b) };
+    // SAFETY: NEON is part of the aarch64 baseline; the loads and stores stay inside the slices
+    unsafe {
+        pair_kernel!(
+            dx,
+            dy,
+            dz,
+            sigma,
+            epsilon,
+            scnb,
+            unit_scnb,
+            energy,
+            scale,
+            load = load,
+            store = store,
+            splat = vdupq_n_f64,
+            add = vaddq_f64,
+            sub = vsubq_f64,
+            mul = vmulq_f64,
+            div = vdivq_f64,
+            sqrt = vsqrtq_f64,
+            select_ge = ge
+        )
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn neutral_pair_block_simd(
+    dx: &[f64],
+    dy: &[f64],
+    dz: &[f64],
+    sigma: &[f64],
+    epsilon: &[f64],
+    scnb: &[f64],
+    unit_scnb: bool,
+    energy: &mut [f64],
+    scale: &mut [f64],
+) -> usize {
+    use core::arch::wasm32::{
+        f64x2_add, f64x2_div, f64x2_ge, f64x2_mul, f64x2_splat, f64x2_sqrt, f64x2_sub, v128,
+        v128_bitselect, v128_load, v128_store,
+    };
+    unsafe fn load(p: *const f64) -> v128 {
+        unsafe { v128_load(p as *const v128) }
+    }
+    unsafe fn store(p: *mut f64, v: v128) {
+        unsafe { v128_store(p as *mut v128, v) }
+    }
+    let ge = |a: v128, b: v128| v128_bitselect(a, b, f64x2_ge(a, b));
+    pair_kernel!(
+        dx,
+        dy,
+        dz,
+        sigma,
+        epsilon,
+        scnb,
+        unit_scnb,
+        energy,
+        scale,
+        load = load,
+        store = store,
+        splat = f64x2_splat,
+        add = f64x2_add,
+        sub = f64x2_sub,
+        mul = f64x2_mul,
+        div = f64x2_div,
+        sqrt = f64x2_sqrt,
+        select_ge = ge
+    )
+}
+
+#[cfg(not(any(
+    target_arch = "aarch64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+)))]
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn neutral_pair_block_simd(
+    _dx: &[f64],
+    _dy: &[f64],
+    _dz: &[f64],
+    _sigma: &[f64],
+    _epsilon: &[f64],
+    _scnb: &[f64],
+    _unit_scnb: bool,
+    _energy: &mut [f64],
+    _scale: &mut [f64],
+) -> usize {
+    0
 }
 
 fn validate_coordinates(expected: usize, coordinates: &[Vec3]) -> Result<()> {
@@ -2153,6 +2613,83 @@ fn norm(vector: Vec3) -> f64 {
 mod tests {
     use super::*;
     use glysys::{BuildOptions, SystemBuilder};
+
+    /// The vectorised pair kernel against the scalar loop it replaces, written out as that loop has it
+    /// (`norm(v).max(1e-8)`, `powi(6)`, the energy and the derivative over `scnb`), bit for bit: every
+    /// block length (odd ones leave a scalar tail), radii below the 1e-8 floor, a zero vector, and
+    /// both kinds of `scnb`.
+    #[test]
+    fn neutral_pair_kernel_matches_the_scalar_loop_bit_for_bit() {
+        let mut state = 0x2545F4914F6CDD1Du64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f64 / (1u64 << 53) as f64
+        };
+        for m in [0usize, 1, 2, 3, 7, 64, 255, 256] {
+            for unit in [true, false] {
+                let mut dx = Vec::new();
+                let (mut dy, mut dz, mut sigma, mut epsilon, mut scnb) =
+                    (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+                for k in 0..m {
+                    let scale = match k % 9 {
+                        0 => 1.0e-10, // under the floor
+                        1 => 0.0,     // a zero vector
+                        2 => 0.3,
+                        _ => 12.0,
+                    };
+                    dx.push(scale * (next() - 0.5));
+                    dy.push(scale * (next() - 0.5));
+                    dz.push(scale * (next() - 0.5));
+                    sigma.push(2.5 + 2.0 * next());
+                    epsilon.push(0.02 + 0.2 * next());
+                    scnb.push(if unit {
+                        1.0
+                    } else if k % 2 == 0 {
+                        2.0
+                    } else {
+                        1.0
+                    });
+                }
+                let (mut energy, mut scale) = (vec![0.0; m], vec![0.0; m]);
+                let all_unit = scnb.iter().all(|&s| s == 1.0);
+                neutral_pair_block(
+                    &dx,
+                    &dy,
+                    &dz,
+                    &sigma,
+                    &epsilon,
+                    &scnb,
+                    all_unit,
+                    &mut energy,
+                    &mut scale,
+                );
+                for k in 0..m {
+                    let vector = Vec3 {
+                        x: dx[k],
+                        y: dy[k],
+                        z: dz[k],
+                    };
+                    let radius = norm(vector).max(1.0e-8);
+                    let ratio6 = (sigma[k] / radius).powi(6);
+                    let e = epsilon[k] * (ratio6 * ratio6 - 2.0 * ratio6) / scnb[k];
+                    let derivative =
+                        12.0 * epsilon[k] * (ratio6 - ratio6 * ratio6) / (scnb[k] * radius);
+                    assert_eq!(
+                        energy[k].to_bits(),
+                        e.to_bits(),
+                        "energy, block {m}, pair {k}, unit {unit}"
+                    );
+                    assert_eq!(
+                        scale[k].to_bits(),
+                        (derivative / radius).to_bits(),
+                        "scale, block {m}, pair {k}, unit {unit}"
+                    );
+                }
+            }
+        }
+    }
 
     const DIPEPTIDE: &str = include_str!("../../../tests/fixtures/dipeptide.pdb");
 
