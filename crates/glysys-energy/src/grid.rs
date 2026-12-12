@@ -1151,11 +1151,17 @@ impl DockingGrid {
             let mut f = [0.0; 3];
             let mut penalty = 0.0;
             let mut penalty_gradient = [0.0; 3];
+            // Along an axis on which the atom is outside the cube the tabulated terms are evaluated at the clamped
+            // coordinate, so their derivative along that axis is zero; only the penalty pushes the atom back.
+            let mut along = [1.0; 3];
             for k in 0..3 {
                 let top = (self.dims[k] - 1) as f64 * self.spacing;
                 let local = p[k] - self.origin[k];
                 let clamped = local.clamp(0.0, top);
                 let outside = local - clamped;
+                if outside != 0.0 {
+                    along[k] = 0.0;
+                }
                 penalty += OUTSIDE * outside * outside;
                 penalty_gradient[k] = 2.0 * OUTSIDE * outside;
                 inside[k] = clamped;
@@ -1205,18 +1211,14 @@ impl DockingGrid {
             let [wv, we] = self.term_weights;
             total += wv * well + we * charge * phi + penalty + reward;
             if let Some(gradient) = gradient.as_deref_mut() {
-                gradient[a].x += wv * well_gradient[0]
-                    + we * charge * phi_gradient[0]
-                    + penalty_gradient[0]
-                    + reward_gradient[0];
-                gradient[a].y += wv * well_gradient[1]
-                    + we * charge * phi_gradient[1]
-                    + penalty_gradient[1]
-                    + reward_gradient[1];
-                gradient[a].z += wv * well_gradient[2]
-                    + we * charge * phi_gradient[2]
-                    + penalty_gradient[2]
-                    + reward_gradient[2];
+                let table = |k: usize| {
+                    along[k]
+                        * (wv * well_gradient[k] + we * charge * phi_gradient[k] + reward_gradient[k])
+                        + penalty_gradient[k]
+                };
+                gradient[a].x += table(0);
+                gradient[a].y += table(1);
+                gradient[a].z += table(2);
             }
         }
         let flexible = self.flexible_term(positions, gradient.as_deref_mut());
