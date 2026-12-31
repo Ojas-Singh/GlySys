@@ -250,6 +250,11 @@ pub(crate) struct TilePacking {
     /// Energy of the corrections inside rigid waters at their constrained
     /// geometry, kcal/mol: what a dynamics evaluation leaves out.
     pub rigid_correction_energy: f64,
+    /// Host copies retained for fast in-place alchemical parameter updates.
+    pub alchemical: bool,
+    pub atom_base: Vec<[f32; 4]>,
+    pub exception_meta: Vec<(usize, usize, f32)>,
+    pub correction_meta: Vec<(usize, usize)>,
 }
 
 impl TilePacking {
@@ -258,10 +263,28 @@ impl TilePacking {
     ///
     /// With an Ewald coefficient the packing also lists every excluded pair
     /// for the PME correction `-qq erf(alpha r)/r`.
+    #[allow(dead_code)]
     pub fn new(packing: &PbcPacking, ewald_alpha: Option<f64>) -> Result<Self, Error> {
+        Self::new_alchemical(packing, ewald_alpha, None)
+    }
+
+    /// Derive the engine topology with optional 2-bit per-atom alchemical roles
+    /// (`0 = Environment`, `1 = StateA`, `2 = StateB`) packed into bits `30..31`
+    /// of `atoms[i].w`.
+    pub fn new_alchemical(
+        packing: &PbcPacking,
+        ewald_alpha: Option<f64>,
+        roles: Option<&[u8]>,
+    ) -> Result<Self, Error> {
         let n = packing.params.len();
         if n >= 1 << 24 {
             return Err(Error::Capacity);
+        }
+        let alchemical = roles.is_some();
+        if let Some(r) = roles {
+            if r.len() != n || r.iter().any(|&v| v > 2) {
+                return Err(Error::Input("invalid alchemical role slice"));
+            }
         }
         let mut molecule = vec![0u32; n];
         for group in &packing.molecules {
@@ -271,13 +294,19 @@ impl TilePacking {
             }
         }
         let mut atoms = Vec::with_capacity(2 * n);
+        let mut atom_base = Vec::with_capacity(if alchemical { n } else { 0 });
         for (index, p) in packing.params.iter().enumerate() {
-            atoms.push([
+            let role_bits = roles.map_or(0u32, |r| u32::from(r[index]) << 30);
+            let word = [
                 p[1],
                 (f64::from(p[2]).max(0.0)).sqrt() as f32,
                 p[0],
-                f32::from_bits(molecule[index]),
-            ]);
+                f32::from_bits(molecule[index] | role_bits),
+            ];
+            if alchemical {
+                atom_base.push(word);
+            }
+            atoms.push(word);
         }
         // Specials range and a bitmask of the partners within 32 indices of
         // the atom (bit k is atom index - 32 + k). Topological exclusions are
@@ -302,14 +331,18 @@ impl TilePacking {
                 f32::from_bits((window >> 32) as u32),
             ]);
         }
-        // Exclusions and 1-4 pairs are always intramolecular; the shader
-        // uses the molecule test to skip the specials search otherwise.
+        // Exclusions and 1-4 pairs are always intramolecular except cross-state
+        // (StateA, StateB) mutual exclusions in dual-topology alchemical runs.
         let exception_offset = u32::try_from(atoms.len()).map_err(|_| Error::Capacity)?;
         let mut exceptions = 0u32;
+        let mut exception_meta = Vec::new();
         for (a, range) in packing.ranges.iter().enumerate() {
             for special in &packing.specials[range[0] as usize..range[1] as usize] {
                 let b = special.other as usize;
-                if b >= n || molecule[a] != molecule[b] {
+                let cross_ab = roles.is_some_and(|r| {
+                    (r[a] == 1 && r[b] == 2) || (r[a] == 2 && r[b] == 1)
+                });
+                if b >= n || (molecule[a] != molecule[b] && !cross_ab) {
                     return Err(Error::Input("exclusion between separate molecules"));
                 }
                 if special.spare == 0 || b <= a {
@@ -325,7 +358,11 @@ impl TilePacking {
                         as f32,
                     eps as f32,
                 ]);
-                atoms.push([pa[1] + pb[1], 0.0, 0.0, 0.0]);
+                let (ra, rb) = roles.map_or((0.0, 0.0), |r| (r[a] as f32, r[b] as f32));
+                atoms.push([pa[1] + pb[1], ra, rb, 0.0]);
+                if alchemical {
+                    exception_meta.push((a, b, special.scee));
+                }
                 exceptions += 1;
             }
         }
@@ -388,6 +425,7 @@ impl TilePacking {
         let torsions = ((water_start - torsion_start) / 2) as u32;
         let correction_offset = u32::try_from(terms.len()).map_err(|_| Error::Capacity)?;
         let mut free_corrections = 0u32;
+        let mut correction_meta = Vec::new();
         let mut rigid = Vec::new();
         let mut rigid_correction_energy = 0.0;
         if let Some(alpha) = ewald_alpha {
@@ -399,11 +437,12 @@ impl TilePacking {
                     }
                     let qq =
                         COULOMB * f64::from(packing.params[a][0]) * f64::from(packing.params[b][0]);
-                    if qq == 0.0 {
+                    let in_water_pair = water_of[a] != usize::MAX && water_of[a] == water_of[b];
+                    if qq == 0.0 && (!alchemical || in_water_pair) {
                         continue;
                     }
                     let term = [a as f32, b as f32, qq as f32, 0.0];
-                    if water_of[a] != usize::MAX && water_of[a] == water_of[b] {
+                    if in_water_pair {
                         // O-H1, O-H2 or H1-H2 at the SETTLE geometry
                         let head = packing.bonded[water_start + 2 * water_of[a]];
                         let geometry = packing.bonded[water_start + 2 * water_of[a] + 1];
@@ -418,6 +457,9 @@ impl TilePacking {
                         rigid_correction_energy -= qq * glysys_energy::pme::erf(alpha * r) / r;
                         rigid.push(term);
                     } else {
+                        if alchemical {
+                            correction_meta.push((a, b));
+                        }
                         terms.push(term);
                         free_corrections += 1;
                     }
@@ -444,6 +486,10 @@ impl TilePacking {
             free_corrections,
             correction_offset,
             rigid_correction_energy,
+            alchemical,
+            atom_base,
+            exception_meta,
+            correction_meta,
         })
     }
 }
@@ -648,6 +694,12 @@ pub(crate) struct TileEngine {
     rebuild_word: u32,
     offsets: [u32; 4],
     far: [u32; 2],
+    alchemical: bool,
+    alchemical_params: std::sync::Mutex<[f32; 3]>,
+    atom_base: Vec<[f32; 4]>,
+    exception_words: std::sync::Mutex<Vec<[f32; 4]>>,
+    exception_meta: Vec<(usize, usize, f32)>,
+    correction_meta: Vec<(usize, usize)>,
     resort_pending: std::sync::atomic::AtomicBool,
     steps_since_resort: std::sync::atomic::AtomicU32,
 }
@@ -751,7 +803,7 @@ impl TileEngine {
         let atoms = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("pbc tiles atoms"),
             contents: bytemuck::cast_slice(&packing.atoms),
-            usage: storage,
+            usage: storage | wgpu::BufferUsages::COPY_DST,
         });
         let terms_data: Vec<[f32; 4]> = if packing.terms.is_empty() {
             vec![[0.0; 4]]
@@ -761,7 +813,7 @@ impl TileEngine {
         let terms = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("pbc tiles terms"),
             contents: bytemuck::cast_slice(&terms_data),
-            usage: storage,
+            usage: storage | wgpu::BufferUsages::COPY_DST,
         });
         let args = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("pbc tiles dispatch"),
@@ -816,6 +868,9 @@ impl TileEngine {
             let mut constants = kernel.constants().to_vec();
             if ewald.is_some() && kernel.has_electrostatics() {
                 constants.push(("PME", 1.0));
+            }
+            if packing.alchemical && kernel.has_electrostatics() {
+                constants.push(("ALCHEMICAL", 1.0));
             }
             if replicas.count > 1 {
                 constants.extend(replicas.constants(&["SYS", "AUX", "OUT", "BCOORDS"]));
@@ -895,9 +950,80 @@ impl TileEngine {
                 packing.exception_offset,
             ],
             far: [packing.far_exclusions, packing.far_offset],
+            alchemical: packing.alchemical,
+            alchemical_params: std::sync::Mutex::new([1.0, 0.0, 0.5]),
+            atom_base: packing.atom_base.clone(),
+            exception_words: std::sync::Mutex::new(if packing.alchemical {
+                let s = packing.exception_offset as usize;
+                let e = s + 2 * packing.exceptions as usize;
+                packing.atoms[s..e].to_vec()
+            } else {
+                Vec::new()
+            }),
+            exception_meta: packing.exception_meta.clone(),
+            correction_meta: packing.correction_meta.clone(),
             resort_pending: std::sync::atomic::AtomicBool::new(true),
             steps_since_resort: std::sync::atomic::AtomicU32::new(0),
         }
+    }
+
+    /// Update GPU alchemical coupling parameters (`vdw_a, vdw_b, alpha_sc`) and
+    /// effective per-atom charges across `atoms`, 1-4 exceptions, and Ewald corrections.
+    pub fn update_alchemical(
+        &self,
+        queue: &wgpu::Queue,
+        q_eff: &[f64],
+        vdw_a: f64,
+        vdw_b: f64,
+        alpha_sc: f64,
+    ) -> Result<(), Error> {
+        if !self.alchemical {
+            return Err(Error::Input("TileEngine was not built with alchemical roles"));
+        }
+        let n = self.sizing.n as usize;
+        if q_eff.len() != n {
+            return Err(Error::Input("q_eff length mismatch"));
+        }
+        let mut atom_words = self.atom_base.clone();
+        for (i, w) in atom_words.iter_mut().enumerate() {
+            w[2] = q_eff[i] as f32;
+        }
+        queue.write_buffer(&self._atoms, 0, bytemuck::cast_slice(&atom_words));
+
+        if !self.exception_meta.is_empty() {
+            let mut exc = self
+                .exception_words
+                .lock()
+                .map_err(|_| Error::Execution("exception_words lock poisoned".into()))?;
+            for (k, &(a, b, scee)) in self.exception_meta.iter().enumerate() {
+                exc[2 * k][2] = (COULOMB * q_eff[a] * q_eff[b] / f64::from(scee)) as f32;
+            }
+            queue.write_buffer(
+                &self._atoms,
+                u64::from(self.offsets[3]) * 16,
+                bytemuck::cast_slice(&exc),
+            );
+        }
+
+        if !self.correction_meta.is_empty() {
+            let mut corr = Vec::with_capacity(self.correction_meta.len());
+            for &(a, b) in &self.correction_meta {
+                corr.push([a as f32, b as f32, (COULOMB * q_eff[a] * q_eff[b]) as f32, 0.0]);
+            }
+            queue.write_buffer(
+                &self._terms,
+                u64::from(self.corrections[2]) * 16,
+                bytemuck::cast_slice(&corr),
+            );
+        }
+
+        let p = [vdw_a as f32, vdw_b as f32, alpha_sc as f32];
+        *self
+            .alchemical_params
+            .lock()
+            .map_err(|_| Error::Execution("alchemical_params lock poisoned".into()))? = p;
+        queue.write_buffer(&self.uniform, 16, bytemuck::cast_slice(&p));
+        Ok(())
     }
 
     pub fn kernel(&self, kernel: TileKernel) -> (&wgpu::ComputePipeline, &wgpu::BindGroup) {
@@ -971,15 +1097,23 @@ impl TileEngine {
         let half_skin = 0.5 * (self.list_radius - self.cutoff - self.skin_margin).max(0.0);
         let [exceptions, bonds, angles, torsions, free_bonds, free_angles] = self.packing_counts;
         let mut words = [0u32; (HEADER_BYTES / 4) as usize];
+        let ap = if self.alchemical {
+            self.alchemical_params
+                .lock()
+                .map(|g| *g)
+                .unwrap_or([1.0, 0.0, 0.5])
+        } else {
+            [0.0, 0.0, 0.0]
+        };
         let head: [u32; 40] = [
             s.n,
             s.blocks,
             s.stride,
             self.far[1],
-            // the boxes are per replica, after the header
-            0,
-            0,
-            0,
+            // the boxes are per replica, after the header; box_.xyz hold alchemical (vdw_a, vdw_b, alpha_sc)
+            ap[0].to_bits(),
+            ap[1].to_bits(),
+            ap[2].to_bits(),
             self.cutoff.to_bits(),
             self.krf.to_bits(),
             self.crf.to_bits(),

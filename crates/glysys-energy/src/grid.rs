@@ -1131,6 +1131,117 @@ impl DockingGrid {
         self.classes.len()
     }
 
+    /// Whether every ligand atom's `(lj_radius, lj_epsilon)` class is already
+    /// tabulated in this grid.
+    pub fn has_ligand_classes(&self, system: &ParameterizedSystem, ligand: &[usize]) -> bool {
+        let atoms = system.atoms();
+        ligand.iter().all(|&i| {
+            let key = (
+                atoms[i].lennard_jones_radius(),
+                atoms[i].lennard_jones_epsilon(),
+            );
+            self.classes
+                .iter()
+                .any(|c| (c.0 - key.0).abs() < 1.0e-9 && (c.1 - key.1).abs() < 1.0e-9)
+        })
+    }
+
+    /// Rebind this precomputed receptor grid to a different ligand in `O(|ligand|)`
+    /// without rebuilding any 3D tables. Returns `Err` if a ligand atom has a
+    /// Lennard-Jones class not present in `self.classes`.
+    pub fn rebind_ligand(
+        &self,
+        system: &ParameterizedSystem,
+        ligand: &[usize],
+    ) -> Result<Self> {
+        let atoms = system.atoms();
+        let mut ligand_class = Vec::with_capacity(ligand.len());
+        for &i in ligand {
+            let key = (
+                atoms[i].lennard_jones_radius(),
+                atoms[i].lennard_jones_epsilon(),
+            );
+            let class = self
+                .classes
+                .iter()
+                .position(|c| (c.0 - key.0).abs() < 1.0e-9 && (c.1 - key.1).abs() < 1.0e-9)
+                .ok_or_else(|| {
+                    EnergyError::InvalidConfiguration(format!(
+                        "ligand atom {} class ({:.4}, {:.4}) absent from prebuilt grid",
+                        atoms[i].name(),
+                        key.0,
+                        key.1
+                    ))
+                })?;
+            ligand_class.push(class);
+        }
+        let polar = self.polar.as_ref().map(|p| PolarField {
+            reward: p.reward,
+            field: p.field.clone(),
+            ligand: ligand
+                .iter()
+                .map(|&i| matches!(atoms[i].element(), 7 | 8))
+                .collect(),
+        });
+        let ch_pi = self.ch_pi.as_ref().map(|p| {
+            let mut has_hydrogen = vec![false; atoms.len()];
+            for bond in system.bonds() {
+                let [a, b] = bond.atoms();
+                if atoms[a].element() == 1 {
+                    has_hydrogen[b] = true;
+                }
+                if atoms[b].element() == 1 {
+                    has_hydrogen[a] = true;
+                }
+            }
+            PolarField {
+                reward: p.reward,
+                field: p.field.clone(),
+                ligand: ligand
+                    .iter()
+                    .map(|&i| atoms[i].element() == 6 && has_hydrogen[i])
+                    .collect(),
+            }
+        });
+        let contacts = self
+            .contacts
+            .iter()
+            .enumerate()
+            .map(|(k, p)| PolarField {
+                reward: p.reward,
+                field: p.field.clone(),
+                ligand: ligand
+                    .iter()
+                    .map(|&i| {
+                        if k == 0 {
+                            atoms[i].element() == 6
+                        } else {
+                            atoms[i].element() == 8
+                        }
+                    })
+                    .collect(),
+            })
+            .collect();
+        let oxygens = if self.coordination.is_some() {
+            ligand
+                .iter()
+                .enumerate()
+                .filter(|&(_, &i)| atoms[i].element() == 8)
+                .map(|(index, _)| OxygenProbe { index })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut out = self.clone();
+        out.ligand_class = ligand_class;
+        out.ligand_charge = ligand.iter().map(|&i| atoms[i].charge()).collect();
+        out.polar = polar;
+        out.ch_pi = ch_pi;
+        out.contacts = contacts;
+        out.oxygens = oxygens;
+        Ok(out)
+    }
+
     /// Edge length of the tabulated cube, angstrom.
     pub fn extent(&self) -> f64 {
         (self.dims[0] - 1) as f64 * self.spacing

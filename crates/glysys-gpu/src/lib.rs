@@ -1,5 +1,6 @@
 //! Optional resident WebGPU backend. GPU handles stay on the invoking worker.
 pub(crate) mod adapter;
+pub mod alchemical;
 pub mod context;
 pub mod device;
 pub mod pbc;
