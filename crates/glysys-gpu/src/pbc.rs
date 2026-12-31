@@ -622,6 +622,7 @@ pub struct ResidentPbc {
     /// PME: self energy (kcal/mol) and the coefficient of the uniform
     /// background energy of a charged box (kcal Å³/mol, over the volume).
     ewald_constants: Option<[f64; 2]>,
+    ewald_alpha: Option<f64>,
     /// Whether the last force evaluation left out the terms that rigid
     /// constraints hold fixed (dynamics does; their energy is a constant).
     rigid_terms_skipped: std::sync::atomic::AtomicBool,
@@ -786,6 +787,17 @@ impl Plan {
         max_pairs: u32,
         replicas: u32,
     ) -> Result<Self, Error> {
+        Self::new_alchemical(packing, backend, kernel, max_pairs, replicas, None)
+    }
+
+    fn new_alchemical(
+        packing: &PbcPacking,
+        backend: &NonbondedElectrostatics,
+        kernel: PbcKernel,
+        max_pairs: u32,
+        replicas: u32,
+        alchemical_roles: Option<&[u8]>,
+    ) -> Result<Self, Error> {
         let (electro, pme) = electrostatics_uniform(backend, packing.cutoff)?;
         let ewald = pme.map(|(ewald, _)| ewald);
         // The packing cutoff and the backend cutoff must agree: cells are
@@ -813,8 +825,11 @@ impl Plan {
             PbcKernel::Tiles => 64,
         };
         let tile_plan = if kernel == PbcKernel::Tiles {
-            let tile_packing =
-                TilePacking::new(packing, ewald.map(|ewald| ewald.alpha_per_angstrom))?;
+            let tile_packing = TilePacking::new_alchemical(
+                packing,
+                ewald.map(|ewald| ewald.alpha_per_angstrom),
+                alchemical_roles,
+            )?;
             let shrink = packing.tile_density_headroom.max(1.0).cbrt();
             let sizing = TileSizing::new_batched(
                 n,
@@ -1091,6 +1106,85 @@ impl ResidentPbc {
         self.replicas.count
     }
 
+    /// Construct a single-replica dual-topology alchemical evaluator on the tiled engine.
+    pub async fn with_context_alchemical(
+        context: &GpuContext,
+        packing: &PbcPacking,
+        backend: &NonbondedElectrostatics,
+        roles: &[u8],
+    ) -> Result<Self, Error> {
+        Self::with_budget_context_alchemical(
+            context,
+            packing,
+            backend,
+            4096,
+            context.memory_profile().budget(),
+            PbcKernel::Tiles,
+            1,
+            Some(roles),
+        )
+        .await
+    }
+
+    /// Construct a batched dual-topology alchemical evaluator on the tiled engine.
+    pub async fn with_context_alchemical_replicas(
+        context: &GpuContext,
+        packing: &PbcPacking,
+        backend: &NonbondedElectrostatics,
+        replicas: u32,
+        roles: &[u8],
+    ) -> Result<Self, Error> {
+        Self::with_budget_context_alchemical(
+            context,
+            packing,
+            backend,
+            4096,
+            context.memory_profile().budget(),
+            PbcKernel::Tiles,
+            replicas,
+            Some(roles),
+        )
+        .await
+    }
+
+    /// Update per-atom effective charges and soft-core vdW coupling parameters
+    /// (`vdw_a, vdw_b, alpha_sc`). Call [`Self::set_coordinates`] or
+    /// [`Self::upload_replica`] afterward so `sys[2i].x` carries the updated
+    /// charges for the reciprocal PME mesh.
+    pub fn set_alchemical_lambda(
+        &mut self,
+        q_eff: &[f64],
+        vdw_a: f64,
+        vdw_b: f64,
+        alpha_sc: f64,
+    ) -> Result<(), Error> {
+        if q_eff.len() != self.n as usize {
+            return Err(Error::Input("alchemical q_eff length mismatch"));
+        }
+        let tiles = self
+            .tiles
+            .as_ref()
+            .ok_or(Error::Input("alchemical updates require the tiled engine"))?;
+        tiles.update_alchemical(&self.queue, q_eff, vdw_a, vdw_b, alpha_sc)?;
+        for (p, &q) in self.params.iter_mut().zip(q_eff) {
+            p[0] = q as f32;
+        }
+        if let Some(alpha) = self.ewald_alpha {
+            let squares: f64 = q_eff.iter().map(|q| q * q).sum();
+            let net: f64 = q_eff.iter().sum();
+            const COULOMB: f64 = 332.063713299;
+            self.ewald_constants = Some([
+                -COULOMB * alpha / std::f64::consts::PI.sqrt() * squares,
+                -COULOMB * std::f64::consts::PI * net * net / (2.0 * alpha * alpha),
+            ]);
+        }
+        Ok(())
+    }
+
+    pub fn ewald_alpha(&self) -> Option<f64> {
+        self.ewald_alpha
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn with_budget_context(
         context: &GpuContext,
@@ -1101,13 +1195,44 @@ impl ResidentPbc {
         kernel: PbcKernel,
         replica_count: u32,
     ) -> Result<Self, Error> {
+        Self::with_budget_context_alchemical(
+            context,
+            packing,
+            backend,
+            max_pairs,
+            budget,
+            kernel,
+            replica_count,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn with_budget_context_alchemical(
+        context: &GpuContext,
+        packing: &PbcPacking,
+        backend: &NonbondedElectrostatics,
+        max_pairs: u32,
+        budget: u64,
+        kernel: PbcKernel,
+        replica_count: u32,
+        alchemical_roles: Option<&[u8]>,
+    ) -> Result<Self, Error> {
         let tiled_nonbonded = kernel == PbcKernel::FixedRows;
         if replica_count == 0 || (replica_count > 1 && kernel != PbcKernel::Tiles) {
             return Err(Error::Input(
                 "a batch of replicas needs at least one replica and the tiled pair kernel",
             ));
         }
-        let plan = Plan::new(packing, backend, kernel, max_pairs, replica_count)?;
+        let plan = Plan::new_alchemical(
+            packing,
+            backend,
+            kernel,
+            max_pairs,
+            replica_count,
+            alchemical_roles,
+        )?;
         let adapter_info = context.adapter_info().clone();
         let device = context.device().clone();
         let queue = context.queue().clone();
@@ -1447,6 +1572,7 @@ impl ResidentPbc {
                     -COULOMB * std::f64::consts::PI * net * net / (2.0 * alpha * alpha),
                 ]
             }),
+            ewald_alpha: ewald.map(|ewald| ewald.alpha_per_angstrom),
             rigid_terms_skipped: std::sync::atomic::AtomicBool::new(false),
             box_xyz: std::sync::Mutex::new(vec![
                 packing.box_angstrom.map(|v| v as f32);

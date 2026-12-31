@@ -5,9 +5,11 @@
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
 
 pub mod accumulators;
+pub mod alchemical;
 pub mod analysis;
 pub mod coupling;
 pub mod explicit;
+pub mod hybrid;
 pub mod minimization;
 pub mod resident_rng;
 pub mod session;

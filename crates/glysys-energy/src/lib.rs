@@ -1,5 +1,6 @@
 //! Molecular-mechanics energies and gradients for parameterized GlySys systems.
 
+pub mod alchemical;
 pub mod cmap;
 pub mod geometry;
 pub mod grid;

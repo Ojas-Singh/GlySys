@@ -82,6 +82,35 @@ struct Special { other: u32, scee: f32, scnb: f32, spare: u32 }
 override COMPUTE_ENERGY: bool = false;
 override INCLUDE_CONSTRAINED: bool = true;
 override PME: bool = false;
+override ALCHEMICAL: bool = false;
+
+// Abramowitz & Stegun 7.1.26 erfc(x) (max error 1.5e-7) for alchemical
+// cross-state excluded-pair corrections that exceed the direct-space cutoff,
+// where the Estrin polynomial on [0, cutoff^2] is clamped.
+fn erfc_as(x: f32) -> f32 {
+  let ax = abs(x);
+  let t = 1.0 / (1.0 + 0.3275911 * ax);
+  let poly = (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t;
+  let y = poly * exp(-ax * ax);
+  return select(y, 2.0 - y, x < 0.0);
+}
+
+fn pair_softcore_lj(r2: f32, sigma: f32, eps: f32, lam: f32, alpha_sc: f32) -> vec2<f32> {
+  if (lam == 0.0 || eps == 0.0 || sigma <= 0.0) {
+    return vec2<f32>(0.0, 0.0);
+  }
+  let r2s = max(r2, 1e-12);
+  let r6 = r2s * r2s * r2s;
+  let s2 = sigma * sigma;
+  let s6 = s2 * s2 * s2;
+  let x = alpha_sc * (1.0 - lam) + 2.0 * r6 / s6;
+  let inv_x = 1.0 / x;
+  let inv_x2 = inv_x * inv_x;
+  let energy = 4.0 * lam * eps * (inv_x2 - inv_x);
+  let r4 = r2s * r2s;
+  let fmag = 48.0 * lam * eps * r4 * (x - 2.0) / (s6 * x * x * x);
+  return vec2<f32>(energy, fmag);
+}
 
 // Batched replicas (docs/batched-replicas.md). The replica of a workgroup is
 // its z index; every buffer that holds per-replica data holds the replicas
@@ -854,30 +883,64 @@ fn nb_tiles(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_i
         let r2 = max(dot(d, d), 1e-12);
         if (((mask >> k) & 1u) != 0u && r2 < cutoff2) {
           let qj = tile_par[base + k];
-          let inv_r = inverseSqrt(r2);
-          let inv_r2 = inv_r * inv_r;
-          let sigma = ai.x + qj.x;
-          let eps = ai.y * qj.y;
-          let s2 = sigma * sigma * inv_r2;
-          let s6 = s2 * s2 * s2;
-          let qq = qi * pj.w;
-          var coulomb = krf2;
-          let u = min(r2 * ew_scale - 1.0, 1.0);
-          if (PME) { coulomb = estrin16(ef0, ef1, ef2, ef3, u); }
-          let fmag = 12.0 * eps * (s6 - s6 * s6) * inv_r2 + qq * (coulomb - inv_r * inv_r2);
-          gradient += fmag * d;
-          if (COMPUTE_ENERGY) {
-            e_lj += eps * (s6 * s6 - 2.0 * s6);
-            if (PME) {
-              e_rf += qq * (inv_r - estrin16(tc.ewald_energy[0], tc.ewald_energy[1],
-                                             tc.ewald_energy[2], tc.ewald_energy[3], u));
+          var el_pair = 0.0;
+          var flj_pair = 0.0;
+          var skip_ab = false;
+          if (ALCHEMICAL) {
+            let ra = bitcast<u32>(ai.w) >> 30u;
+            let rb = bitcast<u32>(qj.w) >> 30u;
+            if ((ra == 1u && rb == 2u) || (ra == 2u && rb == 1u)) {
+              skip_ab = true;
+            } else if ((ra == 1u && rb == 0u) || (ra == 0u && rb == 1u)) {
+              let sc = pair_softcore_lj(r2, ai.x + qj.x, ai.y * qj.y, tc.box_.x, tc.box_.z);
+              el_pair = sc.x;
+              flj_pair = sc.y;
+            } else if ((ra == 2u && rb == 0u) || (ra == 0u && rb == 2u)) {
+              let sc = pair_softcore_lj(r2, ai.x + qj.x, ai.y * qj.y, tc.box_.y, tc.box_.z);
+              el_pair = sc.x;
+              flj_pair = sc.y;
             } else {
-              e_rf += qq * (inv_r + tc.rf.x * r2 - tc.rf.y);
+              let inv_r2 = 1.0 / r2;
+              let sigma = ai.x + qj.x;
+              let eps = ai.y * qj.y;
+              let s2 = sigma * sigma * inv_r2;
+              let s6 = s2 * s2 * s2;
+              el_pair = eps * (s6 * s6 - 2.0 * s6);
+              flj_pair = 12.0 * eps * (s6 - s6 * s6) * inv_r2;
             }
-            let w = -fmag * r2;
-            virial += w;
-            if (bitcast<u32>(ai.w) != bitcast<u32>(qj.w)) { pair_virial += w; }
-            evaluated += 1.0;
+          }
+          if (!skip_ab) {
+            let inv_r = inverseSqrt(r2);
+            let inv_r2 = inv_r * inv_r;
+            if (!ALCHEMICAL) {
+              let sigma = ai.x + qj.x;
+              let eps = ai.y * qj.y;
+              let s2 = sigma * sigma * inv_r2;
+              let s6 = s2 * s2 * s2;
+              el_pair = eps * (s6 * s6 - 2.0 * s6);
+              flj_pair = 12.0 * eps * (s6 - s6 * s6) * inv_r2;
+            }
+            let qq = qi * pj.w;
+            var coulomb = krf2;
+            let u = min(r2 * ew_scale - 1.0, 1.0);
+            if (PME) { coulomb = estrin16(ef0, ef1, ef2, ef3, u); }
+            let fmag = flj_pair + qq * (coulomb - inv_r * inv_r2);
+            gradient += fmag * d;
+            if (COMPUTE_ENERGY) {
+              e_lj += el_pair;
+              if (PME) {
+                e_rf += qq * (inv_r - estrin16(tc.ewald_energy[0], tc.ewald_energy[1],
+                                               tc.ewald_energy[2], tc.ewald_energy[3], u));
+              } else {
+                e_rf += qq * (inv_r + tc.rf.x * r2 - tc.rf.y);
+              }
+              let w = -fmag * r2;
+              virial += w;
+              if ((bitcast<u32>(ai.w) & 0x3fffffffu) != (bitcast<u32>(qj.w) & 0x3fffffffu)) {
+                pair_virial += w;
+              }
+              evaluated += 1.0;
+            }
           }
         }
       }
@@ -968,12 +1031,40 @@ fn bonded_terms(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocati
     if (r2 <= tc.box_.w * tc.box_.w) {
       let inv_r2 = 1.0 / r2;
       let inv_r = inverseSqrt(r2);
-      let s2 = e1.x * e1.x * inv_r2;
-      let s6 = s2 * s2 * s2;
-      let fmag = 12.0 * e0.w * (s6 - s6 * s6) * inv_r2 - e0.z * inv_r * inv_r2;
-      add_gradient(a, fmag * d);
-      add_gradient(b, -fmag * d);
-      energy2 = vec4<f32>(e0.w * (s6 * s6 - 2.0 * s6), e0.z * inv_r, 2.0, -fmag * r2);
+      var el_pair = 0.0;
+      var flj_pair = 0.0;
+      var skip_ab = false;
+      if (ALCHEMICAL) {
+        let ra = u32(e1.y);
+        let rb = u32(e1.z);
+        if ((ra == 1u && rb == 2u) || (ra == 2u && rb == 1u)) {
+          skip_ab = true;
+        } else if ((ra == 1u && rb == 0u) || (ra == 0u && rb == 1u)) {
+          let sc = pair_softcore_lj(r2, e1.x, e0.w, tc.box_.x, tc.box_.z);
+          el_pair = sc.x;
+          flj_pair = sc.y;
+        } else if ((ra == 2u && rb == 0u) || (ra == 0u && rb == 2u)) {
+          let sc = pair_softcore_lj(r2, e1.x, e0.w, tc.box_.y, tc.box_.z);
+          el_pair = sc.x;
+          flj_pair = sc.y;
+        } else {
+          let s2 = e1.x * e1.x * inv_r2;
+          let s6 = s2 * s2 * s2;
+          el_pair = e0.w * (s6 * s6 - 2.0 * s6);
+          flj_pair = 12.0 * e0.w * (s6 - s6 * s6) * inv_r2;
+        }
+      } else {
+        let s2 = e1.x * e1.x * inv_r2;
+        let s6 = s2 * s2 * s2;
+        el_pair = e0.w * (s6 * s6 - 2.0 * s6);
+        flj_pair = 12.0 * e0.w * (s6 - s6 * s6) * inv_r2;
+      }
+      if (!skip_ab) {
+        let fmag = flj_pair - e0.z * inv_r * inv_r2;
+        add_gradient(a, fmag * d);
+        add_gradient(b, -fmag * d);
+        energy2 = vec4<f32>(el_pair, e0.z * inv_r, 2.0, -fmag * r2);
+      }
     }
   } else if (index < exceptions + bonds) {
     let t = terms[tc.offsets.x + index - exceptions];
@@ -1045,14 +1136,30 @@ fn bonded_terms(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocati
     let t = terms[tc.ewald_terms.z + index - exceptions - bonds - angles - torsions];
     let a = u32(t.x);
     let b = u32(t.y);
-    let d = bcoords[bc_at(a)].xyz - bcoords[bc_at(b)].xyz;
+    var d = bcoords[bc_at(a)].xyz - bcoords[bc_at(b)].xyz;
+    if (ALCHEMICAL && bitcast<u32>(bcoords[bc_at(a)].w) != bitcast<u32>(bcoords[bc_at(b)].w)) {
+      d = min_image(position(a) - position(b));
+    }
     let r2 = dot(d, d);
-    let u = min(r2 * tc.ewald.x - 1.0, 1.0);
-    let g = t.z * estrin16(tc.ewald_force[0], tc.ewald_force[1], tc.ewald_force[2], tc.ewald_force[3], u);
-    add_gradient(a, g * d);
-    add_gradient(b, -g * d);
-    energy2 = vec4<f32>(0.0, -t.z * estrin16(tc.ewald_energy[0], tc.ewald_energy[1],
-                                              tc.ewald_energy[2], tc.ewald_energy[3], u), 0.0, -g * r2);
+    if (ALCHEMICAL && r2 > tc.box_.w * tc.box_.w) {
+      let r = max(sqrt(r2), 1e-6);
+      let inv_r = 1.0 / r;
+      let alpha = tc.ewald.y;
+      let ar = alpha * r;
+      let erf_ar = 1.0 - erfc_as(ar);
+      // E = -qq erf(alpha r)/r; dE/dr / r = qq * (erf(ar)/r^3 - (2 alpha / sqrt(pi)) exp(-ar^2) / r^2)
+      let g = t.z * (erf_ar * inv_r * inv_r * inv_r - 1.128379167 * alpha * exp(-ar * ar) * inv_r * inv_r);
+      add_gradient(a, g * d);
+      add_gradient(b, -g * d);
+      energy2 = vec4<f32>(0.0, -t.z * erf_ar * inv_r, 0.0, -g * r2);
+    } else {
+      let u = min(r2 * tc.ewald.x - 1.0, 1.0);
+      let g = t.z * estrin16(tc.ewald_force[0], tc.ewald_force[1], tc.ewald_force[2], tc.ewald_force[3], u);
+      add_gradient(a, g * d);
+      add_gradient(b, -g * d);
+      energy2 = vec4<f32>(0.0, -t.z * estrin16(tc.ewald_energy[0], tc.ewald_energy[1],
+                                                tc.ewald_energy[2], tc.ewald_energy[3], u), 0.0, -g * r2);
+    }
   }
   if (COMPUTE_ENERGY) {
     bonded_red[lid] = energy;

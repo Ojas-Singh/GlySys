@@ -382,6 +382,118 @@ impl ParameterizedSystem {
         self.system.box_angstrom
     }
 
+    /// Set the orthorhombic periodic box dimensions (Å).
+    pub fn set_box_angstrom(&mut self, box_angstrom: [f64; 3]) -> Result<()> {
+        if !box_angstrom.iter().all(|v| v.is_finite() && *v >= 0.0) {
+            return Err(BuildError::InvalidOption(
+                "box_angstrom must be finite and non-negative".into(),
+            ));
+        }
+        self.system.box_angstrom = box_angstrom;
+        self.report.box_angstrom = box_angstrom;
+        Ok(())
+    }
+
+    /// Graft the unique side-chain atoms of `other` (atoms in `other_sc`) onto
+    /// `self` at `wt_ca` (replacing bond/angle/dihedral references to `other_ca`
+    /// with `wt_ca`, and optionally mapping `other_n`/`other_c`/`other_ha` to
+    /// `wt_n`/`wt_c`/`wt_ha` for proper torsions). Cross-state terms involving
+    /// `StateA` side-chain atoms are NOT created. Returns the newly added atom
+    /// indices in `self`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn graft_sidechain(
+        &mut self,
+        other: &Self,
+        other_sc: &[usize],
+        backbone_map: &[(usize, usize)],
+        wt_res_idx: usize,
+        wt_sc: &[usize],
+    ) -> Result<Vec<usize>> {
+        let mut idx_map = std::collections::HashMap::<usize, usize>::new();
+        for &(o_bb, w_bb) in backbone_map {
+            idx_map.insert(o_bb, w_bb);
+        }
+        let b_set: BTreeSet<usize> = other_sc.iter().copied().collect();
+        let bb_set: BTreeSet<usize> = backbone_map.iter().map(|&(o, _)| o).collect();
+        let new_start = self.system.atoms.len();
+        let mut added = Vec::with_capacity(other_sc.len());
+        for &oi in other_sc {
+            let ni = self.system.atoms.len();
+            idx_map.insert(oi, ni);
+            added.push(ni);
+            let mut atom = other.system.atoms[oi].clone();
+            atom.residue = wt_res_idx;
+            self.system.atoms.push(atom);
+            self.system.exclusions.push(BTreeSet::new());
+        }
+        // Only copy bonds, angles, dihedrals that touch at least one grafted atom
+        // and whose every endpoint is in `b_set U bb_set`.
+        let touches_b = |xs: &[usize]| xs.iter().any(|x| b_set.contains(x));
+        let all_mapped = |xs: &[usize]| xs.iter().all(|x| b_set.contains(x) || bb_set.contains(x));
+        for b in &other.system.bonds {
+            if touches_b(&b.atoms) && all_mapped(&b.atoms) {
+                self.system.bonds.push(Bond {
+                    atoms: [idx_map[&b.atoms[0]], idx_map[&b.atoms[1]]],
+                    ..*b
+                });
+            }
+        }
+        for a in &other.system.angles {
+            if touches_b(&a.atoms) && all_mapped(&a.atoms) {
+                self.system.angles.push(Angle {
+                    atoms: [
+                        idx_map[&a.atoms[0]],
+                        idx_map[&a.atoms[1]],
+                        idx_map[&a.atoms[2]],
+                    ],
+                    ..*a
+                });
+            }
+        }
+        for d in &other.system.dihedrals {
+            if touches_b(&d.atoms) && all_mapped(&d.atoms) {
+                self.system.dihedrals.push(Dihedral {
+                    atoms: [
+                        idx_map[&d.atoms[0]],
+                        idx_map[&d.atoms[1]],
+                        idx_map[&d.atoms[2]],
+                        idx_map[&d.atoms[3]],
+                    ],
+                    ..*d
+                });
+            }
+        }
+        // Copy internal + backbone exclusions touching `b_set`
+        for &oi in other_sc {
+            let ni = idx_map[&oi];
+            for &oj in &other.system.exclusions[oi] {
+                if let Some(&nj) = idx_map.get(&oj) {
+                    if ni != nj {
+                        self.system.exclusions[ni].insert(nj);
+                        self.system.exclusions[nj].insert(ni);
+                    }
+                }
+            }
+        }
+        // Add mutual (StateA, StateB) exclusions
+        for &wa in wt_sc {
+            for &nb in &added {
+                if wa != nb {
+                    self.system.exclusions[wa].insert(nb);
+                    self.system.exclusions[nb].insert(wa);
+                }
+            }
+        }
+        // Keep new grafted atoms inside the solute slice and update report counts
+        self.system.solute_atom_count = self.system.atoms.len();
+        self.report.total_atoms = self.system.atoms.len();
+        let sum_q: f64 = self.system.atoms.iter().map(|a| a.charge).sum();
+        self.report.solute_charge = sum_q;
+        self.report.total_charge = sum_q;
+        let _ = new_start;
+        Ok(added)
+    }
+
     /// Atoms of the solute: they come first, before the water and ions that
     /// solvation added.
     pub fn solute_atom_count(&self) -> usize {
@@ -514,6 +626,72 @@ impl ParameterizedSystem {
             atom.charge = 0.0;
         }
         neutral
+    }
+
+    /// Add symmetric nonbonded exclusions between atom pairs (used by dual-topology
+    /// alchemical builders to decouple unique `StateA` and `StateB` atoms).
+    pub fn add_exclusions(&mut self, pairs: &[(usize, usize)]) -> Result<()> {
+        let n = self.system.atoms.len();
+        for &(a, b) in pairs {
+            if a >= n || b >= n {
+                return Err(BuildError::InvalidOption(format!(
+                    "exclusion pair ({a}, {b}) out of range for {n} atoms"
+                )));
+            }
+            if a != b {
+                self.system.exclusions[a].insert(b);
+                self.system.exclusions[b].insert(a);
+            }
+        }
+        Ok(())
+    }
+
+    /// Append a harmonic bond term (force kcal/mol/Å², equilibrium length Å).
+    /// Note: does not modify exclusions or angle/dihedral lists; intended for
+    /// alchemical dual-topology grafting or overlay restraints.
+    pub fn add_bond(&mut self, a: usize, b: usize, force: f64, length: f64) -> Result<()> {
+        let n = self.system.atoms.len();
+        if a >= n || b >= n || a == b {
+            return Err(BuildError::InvalidOption(format!(
+                "bond pair ({a}, {b}) invalid for {n} atoms"
+            )));
+        }
+        if !force.is_finite() || force < 0.0 || !length.is_finite() || length < 0.0 {
+            return Err(BuildError::InvalidOption(
+                "bond force and length must be finite and non-negative".into(),
+            ));
+        }
+        self.system.bonds.push(Bond {
+            atoms: [a, b],
+            force,
+            length,
+        });
+        Ok(())
+    }
+
+    /// Replace every atom's partial charge (in units of e) while preserving
+    /// topology, updating the report's solute/total charge summaries.
+    pub fn set_charges(&mut self, charges: &[f64]) -> Result<()> {
+        if charges.len() != self.system.atoms.len() {
+            return Err(BuildError::InvalidOption(format!(
+                "expected {} charges, received {}",
+                self.system.atoms.len(),
+                charges.len()
+            )));
+        }
+        if charges.iter().any(|q| !q.is_finite()) {
+            return Err(BuildError::InvalidOption(
+                "charges must contain only finite values".into(),
+            ));
+        }
+        let mut sum = 0.0;
+        for (atom, &q) in self.system.atoms.iter_mut().zip(charges) {
+            atom.charge = q;
+            sum += q;
+        }
+        self.report.solute_charge = sum;
+        self.report.total_charge = sum;
+        Ok(())
     }
 
     /// A system made of only the listed atoms, with every bond, angle,
@@ -651,6 +829,152 @@ impl ParameterizedSystem {
         report.density_g_ml = None;
         Ok(Self {
             system: sub,
+            report,
+            metadata: self.metadata.clone(),
+        })
+    }
+
+    /// Concatenate two non-covalently bound systems in `O(self + other)` by
+    /// offsetting `other`'s atom, residue, component, and CMAP-grid indices.
+    /// No bonds, exclusions, or 1-4 pairs are added between `self` and `other`.
+    pub fn concat_disjoint(&self, other: &Self) -> crate::Result<Self> {
+        let a = &self.system;
+        let b = &other.system;
+        let atom_off = a.atoms.len();
+        let res_off = a.residues.len();
+        let comp_off = a
+            .residues
+            .iter()
+            .map(|r| r.component + 1)
+            .max()
+            .unwrap_or(0);
+        let grid_off = a.cmap_grids.len();
+
+        let mut atoms = Vec::with_capacity(atom_off + b.atoms.len());
+        atoms.extend(a.atoms.iter().cloned());
+        atoms.extend(b.atoms.iter().map(|atom| {
+            let mut copy = atom.clone();
+            copy.residue += res_off;
+            copy
+        }));
+
+        let mut residues = Vec::with_capacity(res_off + b.residues.len());
+        residues.extend(a.residues.iter().cloned());
+        residues.extend(b.residues.iter().map(|res| {
+            let mut copy = res.clone();
+            copy.first_atom += atom_off;
+            copy.component += comp_off;
+            copy
+        }));
+
+        let mut bonds = Vec::with_capacity(a.bonds.len() + b.bonds.len());
+        bonds.extend_from_slice(&a.bonds);
+        bonds.extend(b.bonds.iter().map(|bond| Bond {
+            atoms: [bond.atoms[0] + atom_off, bond.atoms[1] + atom_off],
+            ..*bond
+        }));
+
+        let mut angles = Vec::with_capacity(a.angles.len() + b.angles.len());
+        angles.extend_from_slice(&a.angles);
+        angles.extend(b.angles.iter().map(|angle| Angle {
+            atoms: [
+                angle.atoms[0] + atom_off,
+                angle.atoms[1] + atom_off,
+                angle.atoms[2] + atom_off,
+            ],
+            ..*angle
+        }));
+
+        let mut dihedrals = Vec::with_capacity(a.dihedrals.len() + b.dihedrals.len());
+        dihedrals.extend_from_slice(&a.dihedrals);
+        dihedrals.extend(b.dihedrals.iter().map(|d| Dihedral {
+            atoms: [
+                d.atoms[0] + atom_off,
+                d.atoms[1] + atom_off,
+                d.atoms[2] + atom_off,
+                d.atoms[3] + atom_off,
+            ],
+            ..*d
+        }));
+
+        let mut exclusions = Vec::with_capacity(atom_off + b.exclusions.len());
+        exclusions.extend(a.exclusions.iter().cloned());
+        exclusions.extend(
+            b.exclusions
+                .iter()
+                .map(|set| set.iter().map(|&idx| idx + atom_off).collect::<BTreeSet<_>>()),
+        );
+
+        let mut cmaps = Vec::with_capacity(a.cmaps.len() + b.cmaps.len());
+        cmaps.extend_from_slice(&a.cmaps);
+        cmaps.extend(b.cmaps.iter().map(|c| Cmap {
+            atoms: [
+                c.atoms[0] + atom_off,
+                c.atoms[1] + atom_off,
+                c.atoms[2] + atom_off,
+                c.atoms[3] + atom_off,
+                c.atoms[4] + atom_off,
+            ],
+            grid: c.grid + grid_off,
+        }));
+
+        let mut cmap_grids = Vec::with_capacity(grid_off + b.cmap_grids.len());
+        cmap_grids.extend(a.cmap_grids.iter().cloned());
+        cmap_grids.extend(b.cmap_grids.iter().cloned());
+
+        let mut virtual_sites = Vec::with_capacity(a.virtual_sites.len() + b.virtual_sites.len());
+        virtual_sites.extend_from_slice(&a.virtual_sites);
+        virtual_sites.extend(b.virtual_sites.iter().map(|vs| VirtualSite {
+            site: vs.site + atom_off,
+            atoms: [
+                vs.atoms[0] + atom_off,
+                vs.atoms[1] + atom_off,
+                vs.atoms[2] + atom_off,
+            ],
+            ..*vs
+        }));
+
+        let component_count = residues
+            .iter()
+            .map(|r| r.component + 1)
+            .max()
+            .unwrap_or(0);
+        let merged = System {
+            atoms,
+            residues,
+            bonds,
+            angles,
+            dihedrals,
+            exclusions,
+            box_angstrom: [0.0; 3],
+            component_count,
+            solute_atom_count: atom_off + b.atoms.len(),
+            water_residue_count: a.water_residue_count + b.water_residue_count,
+            sodium_count: a.sodium_count + b.sodium_count,
+            chloride_count: a.chloride_count + b.chloride_count,
+            calcium_count: a.calcium_count + b.calcium_count,
+            magnesium_count: a.magnesium_count + b.magnesium_count,
+            cmaps,
+            cmap_grids,
+            virtual_sites,
+        };
+        let mut report = self.report.clone();
+        report.output_sha256.clear();
+        report.total_atoms = merged.atoms.len();
+        report.residues = merged.residues.len();
+        report.waters = self.report.waters + other.report.waters;
+        report.sodium_ions = self.report.sodium_ions + other.report.sodium_ions;
+        report.chloride_ions = self.report.chloride_ions + other.report.chloride_ions;
+        report.calcium_ions = self.report.calcium_ions + other.report.calcium_ions;
+        report.magnesium_ions = self.report.magnesium_ions + other.report.magnesium_ions;
+        report.solute_charge = merged.atoms.iter().map(|atom| atom.charge).sum();
+        report.total_charge = report.solute_charge;
+        report.box_angstrom = [0.0; 3];
+        report.closest_contact = None;
+        report.closest_heavy_atom_contact = None;
+        report.density_g_ml = None;
+        Ok(Self {
+            system: merged,
             report,
             metadata: self.metadata.clone(),
         })
