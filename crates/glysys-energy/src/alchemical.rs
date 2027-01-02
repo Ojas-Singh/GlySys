@@ -111,6 +111,191 @@ impl AlchemicalLambda {
         }
         out
     }
+
+    /// Adaptive staged schedule for charge-changing perturbations (`|q_a_net - q_b_net| >= 0.5`):
+    /// uses 16 electrostatic windows on any leg carrying net charge (`n_qa`/`n_qb = 16`, else `4`)
+    /// and 11 soft-core vdW swap windows (`32` total for `|Δq|=1`), preventing overlap collapse when
+    /// discharging a formal charge + bulk counterion. Delegates to [`Self::staged_schedule`] when `|Δq| == 0`.
+    pub fn staged_schedule_adaptive(
+        base_windows: usize,
+        alpha_sc: f64,
+        q_a_net: f64,
+        q_b_net: f64,
+    ) -> Vec<Self> {
+        if (q_a_net - q_b_net).abs() < 0.5 {
+            return Self::staged_schedule(base_windows, alpha_sc);
+        }
+        let n_qa: usize = if q_a_net.abs() >= 0.5 { 16 } else { 4 };
+        let n_qb: usize = if q_b_net.abs() >= 0.5 { 16 } else { 4 };
+        let n_v: usize = 11;
+        let mut out = Vec::with_capacity(n_qa + n_v + n_qb + 1);
+        for k in 0..=n_qa {
+            let ea = 1.0 - (k as f64 / n_qa as f64);
+            out.push(Self {
+                elec_a: ea,
+                vdw_a: 1.0,
+                elec_b: 0.0,
+                vdw_b: 0.0,
+                core_mix: 0.0,
+                alpha_sc,
+            });
+        }
+        for k in 1..=n_v {
+            let s = k as f64 / n_v as f64;
+            out.push(Self {
+                elec_a: 0.0,
+                vdw_a: 1.0 - s,
+                elec_b: 0.0,
+                vdw_b: s,
+                core_mix: s,
+                alpha_sc,
+            });
+        }
+        for k in 1..=n_qb {
+            let eb = k as f64 / n_qb as f64;
+            out.push(Self {
+                elec_a: 0.0,
+                vdw_a: 0.0,
+                elec_b: eb,
+                vdw_b: 1.0,
+                core_mix: 1.0,
+                alpha_sc,
+            });
+        }
+        out
+    }
+
+    /// Staged dual-glycan epimer schedule (`32` windows): 10 discharging windows on State A,
+    /// 11 soft-core vdW swap windows, and 10 charging windows on State B (halves per-step `ΔF`).
+    pub fn staged_schedule_epimer(alpha_sc: f64) -> Vec<Self> {
+        let n_qa: usize = 10;
+        let n_v: usize = 11;
+        let n_qb: usize = 10;
+        let mut out = Vec::with_capacity(n_qa + n_v + n_qb + 1);
+        for k in 0..=n_qa {
+            let ea = 1.0 - (k as f64 / n_qa as f64);
+            out.push(Self {
+                elec_a: ea,
+                vdw_a: 1.0,
+                elec_b: 0.0,
+                vdw_b: 0.0,
+                core_mix: 0.0,
+                alpha_sc,
+            });
+        }
+        for k in 1..=n_v {
+            let s = k as f64 / n_v as f64;
+            out.push(Self {
+                elec_a: 0.0,
+                vdw_a: 1.0 - s,
+                elec_b: 0.0,
+                vdw_b: s,
+                core_mix: s,
+                alpha_sc,
+            });
+        }
+        for k in 1..=n_qb {
+            let eb = k as f64 / n_qb as f64;
+            out.push(Self {
+                elec_a: 0.0,
+                vdw_a: 0.0,
+                elec_b: eb,
+                vdw_b: 1.0,
+                core_mix: 1.0,
+                alpha_sc,
+            });
+        }
+        out
+    }
+}
+
+/// Li-Merz (2014, TIP3P) 12-6-4 polarizable ion `C4(M2+, H2O)` coefficients (`kcal/mol * A^4`)
+/// and Amber/Li-Merz atomic polarizability ratios `alpha_j / alpha_H2O` (`alpha_H2O = 1.444 A^3`).
+pub fn atom_c4_params(system: &ParameterizedSystem) -> Vec<[f64; 2]> {
+    const ALPHA_H2O: f64 = 1.444;
+    let residues = system.residues();
+    system
+        .atoms()
+        .iter()
+        .map(|a| {
+            let elem = a.element();
+            let c4_metal = match elem {
+                20 => 232.0, // Ca2+
+                12 => 302.0, // Mg2+
+                25 => 269.0, // Mn2+
+                30 => 310.0, // Zn2+
+                _ => 0.0,
+            };
+            let res_name = residues[a.residue_index()].name();
+            let alpha_ratio = match elem {
+                8 => {
+                    if matches!(res_name, "WAT" | "HOH" | "TIP3") {
+                        1.0
+                    } else if a.charge() < -0.65 {
+                        0.95 / ALPHA_H2O
+                    } else {
+                        0.602 / ALPHA_H2O
+                    }
+                }
+                7 => 0.964 / ALPHA_H2O,
+                6 => 1.061 / ALPHA_H2O,
+                16 => 2.900 / ALPHA_H2O,
+                15 => 1.538 / ALPHA_H2O,
+                _ => 0.0,
+            };
+            [c4_metal, alpha_ratio]
+        })
+        .collect()
+}
+
+/// True if `system` contains any divalent metal ion parameterized for Li-Merz 12-6-4 (`Mg/Ca/Mn/Zn`).
+pub fn has_divalent_metal(system: &ParameterizedSystem) -> bool {
+    system
+        .atoms()
+        .iter()
+        .any(|a| matches!(a.element(), 12 | 20 | 25 | 30))
+}
+
+/// Shifted-cutoff 12-6-4 `-C4 * (r^-4 - rc^-4)` term (standard or soft-core scaled by `lam_vdw`).
+/// Returns `(energy, force_factor)` where `grad_i = force_factor * (r_i - r_j)`.
+#[inline]
+pub fn c4_pair(
+    r2: f64,
+    cutoff: f64,
+    r_min: f64,
+    c4_ij: f64,
+    lambda_vdw: f64,
+    alpha_sc: f64,
+    softcore: bool,
+) -> (f64, f64) {
+    if c4_ij <= 0.0 || lambda_vdw == 0.0 {
+        return (0.0, 0.0);
+    }
+    let r2_safe = r2.max(1.0e-12);
+    let rc2 = cutoff * cutoff;
+    if !softcore || lambda_vdw >= 1.0 {
+        let inv_r2 = 1.0 / r2_safe;
+        let inv_r4 = inv_r2 * inv_r2;
+        let inv_rc4 = 1.0 / (rc2 * rc2);
+        let energy = -lambda_vdw * c4_ij * (inv_r4 - inv_rc4);
+        let force_factor = 4.0 * lambda_vdw * c4_ij * inv_r4 * inv_r2;
+        (energy, force_factor)
+    } else {
+        let r_min2 = r_min * r_min;
+        let r_min6 = r_min2 * r_min2 * r_min2;
+        let s6 = 0.5 * r_min6 * alpha_sc * (1.0 - lambda_vdw);
+        let r4 = r2_safe * r2_safe;
+        let r6 = r4 * r2_safe;
+        let rc6 = rc2 * rc2 * rc2;
+        let reff6 = (s6 + r6).max(1.0e-18);
+        let rceff6 = (s6 + rc6).max(1.0e-18);
+        let inv_reff2 = reff6.powf(-1.0 / 3.0);
+        let inv_reff4 = inv_reff2 * inv_reff2;
+        let inv_rceff4 = rceff6.powf(-2.0 / 3.0);
+        let energy = -lambda_vdw * c4_ij * (inv_reff4 - inv_rceff4);
+        let force_factor = 4.0 * lambda_vdw * c4_ij * r4 * inv_reff4 * inv_reff4 * inv_reff2;
+        (energy, force_factor)
+    }
 }
 
 /// Per-atom alchemical specification bound to a prepared `ParameterizedSystem`.
@@ -215,9 +400,41 @@ pub fn evaluate_alchemical_cpu(
     restraints: &[(usize, Vec3, f64)],
     dist_restraints: &[(usize, usize, f64, f64)],
 ) -> Result<(f64, Vec<Vec3>)> {
+    evaluate_alchemical_cpu_with_c4(
+        system,
+        coords,
+        spec,
+        lambda,
+        box_vec,
+        pme_cutoff,
+        restraints,
+        dist_restraints,
+        false,
+    )
+}
+
+/// Same as [`evaluate_alchemical_cpu`], optionally adding Li-Merz 12-6-4 polarizable ion terms
+/// (shifted to zero at `pme_cutoff`).
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_alchemical_cpu_with_c4(
+    system: &ParameterizedSystem,
+    coords: &[Vec3],
+    spec: &AlchemicalSpec,
+    lambda: &AlchemicalLambda,
+    box_vec: Option<BoxVectors>,
+    pme_cutoff: Option<f64>,
+    restraints: &[(usize, Vec3, f64)],
+    dist_restraints: &[(usize, usize, f64, f64)],
+    enable_c4: bool,
+) -> Result<(f64, Vec<Vec3>)> {
     spec.validate(system)?;
     let n = system.atom_count();
     let atoms = system.atoms();
+    let c4 = if enable_c4 {
+        Some(atom_c4_params(system))
+    } else {
+        None
+    };
     let q_eff = spec.effective_charges(lambda);
     let mut grad = vec![Vec3 { x: 0.0, y: 0.0, z: 0.0 }; n];
     let mut energy = 0.0_f64;
@@ -391,6 +608,16 @@ pub fn evaluate_alchemical_cpu(
             } else {
                 (0.0, 0.0)
             };
+            let (e_c4, f_c4) = if let (Some(c4_tab), Some(rc)) = (&c4, pme_cutoff) {
+                if scale.is_none() {
+                    let c4_ij = c4_tab[i][0] * c4_tab[j][1] + c4_tab[j][0] * c4_tab[i][1];
+                    c4_pair(r2, rc, r_min, c4_ij, lam_lj, lambda.alpha_sc, is_sc)
+                } else {
+                    (0.0, 0.0)
+                }
+            } else {
+                (0.0, 0.0)
+            };
             let qq = COULOMB * q_eff[i] * q_eff[j] / scee;
             let (e_c, f_c) = if let Some((_, alpha, _, _)) = &pme_info {
                 if qq == 0.0 {
@@ -412,8 +639,8 @@ pub fn evaluate_alchemical_cpu(
             } else {
                 (qq / r, -qq / (r * r * r))
             };
-            energy += e_lj + e_c;
-            let ff = f_lj + f_c;
+            energy += e_lj + e_c4 + e_c;
+            let ff = f_lj + f_c4 + f_c;
             grad[i].x += ff * delta.x;
             grad[i].y += ff * delta.y;
             grad[i].z += ff * delta.z;
@@ -656,5 +883,40 @@ END
                 );
             }
         }
+    }
+
+    #[test]
+    fn cpu_c4_standard_and_softcore_finite_difference_gradients() {
+        let h = 1.0e-5;
+        let rc = 9.0;
+        let r_min = 3.1;
+        let c4 = 232.0 * (0.602 / 1.444);
+        for (r, lam, sc) in [
+            (2.4_f64, 1.0, false),
+            (3.5, 1.0, true),
+            (1.2, 0.5, true),
+            (2.8, 0.25, true),
+            (5.5, 0.75, true),
+        ] {
+            let (e0, ff) = c4_pair(r * r, rc, r_min, c4, lam, 0.5, sc);
+            let (ep, _) = c4_pair((r + h) * (r + h), rc, r_min, c4, lam, 0.5, sc);
+            let (em, _) = c4_pair((r - h) * (r - h), rc, r_min, c4, lam, 0.5, sc);
+            let fd = (ep - em) / (2.0 * h);
+            let grad = ff * r;
+            assert!(e0.is_finite());
+            assert!(
+                (fd - grad).abs() < 1.0e-5,
+                "c4 FD mismatch r={r} lam={lam} sc={sc}: fd={fd:.6e} grad={grad:.6e}"
+            );
+        }
+        // Check cutoff shift vanishes exactly at r = rc
+        let (ec, _) = c4_pair(rc * rc, rc, r_min, c4, 0.6, 0.5, true);
+        assert!(ec.abs() < 1.0e-12, "cutoff shift ec={ec}");
+        let sched = AlchemicalLambda::staged_schedule_adaptive(21, 0.5, -1.0, 0.0);
+        assert_eq!(sched.len(), 32);
+        let sched_epi = AlchemicalLambda::staged_schedule_epimer(0.5);
+        assert_eq!(sched_epi.len(), 32);
+        let sched0 = AlchemicalLambda::staged_schedule_adaptive(21, 0.5, 0.0, 0.0);
+        assert_eq!(sched0.len(), 21);
     }
 }

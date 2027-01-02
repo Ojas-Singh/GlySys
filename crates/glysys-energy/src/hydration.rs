@@ -318,6 +318,80 @@ impl PhysicalProbe {
         );
         Ok(Self { atoms, fingerprint })
     }
+    /// Local-shell probe centered on `center` within `radius` (Å), reading positions from `coords`.
+    /// When `allow_metals` is true, parameterized divalent metals (`Mg/Ca/Mn/Zn/Fe/Co/Ni/Cu`) are
+    /// included so lectin calcium-binding sites can be hydrated accurately.
+    pub fn new_local_shell(
+        system: &ParameterizedSystem,
+        coords: &[Vec3],
+        center: Vec3,
+        radius: f64,
+        allow_metals: bool,
+    ) -> Result<Self> {
+        if coords.len() != system.atom_count() || !radius.is_finite() || radius <= 0.0 {
+            return Err(invalid("invalid local-shell hydration inputs"));
+        }
+        let r2_cut = radius * radius;
+        let residues = system.residues();
+        let atoms: Vec<ProbeAtom> = system
+            .atoms()
+            .iter()
+            .enumerate()
+            .filter(|&(i, a)| {
+                let elem = a.element();
+                let elem_ok = matches!(elem, 1 | 6 | 7 | 8 | 9 | 15 | 16 | 17 | 35 | 53)
+                    || (allow_metals && matches!(elem, 12 | 20 | 25 | 26 | 27 | 28 | 29 | 30));
+                if !elem_ok {
+                    return false;
+                }
+                if matches!(residues[a.residue_index()].name(), "HOH" | "WAT" | "TIP3") {
+                    return false;
+                }
+                distance2(coords[i], center) <= r2_cut
+            })
+            .map(|(i, a)| ProbeAtom {
+                position: coords[i],
+                charge: a.charge(),
+                radius: a.lennard_jones_radius(),
+                epsilon: a.lennard_jones_epsilon(),
+            })
+            .collect();
+        if atoms.is_empty()
+            || atoms.iter().any(|a| {
+                !finite(a.position)
+                    || !a.charge.is_finite()
+                    || !a.radius.is_finite()
+                    || a.radius < 0.
+                    || !a.epsilon.is_finite()
+                    || a.epsilon < 0.
+            })
+        {
+            return Err(invalid("invalid local-shell receptor parameters"));
+        }
+        let fingerprint = format!(
+            "{:x}",
+            Sha256::digest(format!("{GC_MODEL_VERSION}:shell:{atoms:?}").as_bytes())
+        );
+        Ok(Self { atoms, fingerprint })
+    }
+
+    /// Run CPU grand-canonical-lite pocket hydration (`gc-water-v1`) on a bounded box.
+    pub fn predict_gc(&self, request: &HydrationRequest) -> Result<HydrationField> {
+        let dims = Self::dimensions(request)?;
+        let total = dims.iter().product::<usize>();
+        let mut candidates = Vec::new();
+        for i in 0..total {
+            let best = Self::poses(request, dims, i)
+                .into_iter()
+                .filter_map(|p| self.score(p, request.cutoff).map(|e| (p, e)))
+                .min_by(|a, b| a.1.total().total_cmp(&b.1.total()));
+            if let Some(cand) = best {
+                candidates.push(cand);
+            }
+        }
+        self.finish_tiled_gc(request, dims, Vec::new(), candidates, "cpu")
+    }
+
     /// Pair energy only, dielectric 1. No solvent free-energy interpretation.
     pub fn score(&self, pose: WaterPose, cutoff: Option<f64>) -> Option<ProbeScore> {
         let mut score = ProbeScore {
@@ -1500,5 +1574,55 @@ END\n";
         let field = probe.finish_tiled(&request, [3, 1, 1], tiles, Vec::new(), "cpu");
         assert_eq!(field.probe_energy, vec![Some(-1.), None, Some(-2.)]);
         assert!(field.sites.is_empty());
+    }
+
+    #[test]
+    fn local_shell_allows_calcium_and_predict_gc_is_deterministic() {
+        let pdb = "\
+ATOM      1  N   ALA A   1       0.000   0.000   0.000  1.00  0.00           N
+ATOM      2  CA  ALA A   1       1.458   0.000   0.000  1.00  0.00           C
+ATOM      3  C   ALA A   1       2.009   1.420   0.000  1.00  0.00           C
+ATOM      4  O   ALA A   1       1.251   2.390   0.000  1.00  0.00           O
+ATOM      5  CB  ALA A   1       1.988  -0.730  -1.252  1.00  0.00           C
+TER
+HETATM    6 CA    CA B   1       3.800   0.000   0.000  1.00  0.00          CA
+END
+";
+        let sys = glysys::SystemBuilder::new(glysys::BuildOptions {
+            add_water: false,
+            add_ions: false,
+            repair: true,
+            lone_residues: true,
+            ..glysys::BuildOptions::default()
+        })
+        .unwrap()
+        .prepare_pdb_str(pdb)
+        .unwrap();
+        let coords = sys.coordinates();
+        let p_ca = PhysicalProbe::new_local_shell(
+            &sys,
+            &coords,
+            Vec3 { x: 2.0, y: 0.0, z: 0.0 },
+            12.0,
+            true,
+        )
+        .unwrap();
+        assert!(p_ca.atoms.iter().any(|a| a.charge > 1.5));
+        let req = HydrationRequest {
+            minimum: Vec3 { x: -2.0, y: -3.0, z: -3.0 },
+            maximum: Vec3 { x: 6.0, y: 3.0, z: 3.0 },
+            spacing: 1.5,
+            orientations: 24,
+            max_sites: 16,
+            cutoff: Some(8.0),
+            method: Some("gc".into()),
+            chemical_potential: Some(-6.0),
+            gc_steps: Some(2_000),
+            gc_seed: Some(7),
+        };
+        let f1 = p_ca.predict_gc(&req).unwrap();
+        let f2 = p_ca.predict_gc(&req).unwrap();
+        assert_eq!(f1.sites.len(), f2.sites.len());
+        assert!(!f1.sites.is_empty());
     }
 }

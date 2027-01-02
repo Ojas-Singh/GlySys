@@ -617,6 +617,69 @@ pub fn build_protein_mutation_hybrid_with_overlay(
             let ex_ion: Vec<(usize, usize)> = b_set.iter().map(|&bi| (ion_idx, bi)).collect();
             full.add_exclusions(&ex_ion)
                 .map_err(|e| Error::Invalid(e.to_string()))?;
+            // Localize the co-alchemical counterion with 3 harmonic bonds (k = 0.5 kcal/mol/A^2)
+            // to 3 well-separated protein CA atoms (>= 14 A from mutation CA, strictly excluding
+            // ligand chains so holo and apo legs share identical anchors for clean cancellation).
+            let mut ca_candidates: Vec<(i32, String, usize, f64)> = full
+                .residues()
+                .iter()
+                .filter(|r| {
+                    r.chain() != "Z"
+                        && matches!(
+                            r.name(),
+                            "ALA" | "ARG" | "ASN" | "ASP" | "CYS" | "CYX" | "GLN" | "GLU"
+                                | "GLY" | "HIS" | "HID" | "HIE" | "HIP" | "ILE" | "LEU"
+                                | "LYS" | "MET" | "PHE" | "PRO" | "SER" | "THR" | "TRP"
+                                | "TYR" | "VAL" | "ASH" | "GLH"
+                        )
+                })
+                .filter_map(|r| {
+                    let ca = r
+                        .atom_range()
+                        .find(|&i| full.atoms()[i].name() == "CA")?;
+                    let d_mut = dist2(full_coords[ca], wt_ca_pos).sqrt();
+                    if d_mut >= 14.0 {
+                        Some((r.number(), r.chain().to_string(), ca, d_mut))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            ca_candidates.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
+            let mut anchors: Vec<usize> = Vec::with_capacity(3);
+            if !ca_candidates.is_empty() {
+                // First anchor deterministic by residue order, then greedily maximize min separation.
+                let first = ca_candidates[ca_candidates.len() / 2].2;
+                anchors.push(first);
+                while anchors.len() < 3 && anchors.len() < ca_candidates.len() {
+                    let next = ca_candidates
+                        .iter()
+                        .map(|&(_, _, idx, _)| idx)
+                        .filter(|idx| !anchors.contains(idx))
+                        .max_by(|&a, &b| {
+                            let da = anchors
+                                .iter()
+                                .map(|&x| dist2(full_coords[a], full_coords[x]))
+                                .fold(f64::INFINITY, f64::min);
+                            let db = anchors
+                                .iter()
+                                .map(|&x| dist2(full_coords[b], full_coords[x]))
+                                .fold(f64::INFINITY, f64::min);
+                            da.total_cmp(&db)
+                        });
+                    if let Some(idx) = next {
+                        anchors.push(idx);
+                    } else {
+                        break;
+                    }
+                }
+            }
+            for anchor in anchors {
+                let d0 = bv.displacement(full_coords[ion_idx], full_coords[anchor]);
+                let r0 = (d0.x * d0.x + d0.y * d0.y + d0.z * d0.z).sqrt();
+                full.add_bond(ion_idx, anchor, 0.5, r0)
+                    .map_err(|e| Error::Invalid(e.to_string()))?;
+            }
             coalch_ion_atom = Some(ion_idx);
         } else {
             eprintln!(
