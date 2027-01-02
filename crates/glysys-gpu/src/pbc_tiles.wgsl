@@ -83,6 +83,44 @@ override COMPUTE_ENERGY: bool = false;
 override INCLUDE_CONSTRAINED: bool = true;
 override PME: bool = false;
 override ALCHEMICAL: bool = false;
+override HAS_C4: bool = false;
+
+fn pair_c4(
+  r2: f32,
+  cutoff2: f32,
+  sigma: f32,
+  c4_ij: f32,
+  lam: f32,
+  alpha_sc: f32,
+  softcore: bool,
+) -> vec2<f32> {
+  if (c4_ij <= 0.0 || lam == 0.0) {
+    return vec2<f32>(0.0, 0.0);
+  }
+  let r2s = max(r2, 1e-12);
+  if (!softcore || lam >= 1.0) {
+    let inv_r2 = 1.0 / r2s;
+    let inv_r4 = inv_r2 * inv_r2;
+    let inv_rc4 = 1.0 / (cutoff2 * cutoff2);
+    let energy = -lam * c4_ij * (inv_r4 - inv_rc4);
+    let fmag = 4.0 * lam * c4_ij * inv_r4 * inv_r2;
+    return vec2<f32>(energy, fmag);
+  }
+  let s2 = sigma * sigma;
+  let s6 = 0.5 * s2 * s2 * s2 * alpha_sc * (1.0 - lam);
+  let r4 = r2s * r2s;
+  let r6 = r4 * r2s;
+  let rc6 = cutoff2 * cutoff2 * cutoff2;
+  let reff6 = max(s6 + r6, 1e-18);
+  let rceff6 = max(s6 + rc6, 1e-18);
+  let inv_reff2 = 1.0 / pow(reff6, 1.0 / 3.0);
+  let inv_reff4 = inv_reff2 * inv_reff2;
+  let inv_rceff2 = 1.0 / pow(rceff6, 1.0 / 3.0);
+  let inv_rceff4 = inv_rceff2 * inv_rceff2;
+  let energy = -lam * c4_ij * (inv_reff4 - inv_rceff4);
+  let fmag = 4.0 * lam * c4_ij * r4 * inv_reff4 * inv_reff4 * inv_reff2;
+  return vec2<f32>(energy, fmag);
+}
 
 // Abramowitz & Stegun 7.1.26 erfc(x) (max error 1.5e-7) for alchemical
 // cross-state excluded-pair corrections that exceed the direct-space cutoff,
@@ -809,6 +847,7 @@ fn finish_rebuild(@builtin(workgroup_id) group: vec3<u32>) {
 
 var<workgroup> tile_pos: array<vec4<f32>, 128>;
 var<workgroup> tile_par: array<vec4<f32>, 128>;
+var<workgroup> tile_c4: array<vec2<f32>, 128>;
 var<workgroup> tile_range: vec2<u32>;
 var<workgroup> pair_red: array<vec4<f32>, 128>;
 var<workgroup> pair_red2: array<vec4<f32>, 128>;
@@ -837,9 +876,13 @@ fn nb_tiles(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_i
   let valid = atom != U32MAX;
   var pi = vec3<f32>(0.0);
   var ai = vec4<f32>(0.0);
+  var c4i = vec2<f32>(0.0);
   if (valid) {
     pi = center + min_image(position(atom) - center);
     ai = atoms[atom];
+    if (HAS_C4) {
+      c4i = atoms[tc.ewald_terms.w + atom].xy;
+    }
   }
   let cutoff2 = tc.box_.w * tc.box_.w;
   let krf2 = 2.0 * tc.rf.x;
@@ -863,6 +906,7 @@ fn nb_tiles(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_i
     var mask = 0u;
     var jp = vec4<f32>(0.0);
     var jq = vec4<f32>(0.0);
+    var jc4 = vec2<f32>(0.0);
     if (t < range.y) {
       let tile = range.x + t;
       let partner = work_ro[tile_atom_idx(tile, lane)];
@@ -870,10 +914,12 @@ fn nb_tiles(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_i
       if (partner != U32MAX) {
         jq = atoms[partner];
         jp = vec4<f32>(center + min_image(position(partner) - center), jq.z);
+        if (HAS_C4) { jc4 = atoms[tc.ewald_terms.w + partner].xy; }
       }
     }
     tile_pos[lid] = jp;
     tile_par[lid] = jq;
+    if (HAS_C4) { tile_c4[lid] = jc4; }
     workgroupBarrier();
     if (mask != 0u) {
       for (var k = 0u; k < 32u; k++) {
@@ -886,6 +932,8 @@ fn nb_tiles(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_i
           var el_pair = 0.0;
           var flj_pair = 0.0;
           var skip_ab = false;
+          var c4_lam = 1.0;
+          var c4_sc = false;
           if (ALCHEMICAL) {
             let ra = bitcast<u32>(ai.w) >> 30u;
             let rb = bitcast<u32>(qj.w) >> 30u;
@@ -895,10 +943,14 @@ fn nb_tiles(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_i
               let sc = pair_softcore_lj(r2, ai.x + qj.x, ai.y * qj.y, tc.box_.x, tc.box_.z);
               el_pair = sc.x;
               flj_pair = sc.y;
+              c4_lam = tc.box_.x;
+              c4_sc = true;
             } else if ((ra == 2u && rb == 0u) || (ra == 0u && rb == 2u)) {
               let sc = pair_softcore_lj(r2, ai.x + qj.x, ai.y * qj.y, tc.box_.y, tc.box_.z);
               el_pair = sc.x;
               flj_pair = sc.y;
+              c4_lam = tc.box_.y;
+              c4_sc = true;
             } else {
               let inv_r2 = 1.0 / r2;
               let sigma = ai.x + qj.x;
@@ -919,6 +971,15 @@ fn nb_tiles(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_i
               let s6 = s2 * s2 * s2;
               el_pair = eps * (s6 * s6 - 2.0 * s6);
               flj_pair = 12.0 * eps * (s6 - s6 * s6) * inv_r2;
+            }
+            if (HAS_C4) {
+              let c4j = tile_c4[base + k];
+              let c4_ij = c4i.x * c4j.y + c4j.x * c4i.y;
+              if (c4_ij > 0.0) {
+                let c4v = pair_c4(r2, cutoff2, ai.x + qj.x, c4_ij, c4_lam, tc.box_.z, c4_sc);
+                el_pair += c4v.x;
+                flj_pair += c4v.y;
+              }
             }
             let qq = qi * pj.w;
             var coulomb = krf2;

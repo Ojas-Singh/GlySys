@@ -28,9 +28,28 @@ impl GpuAlchemicalEvaluator {
         spec: AlchemicalSpec,
         replicas: u32,
     ) -> Result<Self, Error> {
+        Self::new_with_c4(context, system, box_vec, cutoff, skin, backend, spec, replicas, false)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn new_with_c4(
+        context: &GpuContext,
+        system: &ParameterizedSystem,
+        box_vec: BoxVectors,
+        cutoff: f64,
+        skin: f64,
+        backend: &NonbondedElectrostatics,
+        spec: AlchemicalSpec,
+        replicas: u32,
+        enable_c4: bool,
+    ) -> Result<Self, Error> {
         spec.validate(system)
             .map_err(|_| Error::Input("invalid alchemical specification"))?;
-        let packing = PbcPacking::new_with_box(system, box_vec.as_array(), cutoff, skin)?;
+        let mut packing = PbcPacking::new_with_box(system, box_vec.as_array(), cutoff, skin)?;
+        if enable_c4 {
+            packing = packing.with_c4_params(system);
+        }
         let roles: Vec<u8> = spec.roles.iter().map(|&r| r as u8).collect();
         let pbc = ResidentPbc::with_context_alchemical_replicas(
             context,

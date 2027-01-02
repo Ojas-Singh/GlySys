@@ -143,6 +143,9 @@ pub struct PbcPacking {
     /// Workgroups that share one block's tiles in the tiled pair kernel; 0
     /// chooses from the system size. For tuning.
     pub pair_list_splits: u32,
+    /// Optional per-atom `[c4_metal, alpha_ratio]` for Li-Merz 12-6-4 polarizable
+    /// divalent metal interactions (enabled on the GPU via `HAS_C4 = true`).
+    pub c4_params: Option<Vec<[f32; 2]>>,
 }
 
 impl PbcPacking {
@@ -416,7 +419,19 @@ impl PbcPacking {
             box_angstrom: b,
             tile_density_headroom: 1.0,
             pair_list_splits: 0,
+            c4_params: None,
         })
+    }
+
+    /// Enable Li-Merz 12-6-4 polarizable divalent metal interactions (`Mg/Ca/Mn/Zn`)
+    /// derived from `system`.
+    pub fn with_c4_params(mut self, system: &ParameterizedSystem) -> Self {
+        let params: Vec<[f32; 2]> = glysys_energy::alchemical::atom_c4_params(system)
+            .into_iter()
+            .map(|[c4, ar]| [c4 as f32, ar as f32])
+            .collect();
+        self.c4_params = Some(params);
+        self
     }
 
     pub fn cell_count(&self) -> u32 {

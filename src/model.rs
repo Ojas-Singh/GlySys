@@ -980,6 +980,77 @@ impl ParameterizedSystem {
         })
     }
 
+    /// Return a copy of this system with non-bonded TIP3P `WAT` molecules appended (each `[O, H1, H2]`).
+    /// Matches GlySys's shipped `solvate.rs` TIP3P parameters (`OW`/`HW`) without invoking PDB solvent stripping.
+    pub fn append_tip3p_waters(&self, waters: &[[Vec3; 3]]) -> crate::Result<Self> {
+        let mut system = self.system.clone();
+        let hoh_rad = 104.52_f64.to_radians();
+        for (wi, pos) in waters.iter().enumerate() {
+            let residue_index = system.residues.len();
+            let first_atom = system.atoms.len();
+            let component = system.component_count;
+            for (name, atom_type, element, charge, mass, radius, epsilon, position) in [
+                ("O", "OW", 8u8, -0.834, 16.0, 1.7683, 0.1520, pos[0]),
+                ("H1", "HW", 1u8, 0.417, 1.008, 0.0, 0.0, pos[1]),
+                ("H2", "HW", 1u8, 0.417, 1.008, 0.0, 0.0, pos[2]),
+            ] {
+                system.atoms.push(Atom {
+                    name: name.into(),
+                    atom_type: atom_type.into(),
+                    element,
+                    residue: residue_index,
+                    charge,
+                    mass,
+                    radius,
+                    epsilon,
+                    position,
+                });
+            }
+            system.bonds.push(Bond {
+                atoms: [first_atom, first_atom + 1],
+                force: 553.0,
+                length: 0.9572,
+            });
+            system.bonds.push(Bond {
+                atoms: [first_atom, first_atom + 2],
+                force: 553.0,
+                length: 0.9572,
+            });
+            system.angles.push(Angle {
+                atoms: [first_atom + 1, first_atom, first_atom + 2],
+                force: 100.0,
+                radians: hoh_rad,
+            });
+            system.exclusions.extend([
+                BTreeSet::from([first_atom + 1, first_atom + 2]),
+                BTreeSet::from([first_atom, first_atom + 2]),
+                BTreeSet::from([first_atom, first_atom + 1]),
+            ]);
+            system.residues.push(Residue {
+                name: "WAT".into(),
+                number: wi as i32 + 1,
+                insertion_code: None,
+                chain: "W".into(),
+                first_atom,
+                atom_count: 3,
+                component,
+            });
+            system.component_count += 1;
+            system.water_residue_count += 1;
+        }
+        system.solute_atom_count = system.atoms.len();
+        let mut report = self.report.clone();
+        report.output_sha256.clear();
+        report.total_atoms = system.atoms.len();
+        report.residues = system.residues.len();
+        report.waters += waters.len();
+        Ok(Self {
+            system,
+            report,
+            metadata: self.metadata.clone(),
+        })
+    }
+
     /// Return the current Cartesian coordinates in Å.
     pub fn coordinates(&self) -> Vec<Vec3> {
         self.system.atoms.iter().map(|atom| atom.position).collect()

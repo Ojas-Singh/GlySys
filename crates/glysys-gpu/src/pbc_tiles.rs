@@ -252,6 +252,8 @@ pub(crate) struct TilePacking {
     pub rigid_correction_energy: f64,
     /// Host copies retained for fast in-place alchemical parameter updates.
     pub alchemical: bool,
+    pub has_c4: bool,
+    pub c4_offset: u32,
     pub atom_base: Vec<[f32; 4]>,
     pub exception_meta: Vec<(usize, usize, f32)>,
     pub correction_meta: Vec<(usize, usize)>,
@@ -371,6 +373,16 @@ impl TilePacking {
         for [atom, other] in far_pairs {
             atoms.push([f32::from_bits(atom), f32::from_bits(other), 0.0, 0.0]);
         }
+        let has_c4 = packing.c4_params.is_some();
+        let c4_offset = u32::try_from(atoms.len()).map_err(|_| Error::Capacity)?;
+        if let Some(c4_tab) = &packing.c4_params {
+            if c4_tab.len() != n {
+                return Err(Error::Input("c4_params length mismatch"));
+            }
+            for &[c4_metal, alpha_ratio] in c4_tab {
+                atoms.push([c4_metal, alpha_ratio, 0.0, 0.0]);
+            }
+        }
 
         // Constraint sets enforced by the resident SETTLE/SHAKE kernels.
         let [_, angle_start, torsion_start, water_start, constraint_end] = packing.bonded_offsets;
@@ -487,6 +499,8 @@ impl TilePacking {
             correction_offset,
             rigid_correction_energy,
             alchemical,
+            has_c4,
+            c4_offset,
             atom_base,
             exception_meta,
             correction_meta,
@@ -695,6 +709,7 @@ pub(crate) struct TileEngine {
     offsets: [u32; 4],
     far: [u32; 2],
     alchemical: bool,
+    c4_offset: u32,
     alchemical_params: std::sync::Mutex<[f32; 3]>,
     atom_base: Vec<[f32; 4]>,
     exception_words: std::sync::Mutex<Vec<[f32; 4]>>,
@@ -872,6 +887,9 @@ impl TileEngine {
             if packing.alchemical && kernel.has_electrostatics() {
                 constants.push(("ALCHEMICAL", 1.0));
             }
+            if packing.has_c4 && kernel.has_electrostatics() {
+                constants.push(("HAS_C4", 1.0));
+            }
             if replicas.count > 1 {
                 constants.extend(replicas.constants(&["SYS", "AUX", "OUT", "BCOORDS"]));
                 constants.extend(strides.iter().map(|&(name, value)| (name, value as f64)));
@@ -951,6 +969,7 @@ impl TileEngine {
             ],
             far: [packing.far_exclusions, packing.far_offset],
             alchemical: packing.alchemical,
+            c4_offset: packing.c4_offset,
             alchemical_params: std::sync::Mutex::new([1.0, 0.0, 0.5]),
             atom_base: packing.atom_base.clone(),
             exception_words: std::sync::Mutex::new(if packing.alchemical {
@@ -1149,6 +1168,7 @@ impl TileEngine {
             self.offsets[3],
         ];
         words[..40].copy_from_slice(&head);
+        words[47] = self.c4_offset;
         if let Some(ewald) = &self.ewald {
             words[40] = ewald.scale.to_bits();
             words[41] = (ewald.alpha_per_angstrom as f32).to_bits();
